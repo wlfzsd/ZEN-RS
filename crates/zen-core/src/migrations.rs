@@ -1,30 +1,38 @@
-//! 配置版本迁移，逐条对应 Go 侧 `internal/config/migrations.go:26-402`。
+//! 配置版本迁移，逐条对应官方 `internal/config/legacy_migrations.go`（v0.3.0–v0.27.0，
+//! 官方 master 已在 v0.29 起把该表冻结、新迁移改走 `migrations.go` 的计数模型）。
 //!
-//! Go 版的行为模型：
-//! 1. 启动时 `RunMigrations()`（`migrations.go:404-453`）读 `ConfigDir/last_migration`；
-//!    首启（配置文件由本次进程创建）不迁移、直接写当前版本；老配置缺该文件视为 `v0.0.0`。
-//! 2. 按版本顺序，只运行**标记版本之后**的迁移；每条迁移内部用 `Config.update()` 立即落盘。
+//! Go 版的行为模型（官方 v0.31.2/master 仍先跑 legacy 表）：
+//! 1. 启动时 `RunMigrations()` 读 `ConfigDir/last_migration`；首启（配置文件由本次进程创建）
+//!    不迁移、直接写 [`CONFIG_COMPAT_VERSION`]（官方 `writeLastMigration()` 写
+//!    legacy 表最后一条版本 `v0.27.0`）；老配置缺该文件视为 `v0.0.0`。
+//! 2. 按版本顺序，只运行**标记版本之后**的迁移；每条迁移在 Go 里用 `Config.update()` 立即落盘
+//!    （Rust 由 `ConfigStore::run_startup_migrations` 在本轮成功后统一落盘一次，结果等价）。
 //! 3. 单条迁移失败只记日志并继续下一条；无论成败，结尾都把当前版本写回标记文件。
 //! 4. 版本比较用 `semver.ParseTolerant`（容忍 `v` 前缀、空格、`-pre` 后缀）。
 //! 5. 开发版（`Version == "development"`）整体跳过迁移。
 //!
 //! Rust 侧的差异（有意为之，均不影响配置结果）：
-//! - 版本标记写的是 [`CONFIG_COMPAT_VERSION`]（上游 Zen v0.25.1 基线），而不是 crate 版本
-//!   `0.1.0`。Go 的迁移表停在 `v0.25.0`；若写 `0.1.0`，下一次启动会被判为"比所有迁移都旧"
-//!   而每次重跑全部迁移。写 `v0.25.1` 与 Go 已发布的版本标记一致，Go/Rust 可互换启动。
+//! - 版本标记写的是 [`CONFIG_COMPAT_VERSION`]（官方 legacy 表末版 `v0.27.0`），而不是 crate
+//!   版本 `0.1.0`。写 `v0.27.0` 与官方 `writeLastMigration()` 写出的值一致，Go/Rust 可互换启动。
+//! - 官方 v0.31.2 起 `applied_migrations` 计数模型只含 1 条 Linux 旧目录清理迁移（Windows 上
+//!   直接 no-op）；Rust 未接该计数机制与 Linux 专用迁移，见报告「剩余缺口」。
 //! - autostart 相关副作用（v0.9.0 的"禁用再启用"、v0.12.0 的 darwin 分支、v0.25.0 的
 //!   linux 分支）在 zen-core 里不能直接执行（依赖方向禁止回指 zen-net）。迁移函数把副作用
 //!   作为 [`MigrationEffect`] 返回，由 `zen-net::app` 启动时用真实 autostart 管理器执行。
 //! - `v0.12.0`/`v0.25.0` 是 macOS/Linux 专用迁移，本移植只发 Windows 版：按 Go 在 Windows
 //!   上的行为，它们是 no-op，函数体里保留原语义注释以便日后扩平台。
+//! - `v0.26.1`（官方给缺失的 `certmanager.keyStorage` 补 `"disk"`）在 Rust 无对应字段
+//!   （硬件密钥存储未实现，见 gap register 的 OF-HWKEY/G14），迁移条目保留为空操作以推进
+//!   版本门，不伪造 `keyStorage` 配置键。
 
 use crate::config::{Config, FilterList, FilterListType, RoutingConfig, RoutingMode, UpdatePolicy};
 use crate::error::{ErrorKind, Result, ZenError};
 use crate::{zlog_error, zlog_info, zlog_warn};
 
-/// 迁移标记写入的"当前版本"。取值依据：Go 仓 `wails.json` 的 `productVersion=0.25.1`，
-/// 且迁移表最后一条是 `v0.25.0`（`zen-desktop/internal/config/migrations.go:361`）。
-pub const CONFIG_COMPAT_VERSION: &str = "v0.25.1";
+/// 迁移标记写入的"当前版本"。取值依据：官方 `internal/config/legacy_migrations.go:451`
+/// `lastLegacyVersion = legacyMigrations[len-1].version` = `v0.27.0`（`writeLastMigration()`
+/// 首启与收尾都写该值；v0.31.2 与 master 同）。旧值 `v0.25.1` 是 2026-12 前的审计基线。
+pub const CONFIG_COMPAT_VERSION: &str = "v0.27.0";
 
 /// 缺 `last_migration` 文件时的起点（`migrations.go:424`）。
 pub const PRE_MIGRATION_VERSION: &str = "v0.0.0";
@@ -50,7 +58,7 @@ pub fn migrations() -> &'static [Migration] {
     &MIGRATIONS
 }
 
-static MIGRATIONS: [Migration; 16] = [
+static MIGRATIONS: [Migration; 18] = [
     Migration { version: "v0.3.0", apply: v0_3_0 },
     Migration { version: "v0.6.0", apply: v0_6_0 },
     Migration { version: "v0.7.0", apply: v0_7_0 },
@@ -67,6 +75,8 @@ static MIGRATIONS: [Migration; 16] = [
     Migration { version: "v0.21.0", apply: v0_21_0 },
     Migration { version: "v0.22.0", apply: v0_22_0 },
     Migration { version: "v0.25.0", apply: v0_25_0 },
+    Migration { version: "v0.26.1", apply: v0_26_1 },
+    Migration { version: "v0.27.0", apply: v0_27_0 },
 ];
 
 // ---------------------------------------------------------------------------
@@ -463,6 +473,54 @@ fn v0_25_0(_cfg: &mut Config, _fx: &mut Vec<MigrationEffect>) -> Result<()> {
     Ok(())
 }
 
+/// 官方 `v0.26.1`（`legacy_migrations.go:402-411`）：给 v0.26.0 前写出、缺 `keyStorage` 的配置
+/// 补 `certmanager.keyStorage = "disk"`（`"hardware"` 保留）。
+///
+/// Rust 侧有意空操作：`CertManagerConfig` 无 `keyStorage` 字段（硬件密钥/TPM 存储未实现，
+/// 见 gap register 的 OF-HWKEY/G14；lead m00390 裁决不硬加字段以免误导/漂移）。条目保留在
+/// 表内以推进 `last_migration` 版本门（v0.25.x 配置升级时会经过它再到 v0.27.0）。
+fn v0_26_1(_cfg: &mut Config, _fx: &mut Vec<MigrationEffect>) -> Result<()> {
+    Ok(())
+}
+
+/// 官方 `v0.27.0`（`legacy_migrations.go:412-445`）：把 AdGuard Base/Spyware 列表从
+/// 未编译源（FiltersRegistry `filters/filter_2_Base|filter_3_Spyware`）迁到 AdGuard Windows
+/// 构建（`platforms/windows/filters/2.txt|3.txt`）；若新 URL 已在列表中则移除旧条目（避免重复）。
+fn v0_27_0(cfg: &mut Config, _fx: &mut Vec<MigrationEffect>) -> Result<()> {
+    const OLD_BASE: &str = "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/filters/filter_2_Base/filter.txt";
+    const NEW_BASE: &str = "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/platforms/windows/filters/2.txt";
+    const OLD_SPYWARE: &str = "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/filters/filter_3_Spyware/filter.txt";
+    const NEW_SPYWARE: &str = "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/platforms/windows/filters/3.txt";
+
+    // 与 Go 相同的预扫描：present 记录迁移前所有 URL，目标 URL 已存在则只删旧条目。
+    let mut present: std::collections::HashSet<String> = cfg
+        .filter
+        .filter_lists
+        .iter()
+        .map(|l| l.url.clone())
+        .collect();
+    let mut filtered: Vec<FilterList> = Vec::with_capacity(cfg.filter.filter_lists.len());
+    for mut list in cfg.filter.filter_lists.drain(..) {
+        let new_url = match list.url.as_str() {
+            OLD_BASE => Some(NEW_BASE),
+            OLD_SPYWARE => Some(NEW_SPYWARE),
+            _ => None,
+        };
+        if let Some(new_url) = new_url {
+            if present.contains(new_url) {
+                zlog_info!("v0.27.0 迁移：移除旧列表 {}（已存在 {}）", list.url, new_url);
+                continue;
+            }
+            zlog_info!("v0.27.0 迁移：{} → {}", list.url, new_url);
+            list.url = new_url.to_string();
+            present.insert(new_url.to_string());
+        }
+        filtered.push(list);
+    }
+    cfg.filter.filter_lists = filtered;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // 内部工具
 // ---------------------------------------------------------------------------
@@ -517,9 +575,9 @@ mod tests {
             vec![
                 "v0.3.0", "v0.6.0", "v0.7.0", "v0.9.0", "v0.10.0", "v0.11.0", "v0.11.3",
                 "v0.12.0", "v0.13.0", "v0.16.0", "v0.17.0", "v0.18.0", "v0.19.0", "v0.21.0",
-                "v0.22.0", "v0.25.0"
+                "v0.22.0", "v0.25.0", "v0.26.1", "v0.27.0"
             ],
-            "16 条迁移的顺序与 Go migrations.go 必须一致"
+            "18 条迁移的顺序与官方 legacy_migrations.go 必须一致"
         );
     }
 
@@ -782,7 +840,7 @@ mod tests {
         let run = run_migrations(&mut c, "v0.19.0");
         assert!(run.parsed);
         let applied = run.applied;
-        assert_eq!(applied, vec!["v0.21.0", "v0.22.0", "v0.25.0"]);
+        assert_eq!(applied, vec!["v0.21.0", "v0.22.0", "v0.25.0", "v0.26.1", "v0.27.0"]);
         // v0.21.0 已把路由重置过一次；v0.22.0 移除空集不报错。
         assert!(c.proxy.routing.app_paths.is_empty());
     }
@@ -792,12 +850,64 @@ mod tests {
         let mut c = empty();
         let run = run_migrations(&mut c, PRE_MIGRATION_VERSION);
         assert!(run.parsed);
-        // 空配置上全部 16 条都应成功（v0.12.0/v0.25.0 在 Windows 是 no-op）。
-        assert!(run.failed.is_empty(), "空配置上 16 条迁移不应失败: {:?}", run.failed);
-        assert_eq!(run.applied.len(), 16, "16 条迁移应全部执行");
+        // 空配置上全部 18 条都应成功（v0.12.0/v0.25.0 在 Windows 是 no-op）。
+        assert!(run.failed.is_empty(), "空配置上 18 条迁移不应失败: {:?}", run.failed);
+        assert_eq!(run.applied.len(), 18, "18 条迁移应全部执行");
         // v0.19.0 会把 Zen Ads/Privacy 放最前，Shorts 追加末尾。
         assert_eq!(c.filter.filter_lists[0].name, "Zen - Ads");
         assert_eq!(c.filter.filter_lists[1].name, "Zen - Privacy");
+    }
+
+    /// 官方 v0.27.0 迁移：旧 Base/Spyware URL 迁到 Windows 构建，保留名称/开关/信任；
+    /// 目标 URL 已存在时移除旧条目（Go `legacy_migrations.go:424-442` 同语义）。
+    #[test]
+    fn v270_moves_adguard_lists_to_windows_builds() {
+        const OLD_BASE: &str = "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/filters/filter_2_Base/filter.txt";
+        const NEW_BASE: &str = "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/platforms/windows/filters/2.txt";
+        const OLD_SPYWARE: &str = "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/filters/filter_3_Spyware/filter.txt";
+        const NEW_SPYWARE: &str = "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/platforms/windows/filters/3.txt";
+        const OTHER: &str = "https://example.com/other.txt";
+
+        let mut c = empty();
+        c.filter.filter_lists = vec![
+            FilterList { name: "AdGuard Base filter".into(), url: OLD_BASE.into(), enabled: true, trusted: true, kind: FilterListType::Ads, ..FilterList::default() },
+            FilterList { url: OTHER.into(), ..FilterList::default() },
+            FilterList { url: OLD_SPYWARE.into(), enabled: true, ..FilterList::default() },
+            FilterList { url: NEW_SPYWARE.into(), enabled: false, ..FilterList::default() },
+        ];
+        run_by_version(&mut c, "v0.27.0").unwrap();
+        assert_eq!(c.filter.filter_lists.len(), 3);
+        assert_eq!(c.filter.filter_lists[0].url, NEW_BASE);
+        assert_eq!(c.filter.filter_lists[0].name, "AdGuard Base filter");
+        assert!(c.filter.filter_lists[0].enabled);
+        assert!(c.filter.filter_lists[0].trusted);
+        assert_eq!(c.filter.filter_lists[1].url, OTHER);
+        assert_eq!(c.filter.filter_lists[2].url, NEW_SPYWARE);
+        assert!(!c.filter.filter_lists[2].enabled);
+
+        // 幂等：再跑一次不再改动。
+        let snap = c.clone();
+        run_by_version(&mut c, "v0.27.0").unwrap();
+        assert_eq!(c, snap);
+    }
+
+    /// v0.26.1 在 Rust 为 no-op（无 keyStorage 字段）；v0.25.1 标记的旧配置升级时
+    /// 必须经过 v0.26.1 并执行 v0.27.0 URL 迁移，且只执行一次。
+    #[test]
+    fn upgrade_from_v0251_runs_v0261_and_v0270_once() {
+        let mut c = empty();
+        c.filter.filter_lists = vec![FilterList {
+            url: "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/filters/filter_2_Base/filter.txt".into(),
+            ..FilterList::default()
+        }];
+        let run = run_migrations(&mut c, "v0.25.1");
+        assert_eq!(run.applied, vec!["v0.26.1", "v0.27.0"]);
+        assert_eq!(
+            c.filter.filter_lists[0].url,
+            "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/platforms/windows/filters/2.txt"
+        );
+        let again = run_migrations(&mut c, "v0.27.0");
+        assert!(again.applied.is_empty());
     }
 
     #[test]
@@ -850,7 +960,7 @@ mod tests {
 
         let run1 = run_migrations(&mut c, PRE_MIGRATION_VERSION);
         assert!(run1.failed.is_empty(), "重放不应失败: {:?}", run1.failed);
-        assert_eq!(run1.applied.len(), 16, "缺 marker 应跑满 16 条");
+        assert_eq!(run1.applied.len(), 18, "缺 marker 应跑满 18 条");
         assert_eq!(c.proxy.routing, before_routing, "第一轮就不得改动 routing（含 apps）");
         assert_eq!(c.filter.rules, vec!["||127.0.0.1^".to_string()]);
         assert_eq!(c.proxy.port, 4512);

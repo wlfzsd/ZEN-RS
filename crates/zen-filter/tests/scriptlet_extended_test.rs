@@ -80,8 +80,12 @@ fn extended_css_asset_contains_hash_marker_rule() {
         .asset_bytes("discord.com", EXTENDED_CSS_PATH)
         .expect("扩展选择器必须产出 /extendedcss.js");
     let text = String::from_utf8(bytes).unwrap();
-    assert!(text.len() > 200_000, "资产必须包含 Go extendedcss bundle");
-    assert!(text.contains("window.extendedCSS("), "资产必须调用运行时");
+    assert!(text.len() > 200_000, "资产必须包含 Go extendedcss bundle（master cda33d2，212,076 B）");
+    assert!(
+        text.contains("\nextendedCSS("),
+        "资产必须在同一 IIFE 内直接调用 extendedCSS（官方 extendedcss/injector.go:88-95）"
+    );
+    assert!(!text.contains("window.extendedCSS("), "不得调用旧版全局");
     assert!(
         text.contains("has-text(Get Reward)"),
         "规则必须被 JSON 转义进调用参数"

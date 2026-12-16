@@ -17,8 +17,8 @@
 //!   每个资源分配独立 CSP nonce 并改写 `Content-Security-Policy` 头与页面 `<meta>`。
 //!   资产正文由本地端点（zen-net `local_endpoint`）按请求的 `Referer`/`Origin` 主域名取用，
 //!   与 Go `internal/asset/handler.go` 同语义。
-//! * `#?#` / `#@?#` 扩展选择器使用 Go 仓 `internal/asset/extendedcss/bundle.js`（242,569 B，
-//!   原样嵌入），`#?$#` 变体同样走扩展 CSS。
+//! * `#?#` / `#@?#` 扩展选择器使用 Go 仓 `internal/asset/extendedcss/bundle.js`（212,076 B，
+//!   2026-12-16 同步自官方 master `cda33d2`，原样嵌入），`#?$#` 变体同样走扩展 CSS。
 //! * `#$#` / `#@$#`（CSS 注入）与 `#%#` / `#@%#`（JS 注入）按 Go `engine.go:92-100` 只在
 //!   **受信列表**接受；未受信列表返回 [`AddRuleOutcome::Unsupported`] 交给网络规则解析器。
 //! * scriptlet 改为"完整 bundle + 调用表"：与 Go `scriptlet/injector.go:50-72` 相同，
@@ -57,7 +57,7 @@ use zen_core::types::ResInfo;
 
 /// scriptlet 完整运行时（Go `internal/asset/scriptlet/bundle.js`，68,779 B）。
 const SCRIPTLET_BUNDLE: &[u8] = include_bytes!("../assets/scriptlets.js");
-/// 扩展 CSS 运行时（Go `internal/asset/extendedcss/bundle.js`，242,569 B）。
+/// 扩展 CSS 运行时（Go `internal/asset/extendedcss/bundle.js`；官方 master cda33d2，212,076 B）。
 const EXTENDED_CSS_BUNDLE: &[u8] = include_bytes!("../assets/extendedcss.js");
 
 /// 扩展伪类（Go `internal/asset/extendedcss/extendedcss.go:9-11` 的 `ExtPseudoClassRegex`）。
@@ -1042,13 +1042,19 @@ fn split_supported_calls(calls: Vec<ScriptletCall>) -> (Vec<ScriptletCall>, Vec<
     (supported, skipped)
 }
 
-/// 扩展 CSS 资产：bundle + `window.extendedCSS("<规则串>")`（Go `extendedcss/injector.go:80-96`）。
+/// 扩展 CSS 资产：外层 IIFE 包 bundle + `extendedCSS("<规则串>")`（Go `extendedcss/injector.go:80-96`）。
+///
+/// 官方现行 bundle 不再挂 `window.extendedCSS` 全局；调用必须与 bundle 同处一个 IIFE
+/// （`(()=>{ bundle\nextendedCSS("…")})();`，与 Go injector.go:88-95 逐字节一致）。
 fn extended_css_asset(rules: &[String]) -> Vec<u8> {
     let joined = rules.join("\n");
     let encoded = serde_json::to_string(&joined).unwrap_or_else(|_| "\"\"".to_string());
     let mut out = Vec::with_capacity(EXTENDED_CSS_BUNDLE.len() + encoded.len() + 64);
+    out.extend_from_slice(b"(()=>{");
     out.extend_from_slice(EXTENDED_CSS_BUNDLE);
-    out.extend_from_slice(format!("\n(()=>{{window.extendedCSS({encoded})}})();").as_bytes());
+    out.extend_from_slice(b"\nextendedCSS(");
+    out.extend_from_slice(encoded.as_bytes());
+    out.extend_from_slice(b")})();");
     out
 }
 
