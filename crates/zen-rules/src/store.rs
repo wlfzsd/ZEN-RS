@@ -699,6 +699,12 @@ pub fn validate_pattern(pattern: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A2-full（2026-12-17）回退开关：`ZEN_POOL_BUILD=0` 强制走旧盒装树路径；未设或其他值启用。
+/// 只认字面 `0` 关闭（无夹紧、无其他阈值；配置值缺席时取默认启用）。
+fn pool_build_enabled() -> bool {
+    !matches!(std::env::var("ZEN_POOL_BUILD"), Ok(ref v) if v == "0")
+}
+
 impl<T: PatternedRule> RuleStore<T> {
     pub fn new() -> Self {
         Self {
@@ -1050,7 +1056,25 @@ impl<T: PatternedRule> RuleStore<T> {
     pub fn freeze(mut self) -> FrozenRuleStore<T> {
         // 1b-B（2026-12-16）：flat 装载态在冻结前物化一次树（按当前幸存 `all`）；
         // 此后 `flat=false`、`tree_keep` 空 → 走普通 `tree.freeze()`（无逐叶谓词）。
-        self.ensure_tree();
+        // A2-full（2026-12-17）：flat 装载态且无逐叶过滤谓词（primary 常规路径）时，直接从
+        // `all` 池化构建冻结 arena，跳过盒装树物化＋BFS 摊平；其余形态（`tree_keep` 非空、
+        // 非 flat、`ZEN_POOL_BUILD=0`）保持旧路径。插入集合/顺序与 `ensure_tree` 一致：
+        // 非空且非正则模式按 `all` 顺序插入。
+        let pooled_tree = if self.flat && self.tree_keep.is_empty() && pool_build_enabled() {
+            Some(zen_core::ruletree::build_tree_pooled(&self.all, |item| {
+                let pattern = item.pattern();
+                if pattern.is_empty() || crate::parse::is_regexp_pattern(pattern) {
+                    None
+                } else {
+                    Some(pattern)
+                }
+            }))
+        } else {
+            None
+        };
+        if pooled_tree.is_none() {
+            self.ensure_tree();
+        }
         let RuleStore {
             tree,
             generic,
@@ -1070,10 +1094,14 @@ impl<T: PatternedRule> RuleStore<T> {
                 SEEN_REBUILDS.load(std::sync::atomic::Ordering::Relaxed)
             );
         }
-        let tree = if tree_keep.is_empty() {
-            tree.freeze()
+        let tree = if let Some(pooled) = pooled_tree {
+            pooled
         } else {
-            tree.freeze_filtered(move |item: &T| tree_keep.iter().all(|keep| keep(item)))
+            if tree_keep.is_empty() {
+                tree.freeze()
+            } else {
+                tree.freeze_filtered(move |item: &T| tree_keep.iter().all(|keep| keep(item)))
+            }
         };
         let generic = generic.into_boxed_slice();
         let (generic_always, generic_by_suffix, generic_by_tld) = build_generic_index(&generic);

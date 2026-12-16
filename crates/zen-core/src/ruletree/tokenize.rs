@@ -58,6 +58,15 @@ pub fn is_traversal_marker(b: u8) -> bool {
 pub fn tokenize(s: &str) -> Vec<Token> {
     let bytes = s.as_bytes();
     let mut tokens: Vec<Token> = Vec::with_capacity(bytes.len());
+    tokenize_into(s, &mut tokens);
+    tokens
+}
+
+/// A2-full（2026-12-17）：与 [`tokenize`] 相同，但写进调用方复用缓冲区（省每条规则一次堆分配）。
+pub fn tokenize_into(s: &str, tokens: &mut Vec<Token>) {
+    tokens.clear();
+    let bytes = s.as_bytes();
+    tokens.reserve(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
@@ -79,7 +88,6 @@ pub fn tokenize(s: &str) -> Vec<Token> {
         }
         i += 1;
     }
-    tokens
 }
 
 #[cfg(test)]
