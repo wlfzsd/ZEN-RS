@@ -1,4 +1,4 @@
-# status=active | date=2026-12-16 | verified_at=2026-12-16 13:08 | depends=Cargo.toml#sha256:67554873a3708d6e | supersedes= | scope=ZEN-RS current architecture (crates, proxy pipeline, data flow)
+# status=active | date=2026-12-16 | verified_at=2026-12-16 18:35 | depends=Cargo.toml#sha256:e3d6992b903eebb8 | supersedes= | scope=ZEN-RS integration branch architecture (crates, proxy pipeline, data flow)
 
 # ZEN-RS 架构说明
 
@@ -16,7 +16,7 @@ egui 界面运行在同一个可执行文件里，不依赖 WebView2/Edge，也�
       ▼
 zen-net：监听器（HTTP 代理 / HTTPS CONNECT）
       │  ├─ 可选：TLS 解密（MITM，使用本机 CA；未安装 CA 时不解密，按隧道转发）
-      │  ├─ 可选：出站代理链（http / https / socks5 / socks5h，多跳、鉴权）
+      │  ├─ 可选：出站上游代理（http / https / socks5 / socks5h，单跳、鉴权）
       │  ▼
 zen-filter：过滤器装载（订阅 / 本地列表 / hosts / include / !#include）
       │  └─ 订阅缓存后台同步（条件请求 304 / HEAD 比对；运行中不热替换规则）
@@ -39,9 +39,9 @@ zen-net：转发上游、改写响应、注入元素隐藏 / 脚本 / CSP，回�
 | Crate | 职责 | 关键模块 |
 |---|---|---|
 | `zen-core` | 基础层：配置模型与迁移、数据/配置路径、日志、统计、更新常量、规则树数据结构 | `config.rs`、`paths.rs`、`stats.rs`、`ruletree/` |
-| `zen-rules` | 规则语法解析、去重、修饰符匹配、异常规则、正则兜底、规则存储与索引 | `parse.rs`、`networkrules.rs`、`store.rs`、`modifier/`、`ruletree/` |
-| `zen-filter` | 过滤器列表获取/缓存/解析、`!include`、请求/响应处理、响应改写、元素隐藏与脚本注入 | `list_store.rs`、`engine.rs`、`httprewrite.rs`、`injector.rs`、`scriptlets.rs` |
-| `zen-net` | HTTP/HTTPS 代理、MITM 证书、TLS 与 HTTP/2 出站、代理链、上游探测、系统代理/PAC、自启、单实例、本地端点 | `proxy/`、`tls.rs`、`pac.rs`、`sysproxy.rs`、`single_instance.rs` |
+| `zen-rules` | 规则语法解析、去重、修饰符匹配、异常规则、正则兜底、正则编译复用、规则存储与索引 | `parse.rs`、`networkrules.rs`、`store.rs`、`dedup.rs`、`regex_intern.rs`、`modifier/`、`ruletree/` |
+| `zen-filter` | 过滤器列表获取/缓存/解析、`!include`、请求/响应处理、响应改写（含非 UTF-8 响应字符集解码/重编码）、元素隐藏与脚本注入 | `list_store.rs`、`engine.rs`、`httprewrite.rs`、`charset.rs`、`injector.rs`、`scriptlets.rs` |
+| `zen-net` | HTTP/HTTPS 代理、MITM 证书、TLS 与 HTTP/2 出站、上游代理（单跳）、上游探测、系统代理/PAC、自启、单实例、本地端点 | `proxy/`、`tls.rs`、`pac.rs`、`sysproxy.rs`、`single_instance.rs` |
 | `zen-gui` | egui 桌面界面、设置页、规则页、过滤器页、请求日志卡片流、托盘、单实例与退出 | `app.rs`、`ui/`、`theme.rs`、`open_url.rs`、`tray.rs` |
 
 ## 3. 规则引擎
@@ -51,16 +51,23 @@ zen-net：转发上游、改写响应、注入元素隐藏 / 脚本 / CSP，回�
 - **解析与规范化**：`zen-rules::parse` 把 adblock 语法解析成紧凑规则；修饰符统一存进共享区，
   每条规则只保留短索引（见 `crates/zen-rules/src/modifier/` 与 `rule.rs`）。
 - **去重**：按规则身份键去重，并保留跨列表来源集合；`badfilter` 在装载阶段抵消对应规则。
+  跨列表暂存区在灌入时跳过 `seen` 重构，并在去重索引用完后提前释放；发布可见性由
+  `seen`/发布集测试守住（见 `crates/zen-rules/tests/publish_seen_semantics.rs`、
+  `publish_seen_release_visibility.rs`）。
 - **冻结树**：装载完成后规则树不再修改，查询只读、无锁；节点使用紧凑 arena 表示，
-  避免 `Box` 指针与每节点分配。树的构建、去重和遍历在 `crates/zen-core/src/ruletree/` 与
-  `crates/zen-rules/src/store.rs`。
+  避免 `Box` 指针与每节点分配。2026-12-16 起采用 V2 布局（节点 3×u32 偏移 + 尾哨兵，
+  边 2B 偏移；对应 `crates/zen-core/src/ruletree/`），树的构建、去重和遍历在
+  `crates/zen-core/src/ruletree/` 与 `crates/zen-rules/src/store.rs`。
 - **匹配**：通用规则走分桶索引，域名/主机规则走主树；`$removeparam` 有参数反查索引；
-  需要正则的规则有独立兜底路径。匹配过程尽量复用请求期临时缓冲，避免每条规则一次分配。
+  需要正则的规则有独立兜底路径；跨规则同正文的编译正则通过 `regex_intern.rs` 复用。
+  请求侧候选在进入匹配前按动作前置条件剔除（`may_affect_request`），`$domain` 匹配走
+  `Domain` 解析期记录的正/负项标志与借用比较（无逐次 `format!` 分配）。匹配过程尽量复用
+  请求期临时缓冲，避免每条规则一次分配。
 - **请求上下文**：`zen-rules::Request` 持有 URL、主机、请求方法、来源、资源类型等；
   规则修饰符只读该上下文，不重新解析 URL。
 
 规则语义以官方 Go 实现为参照；对拍测试与差异说明见 `crates/zen-rules/tests/` 与
-`docs/COMPARISON_OFFICIAL.md` 的“语义与功能差距”一节。
+`docs/COMPARISON_OFFICIAL.md` 的 §6.2–§6.3（已对齐/未并入清单）。
 
 ## 4. 代理与网络层
 
@@ -71,8 +78,8 @@ zen-net：转发上游、改写响应、注入元素隐藏 / 脚本 / CSP，回�
   （见 `crates/zen-net/src/proxy/h2_style.rs` 与 `h2` 相关模块）。
 - **出站连接池**：按目标主机复用到上游/直连的连接，减少每条请求重新握手；出站 HTTP/2 与
   TLS 复用同一套池化路径。
-- **上游代理链**：支持 `http` / `https` / `socks5` / `socks5h`，1–4 跳与鉴权；失败显式报错，
-  不静默直连。
+- **上游代理**：支持 `http` / `https` / `socks5` / `socks5h` 的**单跳**上游与
+  Basic/RFC1929 鉴权；不支持多跳代理链（Go 基线同样单跳）。失败显式报错，不静默直连。
 - **系统集成**：系统代理/PAC 设置、自启动、单实例互斥、退出时恢复系统代理与证书；
   所有系统级改动在测试脚本中以快照+`finally` 还原并回读断言。
 - **订阅同步**：启动时先加载本地缓存，后台按 `filter.filterUpdateIntervalHours` 条件请求；
@@ -89,7 +96,8 @@ zen-net：转发上游、改写响应、注入元素隐藏 / 脚本 / CSP，回�
 
 - 配置目录与 Go 版一致：`%AppData%\Zen\config.json`；数据目录 `%LocalAppData%\Zen`；
   可用 `ZEN_PLUS_CONFIG_DIR` / `ZEN_PLUS_DATA_DIR` 覆盖（环境变量名保持兼容）。
-- `config.json` 与 Go 版逐键兼容，可直接沿用旧配置；迁移逻辑在 `zen-core/src/migrations.rs`。
+- `config.json` 与 Go 版逐键兼容，可直接沿用旧配置；迁移逻辑在 `zen-core/src/migrations.rs`
+  （legacy 迁移包含 v0.26.1 空操作与 v0.27.0，对齐 Go/官方行为）。
 - 命令行支持 `--start`、`--headless --port`、`--quit`、`--version` 等；`--headless` 不修改系统代理。
 
 ## 7. 验证与证据边界
@@ -97,9 +105,12 @@ zen-net：转发上游、改写响应、注入元素隐藏 / 脚本 / CSP，回�
 - Rust 单元/集成测试覆盖规则解析与匹配、代理协议、过滤器、界面渲染与实例退出；
   本轮发布快照的测试计数见 README。
 - 真实网络/长稳/验收证据来自内部测试记录，已把可公开的方法与数字汇总到
-  [COMPARISON_OFFICIAL.md](COMPARISON_OFFICIAL.md) 与 `bench/` 原始数据。
+  [COMPARISON_OFFICIAL.md](COMPARISON_OFFICIAL.md)；原始日志与探针数据保存在项目交付包，
+  不随公开仓库发布。
 - **未验证边界**：Windows 之外的平台未支持；QUIC/ECH 未实现；87 万条规则、HTTPS 解密热态、
-  真实浏览器整轮长测的 24 小时稳态仍未验证；这些限制在 README 与对比文档中逐条列出，不当作已通过。
+  真实浏览器整轮长测的 24 小时稳态仍未验证；受信脚本并集未启用、iframe 文档注入与
+  Service Worker 导航暂缓、真实代理/浏览器端到端未在合并后复跑；这些限制在 README 与
+  对比文档中逐条列出，不当作已通过。
 
 ## 8. 构建与仓库约定
 
