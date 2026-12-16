@@ -1432,16 +1432,19 @@ impl<T: PatternedRule> FrozenRuleStore<T> {
 
     /// 2026-12-17 响应路径优化：响应侧（`modify_res_frozen`）专用候选查询。
     ///
-    /// 与 [`Self::get_filtered_hosts_with_extra`] 结果集与顺序完全一致，仅跳过对响应
-    /// 不可能生效的候选（均由 prefilter 复核兜底，剪枝只减多取）：
+    /// 返回的是 [`Self::get_filtered_hosts_with_extra`] 的**子集**（顺序保持），不是
+    /// 完全相同的集合；仅跳过对响应不可能生效的候选（均由 prefilter 复核兜底，剪枝
+    /// 只减多取）：
     /// - `removeparam_by_param` 桶只含「match-all＋无动作修饰符＋查询修饰符全为 Exact
     ///   removeparam」的规则（`removeparam_index_keys` 的判据）；`modify_res` 不看查询、
     ///   且 `may_modify_res()` 为 false ⇒ 即便进候选也会被 prefilter 拒绝。响应侧跳过
     ///   query 分段扫描。
-    /// - `res_has_set_cookie == false` 时跳过 `cookie_any` 里的纯 cookie 规则：`actions`
-    ///   为空或仅 `Cookie`/`Redirect`，`Cookie::modify_res` 在无合法 `Set-Cookie` 行时
-    ///   直接返回 false、`Redirect` 响应侧 no-op；混合动作规则（`cookie_any_resp_non_cookie`）
-    ///   仍进候选。
+    /// - `res_has_set_cookie == false` 时跳过 `cookie_any` 里的纯 cookie 规则（`actions`
+    ///   为空或仅 `Cookie`/`Redirect`）：`Cookie::modify_res` 在无合法 `Set-Cookie` 行时
+    ///   直接返回 false、`Redirect` 响应侧 no-op；因此**无 Set-Cookie 响应下本函数不会
+    ///   返回这些纯 cookie 规则**（结果集比全量查询少它们）；唯一调用方
+    ///   `finish_modify_res` 的响应语义不受影响（prefilter 的 `may_modify_res` 也未放宽）。
+    ///   混合动作规则（`cookie_any_resp_non_cookie`）仍进候选。
     pub fn get_filtered_hosts_response<F>(
         &self,
         url: &str,

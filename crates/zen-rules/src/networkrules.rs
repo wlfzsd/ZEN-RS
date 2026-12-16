@@ -1604,9 +1604,10 @@ impl NetworkRules {
         // 这里用请求侧 `cancels_ctx`，`$document`/裸例外/条件型例外同样生效）。
         let ctx = ReqCtx::new(req);
         // 2026-12-17 响应路径优化（P1）：连续/相邻的纯 `$cookie` 规则合并成一次
-        // Set-Cookie 快照 + 逐条串行重写 + 一次回写。遇到任何非纯 cookie 规则先把批次
-        // 物化回 `res`，保证该规则看到与逐条 `modify_res` 相同的头状态（如
-        // `$removeheader=set-cookie`）；顺序、applied 列表与最终字节一致。
+        // Set-Cookie 快照 + 逐条串行重写 + 一次回写。每条规则改写后立即按 HeaderValue
+        // 校验并丢弃非法行（与旧逐条路径时序一致：后续规则看不到被丢弃的行，applied/
+        // rule_sources 也不计入）；遇到任何非纯 cookie 规则先把批次物化回 `res`，保证
+        // 该规则看到与逐条 `modify_res` 相同的头状态（如 `$removeheader=set-cookie`）。
         let mut cookie_batch: Option<CookieBatch> = None;
         for rule in primary {
             if exceptions.iter().any(|e| e.cancels_ctx(&rule, &ctx, false)) {
@@ -4779,6 +4780,219 @@ mod generic_gate_equivalence_tests {
             applied_cases > 0,
             "响应语料必须至少有一档真的产生改写（否则等价测试空转）"
         );
+    }
+
+    // 2026-12-17 B1 回归探针（来自独立 S4 `s4_resppath_20261217`）：
+    // `CookieBatch` 必须保持旧逐规则路径「每条规则改写后立即按 HeaderValue 校验并丢弃
+    // 非法行」的时序；后续同名纯 `$cookie` 规则不得看到/修复旧实现已丢弃的行。
+    const B1_INVALID_RULE: &str = "||example.com^$cookie=tracker;samesite=中文;maxage=0";
+    const B1_REPAIR_RULE: &str = "||example.com^$cookie=tracker;samesite=Lax";
+    const B1_REAPPLY_RULE: &str = "||example.com^$cookie=tracker";
+
+    fn response_rule_engine(rules: &[&str], freeze: bool) -> NetworkRules {
+        let net = NetworkRules::new();
+        for line in rules {
+            net.parse_rule(line, Some("resp-regression"))
+                .unwrap_or_else(|error| panic!("规则 {line} 应能解析：{error}"));
+        }
+        if freeze {
+            net.dedup();
+        }
+        net
+    }
+
+    /// 返回 `(applied raw 列表, rule_sources.rule 列表, 可解码 Set-Cookie 行, Set-Cookie 原始字节)`。
+    fn response_rule_outcome(
+        rules: &[&str],
+        set_cookies: &[&str],
+        freeze: bool,
+    ) -> (Vec<String>, Vec<String>, Vec<String>, Vec<Vec<u8>>) {
+        let net = response_rule_engine(rules, freeze);
+        let req = ReqInfo::new(Method::GET, "https://example.com/");
+        let mut res = ResInfo::new(200);
+        for line in set_cookies {
+            res.headers
+                .append("Set-Cookie", http::HeaderValue::from_str(line).unwrap());
+        }
+        let applied = net.modify_res(&req, &mut res).expect("modify_res");
+        let applied_raw = raws(&applied);
+        let sources: Vec<String> = res
+            .rule_sources
+            .iter()
+            .map(|source| source.rule.clone())
+            .collect();
+        let sc_text: Vec<String> = res
+            .headers
+            .get_all("Set-Cookie")
+            .iter()
+            .map(|value| value.to_str().unwrap_or("<non-utf8>").to_string())
+            .collect();
+        let sc_bytes: Vec<Vec<u8>> = res
+            .headers
+            .get_all("Set-Cookie")
+            .iter()
+            .map(|value| value.as_bytes().to_vec())
+            .collect();
+        (applied_raw, sources, sc_text, sc_bytes)
+    }
+
+    #[test]
+    fn b1_invalid_cookie_rows_dropped_before_following_cookie_rules_both_modes() {
+        let response = ["tracker=1; Path=/", "keep=2; Path=/"];
+        for freeze in [false, true] {
+            // ① repair：r1 产出非 ASCII SameSite → 立即丢弃；r2 不得“修复”该行。
+            let (applied, sources, sc, _) = response_rule_outcome(
+                &[B1_INVALID_RULE, B1_REPAIR_RULE],
+                &response,
+                freeze,
+            );
+            assert_eq!(
+                applied,
+                vec![B1_INVALID_RULE.to_string()],
+                "freeze={freeze} repair applied"
+            );
+            assert_eq!(sources, applied, "freeze={freeze} repair rule_sources");
+            assert_eq!(
+                sc,
+                vec!["keep=2; Path=/".to_string()],
+                "freeze={freeze} repair Set-Cookie"
+            );
+
+            // ② reapply：r2 仍非法 → 最终头同旧实现，applied/rule_sources 不得多计 r2。
+            let (applied, sources, sc, _) = response_rule_outcome(
+                &[B1_INVALID_RULE, B1_REAPPLY_RULE],
+                &response,
+                freeze,
+            );
+            assert_eq!(
+                applied,
+                vec![B1_INVALID_RULE.to_string()],
+                "freeze={freeze} reapply applied"
+            );
+            assert_eq!(sources, applied, "freeze={freeze} reapply rule_sources");
+            assert_eq!(
+                sc,
+                vec!["keep=2; Path=/".to_string()],
+                "freeze={freeze} reapply Set-Cookie"
+            );
+
+            // ③ 同名多值 + 顺序：两条 tracker 都应在 r1 后丢弃，keep 位置/字节不变。
+            let (applied, sources, sc, _) = response_rule_outcome(
+                &[B1_INVALID_RULE, B1_REPAIR_RULE],
+                &["tracker=1; Path=/", "keep=2; Path=/", "tracker=3; Secure"],
+                freeze,
+            );
+            assert_eq!(
+                applied,
+                vec![B1_INVALID_RULE.to_string()],
+                "freeze={freeze} multi-value applied"
+            );
+            assert_eq!(sources, applied, "freeze={freeze} multi-value rule_sources");
+            assert_eq!(
+                sc,
+                vec!["keep=2; Path=/".to_string()],
+                "freeze={freeze} multi-value Set-Cookie"
+            );
+        }
+    }
+
+    #[test]
+    fn b1_response_cookie_batch_edge_cases_both_modes() {
+        for freeze in [false, true] {
+            // 无 Set-Cookie：不命中、不改头、无 applied/rule_sources。
+            let (applied, sources, sc, bytes) = response_rule_outcome(
+                &[B1_INVALID_RULE, B1_REPAIR_RULE],
+                &[],
+                freeze,
+            );
+            assert!(applied.is_empty(), "freeze={freeze} empty applied");
+            assert!(sources.is_empty(), "freeze={freeze} empty sources");
+            assert!(sc.is_empty() && bytes.is_empty(), "freeze={freeze} empty headers");
+
+            // 无 '=' 行：不参与匹配；其它行被丢弃/回写时按原顺序保留。
+            let (applied, sources, sc, _) = response_rule_outcome(
+                &[B1_INVALID_RULE, B1_REPAIR_RULE],
+                &["noeq", "tracker=1; Path=/", "keep=2; Path=/"],
+                freeze,
+            );
+            assert_eq!(
+                applied,
+                vec![B1_INVALID_RULE.to_string()],
+                "freeze={freeze} no-eq applied"
+            );
+            assert_eq!(sources, applied, "freeze={freeze} no-eq rule_sources");
+            assert_eq!(
+                sc,
+                vec!["noeq".to_string(), "keep=2; Path=/".to_string()],
+                "freeze={freeze} no-eq Set-Cookie"
+            );
+
+            // 混合动作顺序：cookie 批 → removeheader 前先 flush，随后整头被删，
+            // 后续纯 cookie 规则无行可见。
+            let removeheader = "||example.com^$removeheader=set-cookie";
+            let (applied, sources, sc, bytes) = response_rule_outcome(
+                &[B1_REPAIR_RULE, removeheader, B1_REAPPLY_RULE],
+                &["tracker=1; Path=/", "keep=2; Path=/"],
+                freeze,
+            );
+            assert_eq!(
+                applied,
+                vec![B1_REPAIR_RULE.to_string(), removeheader.to_string()],
+                "freeze={freeze} mixed applied"
+            );
+            assert_eq!(sources, applied, "freeze={freeze} mixed rule_sources");
+            assert!(
+                sc.is_empty() && bytes.is_empty(),
+                "freeze={freeze} mixed Set-Cookie must be removed"
+            );
+
+            // 非法 UTF-8 行：to_str() 失败不参与名字匹配；无规则命中时原样保留。
+            let net = response_rule_engine(&[B1_REAPPLY_RULE], freeze);
+            let req = ReqInfo::new(Method::GET, "https://example.com/");
+            let mut res = ResInfo::new(200);
+            res.headers.append(
+                "Set-Cookie",
+                http::HeaderValue::from_bytes(b"tracker=1; x=\xff").unwrap(),
+            );
+            res.headers.append(
+                "Set-Cookie",
+                http::HeaderValue::from_str("keep=2; Path=/").unwrap(),
+            );
+            let applied = net.modify_res(&req, &mut res).expect("modify_res");
+            assert!(applied.is_empty(), "freeze={freeze} invalid-utf8 no match");
+            assert_eq!(
+                res.headers.get_all("Set-Cookie").iter().count(),
+                2,
+                "freeze={freeze} invalid-utf8 must stay untouched without a match"
+            );
+
+            // 有其它合法行命中并触发回写时：非法 UTF-8 行随旧实现整表重建被丢弃。
+            let keep_rule = "||example.com^$cookie=keep;samesite=Lax";
+            let net = response_rule_engine(&[keep_rule], freeze);
+            let mut res = ResInfo::new(200);
+            res.headers.append(
+                "Set-Cookie",
+                http::HeaderValue::from_bytes(b"tracker=1; x=\xff").unwrap(),
+            );
+            res.headers.append(
+                "Set-Cookie",
+                http::HeaderValue::from_str("keep=2; Path=/").unwrap(),
+            );
+            let applied = net.modify_res(&req, &mut res).expect("modify_res");
+            assert_eq!(raws(&applied), vec![keep_rule.to_string()], "freeze={freeze} utf8 rebuild applied");
+            let sc: Vec<Vec<u8>> = res
+                .headers
+                .get_all("Set-Cookie")
+                .iter()
+                .map(|value| value.as_bytes().to_vec())
+                .collect();
+            assert_eq!(sc.len(), 1, "freeze={freeze} utf8 rebuild drops invalid row");
+            assert!(
+                sc[0].starts_with(b"keep=2; Path=/; Max-Age=0;"),
+                "freeze={freeze} utf8 rebuild keeps rewritten valid row: {:?}",
+                String::from_utf8_lossy(&sc[0])
+            );
+        }
     }
 
     /// 闸门为假 ⇒ 该规则对这条请求**确实**什么都改不了（与 `finish_modify_req` 用到的
