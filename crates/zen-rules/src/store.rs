@@ -938,6 +938,12 @@ impl<T: PatternedRule> RuleStore<T> {
         self.all.clone()
     }
 
+    /// 1b-C（2026-12-16）：借用全量视图（装载序）——badfilter/coverage 扫描直接遍历，
+    /// 省掉 `collect_all()` 的 865k `Arc` clone 与 `Vec` 分配（判定/顺序不变）。
+    pub(crate) fn all_slice(&self) -> &[T] {
+        &self.all
+    }
+
     /// 取走"插入期去重丢弃"的计数（覆盖去重报告用）。
     pub fn take_duplicate_count(&mut self) -> usize {
         std::mem::take(&mut self.duplicates)

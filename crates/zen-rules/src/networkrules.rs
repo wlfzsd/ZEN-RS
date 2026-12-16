@@ -22,7 +22,7 @@ use zen_core::types::{ReqInfo, ResInfo};
 use zen_core::{ErrorKind, ZenError};
 
 use crate::badfilter::BadfilterRegistry;
-use crate::dedup::{coverage_dedup_store, coverage_info_ref};
+use crate::dedup::{coverage_dedup_store, coverage_info_ref, FnvBuild};
 use crate::error::RuleError;
 use crate::exception::ExceptionRule;
 use crate::modifier::{Condition, Domain};
@@ -1689,16 +1689,24 @@ impl NetworkRules {
             return 0;
         }
 
-        // 借用/下标视图：`registry.entries()` 与 `rules` 同序一一对应（同一次循环 add），
-        // 所以登记项下标可以直接指回它的 `disable_key`；`full_texts` 只拷贝 122 条登记键。
-        let full_texts: std::collections::HashSet<&str> = registry
-            .entries()
-            .iter()
-            .map(|entry| entry.full_text.as_str())
-            .collect();
-        let mut partial_by_key: HashMap<u32, Vec<usize>> = HashMap::new();
+        // 1b-C（2026-12-16）：badfilter 扫描收束（判定与顺序逐条不变）：
+        // - 整条禁用改 `full_by_key`（FNV-1a 32 ← `full_text` 字节）：装载期只对 122 条
+        //   登记键算指纹，扫描期每条规则只算一次 `raw()` 的 FNV 并查 u32 表；命中后回比
+        //   `entries[index].full_text == raw` 原文（32 位碰撞只多一次字符串比较）；
+        // - 域级部分禁用 `partial_by_key` 改 `FnvBuild`（u32 键）；
+        // - `drop_ids` 改 `FnvBuild`（usize 键，retain 里 ~85 万次查表）；
+        // - 扫描直接借 `all_slice()`，省掉 `collect_all()` 的 865k Arc 克隆 / Vec 分配。
+        let entries = registry.entries();
+        let mut full_by_key: HashMap<u32, Vec<usize>, FnvBuild> = HashMap::with_hasher(FnvBuild);
+        for (index, entry) in entries.iter().enumerate() {
+            full_by_key
+                .entry(crate::rule::fnv1a32(entry.full_text.as_bytes(), 0x811c_9dc5))
+                .or_default()
+                .push(index);
+        }
+        let mut partial_by_key: HashMap<u32, Vec<usize>, FnvBuild> = HashMap::with_hasher(FnvBuild);
         for (index, rule) in rules.iter().enumerate() {
-            if registry.entries()[index].domains.is_some() {
+            if entries[index].domains.is_some() {
                 partial_by_key
                     .entry(rule.disable_key())
                     .or_default()
@@ -1710,42 +1718,60 @@ impl NetworkRules {
         let mut disabled = 0usize;
         // 待摘除规则的元素身份（`Arc::as_ptr`）：`retain` 要扫五个集合（≈125 万次判定），
         // 按文本判会逐次解引用独立的 `Rule` 堆对象（随机访存），按身份判只是一次查表。
-        let mut drop_ids: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut drop_ids: std::collections::HashSet<usize, FnvBuild> =
+            std::collections::HashSet::with_hasher(FnvBuild);
 
-        let primary_all = build.primary.collect_all();
-        for rule in primary_all {
-            if full_texts.contains(&rule.raw()) {
-                drop_ids.insert(Arc::as_ptr(&rule) as usize);
-                state.full.insert(rule.raw().to_string());
-                disabled += 1;
-                continue;
+        for rule in build.primary.all_slice() {
+            let raw = rule.raw();
+            if !full_by_key.is_empty() {
+                if let Some(indices) =
+                    full_by_key.get(&crate::rule::fnv1a32(raw.as_bytes(), 0x811c_9dc5))
+                {
+                    if indices.iter().any(|&index| entries[index].full_text == raw) {
+                        drop_ids.insert(Arc::as_ptr(rule) as usize);
+                        state.full.insert(raw.to_string());
+                        disabled += 1;
+                        continue;
+                    }
+                }
             }
-            if let Some(indices) = partial_by_key.get(&rule.disable_key()) {
-                if let Some((text, domains)) = Self::match_partial(&registry, indices, &rule) {
-                    state
-                        .partial
-                        .entry(rule.disable_key())
-                        .or_default()
-                        .push(PartialDisable { text, domains });
+            if !partial_by_key.is_empty() {
+                if let Some(indices) = partial_by_key.get(&rule.disable_key()) {
+                    if let Some((text, domains)) = Self::match_partial(&registry, indices, rule) {
+                        state
+                            .partial
+                            .entry(rule.disable_key())
+                            .or_default()
+                            .push(PartialDisable { text, domains });
+                    }
                 }
             }
         }
 
-        for exception in build.exceptions.collect_all() {
+        for exception in build.exceptions.all_slice() {
             let rule = &exception.rule;
-            if full_texts.contains(&rule.raw()) {
-                drop_ids.insert(Arc::as_ptr(&exception) as usize);
-                state.full.insert(rule.raw().to_string());
-                disabled += 1;
-                continue;
+            let raw = rule.raw();
+            if !full_by_key.is_empty() {
+                if let Some(indices) =
+                    full_by_key.get(&crate::rule::fnv1a32(raw.as_bytes(), 0x811c_9dc5))
+                {
+                    if indices.iter().any(|&index| entries[index].full_text == raw) {
+                        drop_ids.insert(Arc::as_ptr(exception) as usize);
+                        state.full.insert(raw.to_string());
+                        disabled += 1;
+                        continue;
+                    }
+                }
             }
-            if let Some(indices) = partial_by_key.get(&rule.disable_key()) {
-                if let Some((text, domains)) = Self::match_partial(&registry, indices, rule) {
-                    state
-                        .partial
-                        .entry(rule.disable_key())
-                        .or_default()
-                        .push(PartialDisable { text, domains });
+            if !partial_by_key.is_empty() {
+                if let Some(indices) = partial_by_key.get(&rule.disable_key()) {
+                    if let Some((text, domains)) = Self::match_partial(&registry, indices, rule) {
+                        state
+                            .partial
+                            .entry(rule.disable_key())
+                            .or_default()
+                            .push(PartialDisable { text, domains });
+                    }
                 }
             }
         }

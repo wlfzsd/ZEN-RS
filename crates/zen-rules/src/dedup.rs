@@ -214,7 +214,9 @@ pub fn coverage_dedup_store<T: PatternedRule>(
 ) -> usize {
     let profile = std::env::var_os("ZEN_DEDUP_PROFILE").is_some();
     let t0 = std::time::Instant::now();
-    let all = store.collect_all();
+    // 1b-C（2026-12-16）：只读借用 `all`（不再 clone 整条规则句柄 Vec≈14MB/6.4ms）。
+    let all = store.all_slice();
+    let all_len = all.len();
     let t_collect = t0.elapsed();
 
     // 已登记 owner 的域名：单表 `(签名, 域名) -> 覆盖种类位`（位 1=caret、位 2=bare）。
@@ -227,20 +229,39 @@ pub fn coverage_dedup_store<T: PatternedRule>(
     // - 哈希器换 FNV-1a：键是短域名/指针值，SipHash 的每字节 1.2ns 在 ~2M 次查表上白付。
     // 依据: 本函数 pass1/pass2 判定矩阵（同旧实现逐分支对照）；移除: 规则数降到可忽略或
     // 域名集合改成全局驻留时。
-    let mut owners: HashMap<(CoverageSignature, &str), u8, FnvBuild> = HashMap::with_hasher(FnvBuild);
+    let mut owners: HashMap<(CoverageSignature, &str), u8, FnvBuild> =
+        HashMap::with_capacity_and_hasher(all_len / 3, FnvBuild);
     // 待删规则 = 元素身份（`Arc::as_ptr`）：只登记真正被覆盖的那 ~1 万条。
     //
     // 为什么不用 `(pattern, 签名)` 文本键：判定矩阵在 `retain` 里还要再扫五个集合
     // （≈125 万次），每次文本判定都要解引用到独立的 `Rule` 堆对象（随机访存，实测
     // retain 一段 281ms）。身份键把第三趟退化成"指针值 → 小集合"查表，且与哪些规则
     // 被覆盖完全一致（同一 `RuleStore` 内的克隆共享同一 `Arc`）。
-    let mut drop_ids: HashSet<usize, FnvBuild> = HashSet::with_hasher(FnvBuild);
+    let mut drop_ids: HashSet<usize, FnvBuild> =
+        HashSet::with_capacity_and_hasher(16 * 1024, FnvBuild);
+    // pass1 → pass2 的紧凑信息表（仅本次调用栈上存活）：`tags[i]` 与 `all[i]` 对齐，
+    // 0=不参与；否则 1 + (签名两位 << 2 | kind)，kind: 0=caret、1=bare、2=domain-rest。
+    // 1b-C（2026-12-16）：`info_of` 判定（coverage_eligible 读多个 Rule 位 + classify +
+    // 豁免位）只算一次；pass 2 复用本表，不再二次解引用 `Rule` 重算 `info_of`
+    // （剖面 pass1=51.0ms/pass2=38.5ms，pass2 的 Rule 随机访存是大头；判定矩阵逐分支不变）。
+    let mut tags: Vec<u8> = vec![0u8; all_len];
+    let mut domains: Vec<&str> = Vec::with_capacity(all_len / 2);
     let mut n_elig = 0usize;
 
     // pass 1：登记 owner（装载序第一份）。
-    for item in &all {
+    for (idx, item) in all.iter().enumerate() {
         let Some(info) = info_of(item) else { continue };
         n_elig += 1;
+        let sig = (info.signature.document as u8)
+            | ((info.signature.all as u8) << 1)
+            | ((info.signature.important as u8) << 2);
+        let kind = match info.kind {
+            CoverageKind::PureCaret => 0u8,
+            CoverageKind::PureBare => 1u8,
+            CoverageKind::DomainRest => 2u8,
+        };
+        tags[idx] = 1 + (sig << 2) + kind;
+        domains.push(info.domain);
         let flag = match info.kind {
             CoverageKind::PureCaret => FLAG_CARET,
             CoverageKind::PureBare => FLAG_BARE,
@@ -251,28 +272,42 @@ pub fn coverage_dedup_store<T: PatternedRule>(
     let t_pass1 = t0.elapsed();
 
     // pass 2：判定覆盖（祖先一律借用 `&str` 查表，零分配、每祖先一次查找）。
-    for item in &all {
-        let Some(info) = info_of(item) else { continue };
+    // 1b-C：复用 pass 1 的 `tags`/`domains`，不重算 `info_of`；`Rule` 只在被覆盖时经
+    // `identity_of` 读 `Arc::as_ptr`（句柄槽位，不触达独立堆对象）。
+    let mut k = 0usize;
+    for (idx, item) in all.iter().enumerate() {
+        let packed = tags[idx];
+        if packed == 0 {
+            continue;
+        }
+        let tag = packed - 1;
+        let kind = tag & 3;
+        let sig = tag >> 2;
+        let signature = CoverageSignature {
+            document: sig & 1 != 0,
+            all: sig & 2 != 0,
+            important: sig & 4 != 0,
+        };
+        let domain = domains[k];
+        k += 1;
         // 判定规则逐条对照旧实现（`CoverageKind` 分支）：
         //   PureCaret  ← 祖先域的 caret **或** bare
         //   PureBare   ← 祖先域的 bare（caret 比 bare 窄，不能覆盖）
         //   DomainRest ← 同域 caret/bare，或祖先域 caret/bare
-        let covered = match info.kind {
-            CoverageKind::PureCaret => ancestors(info.domain)
-                .any(|ancestor| owners.get(&(info.signature, ancestor)).is_some_and(|flags| *flags != 0)),
-            CoverageKind::PureBare => {
-                ancestors(info.domain).any(|ancestor| {
-                    owners
-                        .get(&(info.signature, ancestor))
-                        .is_some_and(|flags| *flags & FLAG_BARE != 0)
-                })
-            }
-            CoverageKind::DomainRest => {
+        let covered = match kind {
+            0 => ancestors(domain)
+                .any(|ancestor| owners.get(&(signature, ancestor)).is_some_and(|flags| *flags != 0)),
+            1 => ancestors(domain).any(|ancestor| {
                 owners
-                    .get(&(info.signature, info.domain))
+                    .get(&(signature, ancestor))
+                    .is_some_and(|flags| *flags & FLAG_BARE != 0)
+            }),
+            _ => {
+                owners
+                    .get(&(signature, domain))
                     .is_some_and(|flags| *flags != 0)
-                    || ancestors(info.domain)
-                        .any(|ancestor| owners.get(&(info.signature, ancestor)).is_some_and(|flags| *flags != 0))
+                    || ancestors(domain)
+                        .any(|ancestor| owners.get(&(signature, ancestor)).is_some_and(|flags| *flags != 0))
             }
         };
         if covered {
@@ -280,21 +315,27 @@ pub fn coverage_dedup_store<T: PatternedRule>(
         }
     }
     let t_pass2 = t0.elapsed();
+    let n_owners = owners.len();
+    // 释放借用 `all` 的临时表，随后才能 `&mut store` 做 retain（语义不受影响）。
+    drop(owners);
+    drop(domains);
+    drop(tags);
 
     if drop_ids.is_empty() {
         return 0;
     }
     // retain 只按身份查待删集合：不解引用 `Rule`、不拼任何字符串。
     // F（2026-12-16）：树剪枝由 store 延迟到 freeze（谓词须 `'static`，克隆小集合）。
-    let keep_set = drop_ids.clone();
-    let removed = store.retain_by_identity(identity_of, move |id| !keep_set.contains(&id));
+    // 1b-C（2026-12-16）：直接把 `drop_ids` 移进谓词（省一次 ~12k 条克隆与二次分配）。
+    let dropped = drop_ids.len();
+    let removed = store.retain_by_identity(identity_of, move |id| !drop_ids.contains(&id));
     if profile {
         eprintln!(
             "[dedup.rs] rules={} eligible={} owners={} drop_ids={} removed={} collect={:?} pass1={:?} pass2={:?} retain={:?} total={:?}",
-            all.len(),
+            all_len,
             n_elig,
-            owners.len(),
-            drop_ids.len(),
+            n_owners,
+            dropped,
             removed,
             t_collect,
             t_pass1 - t_collect,
@@ -317,10 +358,10 @@ const FLAG_BARE: u8 = 2;
 /// ~15 字节，SipHash 约 1.2ns/字节；FNV-1a 约 0.35ns/字节。表不对外暴露、
 /// 不参与任何输出顺序（`drop_ids` 仅做成员判定），因此换哈希器不改变任何判定。
 #[derive(Default, Clone, Copy)]
-struct FnvBuild;
+pub(crate) struct FnvBuild;
 
 /// 见 [`FnvBuild`] 的说明。
-struct FnvHasher(u64);
+pub(crate) struct FnvHasher(u64);
 
 impl Default for FnvHasher {
     fn default() -> Self {
