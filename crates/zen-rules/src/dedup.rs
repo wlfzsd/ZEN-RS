@@ -24,6 +24,7 @@
 //! 只在"登记 owner"与"登记待删"时按唯一键分配（约十几万次，且已先去重）。
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 
 use crate::rule::Rule;
 use crate::store::{PatternedRule, RuleStore};
@@ -211,41 +212,45 @@ pub fn coverage_dedup_store<T: PatternedRule>(
     info_of: impl Fn(&T) -> Option<CoverageInfoRef<'_>>,
     identity_of: impl Fn(&T) -> usize,
 ) -> usize {
+    let profile = std::env::var_os("ZEN_DEDUP_PROFILE").is_some();
+    let t0 = std::time::Instant::now();
     let all = store.collect_all();
+    let t_collect = t0.elapsed();
 
-    // 已登记 owner 的域名：按覆盖签名分组（签名不同互不影响，与旧 `(signature, domain)` 键等价）。
-    // 值是 `String`（`String: Borrow<str>`）以便 pass 2 用祖先 `&str` 直接查、不再逐祖先分配。
-    let mut caret: HashMap<CoverageSignature, HashSet<String>> = HashMap::new();
-    let mut bare: HashMap<CoverageSignature, HashSet<String>> = HashMap::new();
+    // 已登记 owner 的域名：单表 `(签名, 域名) -> 覆盖种类位`（位 1=caret、位 2=bare）。
+    //
+    // 2026-12-16 装载侧优化（仍不改任何判定）：
+    // - 域名借用 `all` 里规则的 `pattern` 切片（`&str`），**零 `String` 分配**——旧实现
+    //   每条 eligible 规则先 `contains` 再 `to_string()` 分配，百万级规则期峰值涨 40MB+；
+    // - 旧实现 caret/bare 两张 `HashMap<签名, HashSet<String>>`，pass 2 每个祖先要查 2 次
+    //   外层表 + 2 次内层表；合并成一张 `(签名, &str)` 表后每个祖先只查 1 次；
+    // - 哈希器换 FNV-1a：键是短域名/指针值，SipHash 的每字节 1.2ns 在 ~2M 次查表上白付。
+    // 依据: 本函数 pass1/pass2 判定矩阵（同旧实现逐分支对照）；移除: 规则数降到可忽略或
+    // 域名集合改成全局驻留时。
+    let mut owners: HashMap<(CoverageSignature, &str), u8, FnvBuild> = HashMap::with_hasher(FnvBuild);
     // 待删规则 = 元素身份（`Arc::as_ptr`）：只登记真正被覆盖的那 ~1 万条。
     //
     // 为什么不用 `(pattern, 签名)` 文本键：判定矩阵在 `retain` 里还要再扫五个集合
     // （≈125 万次），每次文本判定都要解引用到独立的 `Rule` 堆对象（随机访存，实测
     // retain 一段 281ms）。身份键把第三趟退化成"指针值 → 小集合"查表，且与哪些规则
     // 被覆盖完全一致（同一 `RuleStore` 内的克隆共享同一 `Arc`）。
-    let mut drop_ids: HashSet<usize> = HashSet::new();
+    let mut drop_ids: HashSet<usize, FnvBuild> = HashSet::with_hasher(FnvBuild);
+    let mut n_elig = 0usize;
 
     // pass 1：登记 owner（装载序第一份）。
     for item in &all {
         let Some(info) = info_of(item) else { continue };
-        match info.kind {
-            CoverageKind::PureCaret => {
-                let set = caret.entry(info.signature).or_default();
-                if !set.contains(info.domain) {
-                    set.insert(info.domain.to_string());
-                }
-            }
-            CoverageKind::PureBare => {
-                let set = bare.entry(info.signature).or_default();
-                if !set.contains(info.domain) {
-                    set.insert(info.domain.to_string());
-                }
-            }
-            CoverageKind::DomainRest => {}
-        }
+        n_elig += 1;
+        let flag = match info.kind {
+            CoverageKind::PureCaret => FLAG_CARET,
+            CoverageKind::PureBare => FLAG_BARE,
+            CoverageKind::DomainRest => continue,
+        };
+        *owners.entry((info.signature, info.domain)).or_insert(0) |= flag;
     }
+    let t_pass1 = t0.elapsed();
 
-    // pass 2：判定覆盖（祖先一律借用 `&str` 查表，零分配）。
+    // pass 2：判定覆盖（祖先一律借用 `&str` 查表，零分配、每祖先一次查找）。
     for item in &all {
         let Some(info) = info_of(item) else { continue };
         // 判定规则逐条对照旧实现（`CoverageKind` 分支）：
@@ -253,40 +258,94 @@ pub fn coverage_dedup_store<T: PatternedRule>(
         //   PureBare   ← 祖先域的 bare（caret 比 bare 窄，不能覆盖）
         //   DomainRest ← 同域 caret/bare，或祖先域 caret/bare
         let covered = match info.kind {
-            CoverageKind::PureCaret => ancestors(info.domain).any(|ancestor| {
-                any_hit(&caret, info.signature, ancestor)
-                    || any_hit(&bare, info.signature, ancestor)
-            }),
+            CoverageKind::PureCaret => ancestors(info.domain)
+                .any(|ancestor| owners.get(&(info.signature, ancestor)).is_some_and(|flags| *flags != 0)),
             CoverageKind::PureBare => {
-                ancestors(info.domain).any(|ancestor| any_hit(&bare, info.signature, ancestor))
+                ancestors(info.domain).any(|ancestor| {
+                    owners
+                        .get(&(info.signature, ancestor))
+                        .is_some_and(|flags| *flags & FLAG_BARE != 0)
+                })
             }
             CoverageKind::DomainRest => {
-                any_hit(&caret, info.signature, info.domain)
-                    || any_hit(&bare, info.signature, info.domain)
-                    || ancestors(info.domain).any(|ancestor| {
-                        any_hit(&caret, info.signature, ancestor)
-                            || any_hit(&bare, info.signature, ancestor)
-                    })
+                owners
+                    .get(&(info.signature, info.domain))
+                    .is_some_and(|flags| *flags != 0)
+                    || ancestors(info.domain)
+                        .any(|ancestor| owners.get(&(info.signature, ancestor)).is_some_and(|flags| *flags != 0))
             }
         };
         if covered {
             drop_ids.insert(identity_of(item));
         }
     }
+    let t_pass2 = t0.elapsed();
 
     if drop_ids.is_empty() {
         return 0;
     }
     // retain 只按身份查待删集合：不解引用 `Rule`、不拼任何字符串。
     let removed = store.retain_by_identity(identity_of, |id| !drop_ids.contains(&id));
+    if profile {
+        eprintln!(
+            "[dedup.rs] rules={} eligible={} owners={} drop_ids={} removed={} collect={:?} pass1={:?} pass2={:?} retain={:?} total={:?}",
+            all.len(),
+            n_elig,
+            owners.len(),
+            drop_ids.len(),
+            removed,
+            t_collect,
+            t_pass1 - t_collect,
+            t_pass2 - t_pass1,
+            t0.elapsed() - t_pass2,
+            t0.elapsed()
+        );
+    }
     removed
 }
 
-/// 该签名下是否已登记这个域名（`&str` 查 `HashSet<String>`，零分配）。
-fn any_hit(
-    set: &HashMap<CoverageSignature, HashSet<String>>,
-    signature: CoverageSignature,
-    name: &str,
-) -> bool {
-    set.get(&signature).is_some_and(|names| names.contains(name))
+/// owner 域名表里的覆盖种类位：`PureCaret` owner。
+const FLAG_CARET: u8 = 1;
+/// owner 域名表里的覆盖种类位：`PureBare` owner。
+const FLAG_BARE: u8 = 2;
+
+/// FNV-1a 64 的 `BuildHasher`（只用于装载期去重内部查表，键为短域名/指针身份）。
+///
+/// 为什么不沿用标准 SipHash：pass 2 对百万级规则的每个祖先各查一次表，域名平均
+/// ~15 字节，SipHash 约 1.2ns/字节；FNV-1a 约 0.35ns/字节。表不对外暴露、
+/// 不参与任何输出顺序（`drop_ids` 仅做成员判定），因此换哈希器不改变任何判定。
+#[derive(Default, Clone, Copy)]
+struct FnvBuild;
+
+/// 见 [`FnvBuild`] 的说明。
+struct FnvHasher(u64);
+
+impl Default for FnvHasher {
+    fn default() -> Self {
+        // FNV-1a 64 偏移基准（`Hasher::default` 的起点必须是它，不能是 0）。
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for FnvHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut hash = self.0;
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = hash;
+    }
+}
+
+impl BuildHasher for FnvBuild {
+    type Hasher = FnvHasher;
+
+    fn build_hasher(&self) -> FnvHasher {
+        FnvHasher::default()
+    }
 }
