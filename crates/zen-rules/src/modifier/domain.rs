@@ -29,6 +29,10 @@ const TWO_LEVEL_SUFFIXES: &[&str] = &[
 #[derive(Debug, Clone, Default)]
 pub struct Domain {
     entries: Vec<DomainEntry>,
+    /// 是否含正向条目（无正向条目时语义为"除排除项外全部匹配"）。
+    has_positive: bool,
+    /// 是否含排除条目；没有时 `matches_hostname` 可单遍、命中即返回。
+    has_negative: bool,
 }
 
 impl Domain {
@@ -59,7 +63,13 @@ impl Domain {
             });
         }
 
-        Ok(Self { entries })
+        let has_positive = entries.iter().any(|e| !e.negative);
+        let has_negative = entries.iter().any(|e| e.negative);
+        Ok(Self {
+            entries,
+            has_positive,
+            has_negative,
+        })
     }
 
     pub fn entries(&self) -> &[DomainEntry] {
@@ -125,21 +135,26 @@ impl Domain {
         // 差异: Go domain.go:41-43 对混合取反直接报错（`a.com|~b.a.com` 无法表达），
         // `docs/RULE_MATRIX.md` B9 要求支持排除项 | 依据: RULE_MATRIX.md:44
         // | 移除: 上游 Go 支持逐条排除后回退到整表取反。
-        let has_positive = self.entries.iter().any(|e| !e.negative);
-        let positive_match = self
+        // 热路径：语料里 7250/7385 条 `$domain` 无排除项 ⇒ 单遍扫描、命中即返回；
+        // 含排除项时先扫排除项（命中即 false），再扫正向项。结果与原三遍写法逐例等价
+        // （tests::matrix_matches_legacy 对拍）。
+        if !self.has_negative {
+            if !self.has_positive {
+                return true;
+            }
+            return self.entries.iter().any(|e| e.kind.matches_domain(hostname));
+        }
+        if self
             .entries
             .iter()
-            .any(|e| !e.negative && e.kind.matches_domain(hostname));
-        let negative_match = self
-            .entries
-            .iter()
-            .any(|e| e.negative && e.kind.matches_domain(hostname));
-
-        if negative_match {
+            .any(|e| e.negative && e.kind.matches_domain(hostname))
+        {
             return false;
         }
-        if has_positive {
-            positive_match
+        if self.has_positive {
+            self.entries
+                .iter()
+                .any(|e| !e.negative && e.kind.matches_domain(hostname))
         } else {
             true
         }
@@ -230,7 +245,16 @@ impl DomainEntryKind {
     fn matches_domain(&self, domain: &str) -> bool {
         match self {
             Self::Regular(regular) => {
-                domain == regular || domain.ends_with(&format!(".{}", regular))
+                // 等价于 `domain == regular || domain.ends_with(&format!(".{regular}"))`，
+                // 但不做每次比较一次的字符串分配（与 denyallow.rs 同式）。
+                let d = domain.as_bytes();
+                let r = regular.as_bytes();
+                if d == r {
+                    return true;
+                }
+                d.len() > r.len()
+                    && d[d.len() - r.len() - 1] == b'.'
+                    && &d[d.len() - r.len()..] == r
             }
             Self::Tld(tld) => match effective_tld_plus_one(domain) {
                 Some(suffix) => match suffix.find('.') {
@@ -293,26 +317,364 @@ fn split_domain_entries(value: &str) -> Vec<String> {
 }
 
 /// 近似 `publicsuffix.EffectiveTLDPlusOne`：`www.example.co.uk` → `example.co.uk`。
-pub(crate) fn effective_tld_plus_one(domain: &str) -> Option<String> {
+///
+/// 返回 `domain` 的借用切片（不分配）；调用方按 `&str` 使用。
+pub(crate) fn effective_tld_plus_one(domain: &str) -> Option<&str> {
     let domain = domain.trim_end_matches('.');
-    let labels: Vec<&str> = domain.split('.').collect();
-    if labels.len() < 2 {
+    let last_dot = domain.rfind('.')?;
+    // 最后两段的起点：最后一个 '.' 之前的那个 '.' 之后（没有则从 0 开始）。
+    let last_two_start = domain[..last_dot].rfind('.').map(|i| i + 1).unwrap_or(0);
+    let last_two = &domain[last_two_start..];
+    if !TWO_LEVEL_SUFFIXES.contains(&last_two) {
+        return Some(last_two);
+    }
+    if last_two_start == 0 {
+        // 只有两段（如 `co.uk`）⇒ 无 eTLD+1。
         return None;
     }
-
-    let last_two = labels[labels.len() - 2..].join(".");
-    if TWO_LEVEL_SUFFIXES.contains(&last_two.as_str()) {
-        if labels.len() < 3 {
-            return None;
-        }
-        return Some(labels[labels.len() - 3..].join("."));
-    }
-
-    Some(last_two)
+    // 三段起取最后三段；原实现 `labels.len() < 3` 判空与 `.` 前缀等边界由上述切片对齐。
+    let before = &domain[..last_two_start - 1];
+    let third_start = before.rfind('.').map(|i| i + 1).unwrap_or(0);
+    Some(&domain[third_start..])
 }
 
 /// 取 URL 主机名（小写）。Go: `RefererHostname`（domain.go:196）。
 pub(crate) fn host_of(raw: &str) -> Option<String> {
     let parsed = Url::parse(raw).ok()?;
     parsed.host_str().map(|h| h.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rule::ReqCtx;
+    use http::Method;
+    use zen_core::types::ReqInfo;
+
+    fn dom(spec: &str) -> Domain {
+        Domain::parse(&format!("domain={spec}")).expect("domain 解析应成功")
+    }
+
+    /// 参考实现（优化前的三遍扫描 + `format!` 版本），用于逐例对拍新实现语义。
+    fn legacy_effective_tld_plus_one(domain: &str) -> Option<String> {
+        let domain = domain.trim_end_matches('.');
+        let labels: Vec<&str> = domain.split('.').collect();
+        if labels.len() < 2 {
+            return None;
+        }
+        let last_two = labels[labels.len() - 2..].join(".");
+        if TWO_LEVEL_SUFFIXES.contains(&last_two.as_str()) {
+            if labels.len() < 3 {
+                return None;
+            }
+            return Some(labels[labels.len() - 3..].join("."));
+        }
+        Some(last_two)
+    }
+
+    fn legacy_matches_domain(kind: &DomainEntryKind, domain: &str) -> bool {
+        match kind {
+            DomainEntryKind::Regular(regular) => {
+                domain == regular || domain.ends_with(&format!(".{}", regular))
+            }
+            DomainEntryKind::Tld(tld) => match legacy_effective_tld_plus_one(domain) {
+                Some(suffix) => match suffix.find('.') {
+                    Some(index) => &suffix[..index] == tld.as_str(),
+                    None => false,
+                },
+                None => false,
+            },
+            DomainEntryKind::Regexp(re) => re.is_match(domain),
+        }
+    }
+
+    fn legacy_matches_hostname(d: &Domain, hostname: &str) -> bool {
+        let has_positive = d.entries.iter().any(|e| !e.negative);
+        let positive_match = d
+            .entries
+            .iter()
+            .any(|e| !e.negative && legacy_matches_domain(&e.kind, hostname));
+        let negative_match = d
+            .entries
+            .iter()
+            .any(|e| e.negative && legacy_matches_domain(&e.kind, hostname));
+        if negative_match {
+            return false;
+        }
+        if has_positive {
+            positive_match
+        } else {
+            true
+        }
+    }
+
+    #[test]
+    fn regular_exact_and_subdomain_boundary() {
+        let d = dom("example.com");
+        assert!(d.matches_hostname("example.com"));
+        assert!(d.matches_hostname("www.example.com"));
+        assert!(d.matches_hostname("a.b.example.com"));
+        assert!(!d.matches_hostname("notexample.com"));
+        assert!(!d.matches_hostname("example.com.evil.org"));
+        assert!(!d.matches_hostname("example.co"));
+        assert!(!d.matches_hostname("example.co.uk"));
+        assert!(!d.matches_hostname(""));
+        assert!(!d.matches_hostname("."));
+        // 原始 matches_hostname 对大小写敏感（大小写归一由 ReqCtx 的目标主机负责）。
+        assert!(!d.matches_hostname("EXAMPLE.COM"));
+        assert!(!d.matches_hostname("www.EXAMPLE.com"));
+    }
+
+    #[test]
+    fn regular_trailing_dot_is_not_a_boundary() {
+        let d = dom("example.com");
+        assert!(!d.matches_hostname("www.example.com."));
+        assert!(!d.matches_hostname("example.com."));
+        // 条目本身带尾点时仍按字面等值/后缀语义。
+        let d2 = dom("example.com.");
+        assert!(d2.matches_hostname("example.com."));
+        assert!(d2.matches_hostname("www.example.com."));
+        assert!(!d2.matches_hostname("www.example.com"));
+    }
+
+    #[test]
+    fn tld_wildcard_uses_effective_tld_plus_one() {
+        let d = dom("example.*");
+        assert!(d.matches_hostname("example.com"));
+        assert!(d.matches_hostname("www.example.com"));
+        assert!(d.matches_hostname("example.co.uk"));
+        assert!(d.matches_hostname("www.example.co.uk"));
+        assert!(d.matches_hostname("example.co.jp"));
+        // 尾点：eTLD+1 计算前先 trim 尾点。
+        assert!(d.matches_hostname("www.example.com."));
+        // 公共后缀两段但没有第三段 ⇒ 无 eTLD+1。
+        assert!(!d.matches_hostname("co.uk"));
+        assert!(!d.matches_hostname("com"));
+        assert!(!d.matches_hostname("example"));
+        assert!(!d.matches_hostname("notexample.com"));
+        assert!(!d.matches_hostname("example.com.evil.org"));
+        assert!(!d.matches_hostname("www.example.com.evil.co.uk"));
+    }
+
+    #[test]
+    fn regexp_entry_matches_hostname_directly() {
+        let d = dom(r"/^ads\./");
+        assert!(d.matches_hostname("ads.example.com"));
+        assert!(!d.matches_hostname("x.ads.example.com"));
+        assert!(!d.matches_hostname("example.com"));
+        let d2 = dom("/tracker/");
+        assert!(d2.matches_hostname("cdn.tracker.net"));
+        assert!(!d2.matches_hostname("cdn.example.com"));
+    }
+
+    #[test]
+    fn negation_only_inverts_and_overrides() {
+        let d = dom("~example.com");
+        assert!(!d.matches_hostname("example.com"));
+        assert!(!d.matches_hostname("www.example.com"));
+        assert!(d.matches_hostname("other.com"));
+        assert!(d.matches_hostname("notexample.com"));
+
+        let d2 = dom("~a.com|~b.com");
+        assert!(!d2.matches_hostname("a.com"));
+        assert!(!d2.matches_hostname("x.b.com"));
+        assert!(d2.matches_hostname("c.com"));
+
+        // 混合：排除项优先于正向项（RULE_MATRIX B9）。
+        let d3 = dom("example.com|~sub.example.com");
+        assert!(d3.matches_hostname("example.com"));
+        assert!(d3.matches_hostname("www.example.com"));
+        assert!(!d3.matches_hostname("sub.example.com"));
+        assert!(!d3.matches_hostname("deep.sub.example.com"));
+        assert!(!d3.matches_hostname("other.com"));
+
+        // 默认构造（空条目表）：按旧语义视为全匹配。
+        assert!(Domain::default().matches_hostname("anything.example"));
+    }
+
+    #[test]
+    fn idn_and_multibyte_entries_do_not_panic() {
+        let d = dom("bücher.de");
+        assert!(d.matches_hostname("bücher.de"));
+        assert!(d.matches_hostname("www.bücher.de"));
+        assert!(!d.matches_hostname("xbücher.de"));
+        assert!(!d.matches_hostname("www.xn--bcher-kva.de"));
+
+        let d2 = dom("例え.jp");
+        assert!(d2.matches_hostname("例え.jp"));
+        assert!(d2.matches_hostname("www.例え.jp"));
+        assert!(!d2.matches_hostname("a例え.jp"));
+        assert!(!d2.matches_hostname("例え.jp.evil.org"));
+
+        let d3 = dom("xn--bcher-kva.de");
+        assert!(d3.matches_hostname("www.xn--bcher-kva.de"));
+
+        let d4 = dom("例え.*");
+        assert!(d4.matches_hostname("www.例え.jp"));
+        assert!(d4.matches_hostname("www.例え.co.uk"));
+        assert!(!d4.matches_hostname("www.別.jp"));
+    }
+
+    #[test]
+    fn matches_host_entries_ignores_negative_entries() {
+        let d = dom("a.com|~b.a.com");
+        assert!(d.matches_host_entries("a.com"));
+        assert!(d.matches_host_entries("x.a.com"));
+        assert!(d.matches_host_entries("b.a.com"));
+        assert!(!d.matches_host_entries("c.com"));
+        let only_neg = dom("~example.com");
+        assert!(!only_neg.matches_host_entries("example.com"));
+        assert!(!only_neg.matches_host_entries("www.example.com"));
+    }
+
+    #[test]
+    fn effective_tld_plus_one_borrowed_matches_legacy() {
+        let inputs = [
+            "www.example.co.uk",
+            "co.uk",
+            "a.b.c",
+            "x",
+            ".com",
+            "..co.uk",
+            "a..co.uk",
+            "www.example.com.",
+            "a.b.",
+            "com",
+            "",
+            "www.co.uk",
+            "x.y.co.uk",
+            "example.co.uk",
+            "foo.com",
+            "a.b.com",
+            "foo.bar.co.uk.",
+            "com.",
+            "a.",
+            "a..b",
+            "...",
+            "a.b.c.d",
+            "www.example.com.cn",
+            "例え.jp",
+            "www.例え.co.uk",
+        ];
+        for input in inputs {
+            let got = effective_tld_plus_one(input).map(str::to_string);
+            let want = legacy_effective_tld_plus_one(input);
+            assert_eq!(got, want, "eTLD+1 对 {input:?} 不一致");
+        }
+    }
+
+    #[test]
+    fn matrix_matches_legacy() {
+        let specs = [
+            "example.com",
+            "a.com|b.com|sub.c.org",
+            "example.com|~sub.example.com",
+            "~example.com",
+            "~a.com|~b.com|x.org",
+            "example.*",
+            "example.*|~ads.example.*|other.com",
+            "co.uk|example.co.uk",
+            r"/^ads\./",
+            r"~x.example|/^ads\./",
+            "bücher.de|例え.jp",
+            "xn--bcher-kva.de",
+            "example.com|www.example.com|a.b.example.com|sub.example.com|deep.sub.example.com|\
+             other.com|x.other.com|ads.example.com|ads.example.co.uk|x.ads.example.com|tracker.ads.example.com",
+        ];
+        let hosts = [
+            "example.com",
+            "www.example.com",
+            "a.b.example.com",
+            "notexample.com",
+            "example.com.evil",
+            "example.co",
+            "example.co.uk",
+            "example.com.evil.org",
+            "example.com.0.0.1",
+            "example",
+            "co.uk",
+            "www.example.co.uk",
+            "sub.example.co.uk",
+            "example.co.jp",
+            "example.com.",
+            "www.example.com.",
+            "EXAMPLE.COM",
+            "WWW.EXAMPLE.COM",
+            "a.com",
+            "x.a.com",
+            "b.com",
+            "b.a.com",
+            "sub.c.org",
+            "c.org",
+            "sub.example.com",
+            "deep.sub.example.com",
+            "other.com",
+            "x.other.com",
+            "ads.example.com",
+            "x.ads.example.com",
+            "ads.example.co.uk",
+            "tracker.ads.example.com",
+            "cdn.tracker.net",
+            "bücher.de",
+            "www.bücher.de",
+            "xbücher.de",
+            "例え.jp",
+            "www.例え.jp",
+            "a例え.jp",
+            "xn--bcher-kva.de",
+            "www.xn--bcher-kva.de",
+            "x.example",
+            "",
+            ".",
+            "..",
+        ];
+        for spec in specs {
+            let d = dom(spec);
+            for host in hosts {
+                assert_eq!(
+                    d.matches_hostname(host),
+                    legacy_matches_hostname(&d, host),
+                    "spec={spec:?} host={host:?} 新旧语义不一致"
+                );
+                assert_eq!(
+                    d.matches_host_entries(host),
+                    d.entries
+                        .iter()
+                        .any(|e| !e.negative && legacy_matches_domain(&e.kind, host)),
+                    "spec={spec:?} host={host:?} matches_host_entries 语义不一致"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn matches_req_ctx_case_referer_and_invalid_referer() {
+        // 目标主机大小写归一（ReqCtx 负责小写），无 Referer 时按目标主机判。
+        let req = ReqInfo::new(Method::GET, "https://WWW.Example.COM/ads.js");
+        let ctx = ReqCtx::new(&req);
+        assert!(dom("example.com").matches_req_ctx(&ctx));
+        assert!(dom("www.example.com").matches_req_ctx(&ctx));
+        assert!(!dom("other.com").matches_req_ctx(&ctx));
+
+        // 有 Referer 时只看 Referer 主机（子域命中父域条目）。
+        let mut req_ref = ReqInfo::new(Method::GET, "https://target.test/ads.js");
+        req_ref.set_header("Referer", "https://Sub.Example.COM/page");
+        let ctx_ref = ReqCtx::new(&req_ref);
+        assert!(dom("sub.example.com").matches_req_ctx(&ctx_ref));
+        assert!(dom("example.com").matches_req_ctx(&ctx_ref));
+        assert!(!dom("target.test").matches_req_ctx(&ctx_ref));
+        assert!(!dom("other.com").matches_req_ctx(&ctx_ref));
+
+        // Referer 存在但不可解析 ⇒ 请求侧 `$domain` 一律不匹配（Go domain.go:67）。
+        let mut req_bad = ReqInfo::new(Method::GET, "https://example.com/ads.js");
+        req_bad.set_header("Referer", "not a url");
+        let ctx_bad = ReqCtx::new(&req_bad);
+        assert!(!dom("example.com").matches_req_ctx(&ctx_bad));
+
+        // 有 Referer 但为空串 ⇒ 视同无 Referer，回退目标主机。
+        let mut req_empty = ReqInfo::new(Method::GET, "https://example.com/ads.js");
+        req_empty.set_header("Referer", "");
+        let ctx_empty = ReqCtx::new(&req_empty);
+        assert!(dom("example.com").matches_req_ctx(&ctx_empty));
+    }
 }
