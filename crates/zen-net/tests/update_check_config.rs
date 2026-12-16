@@ -104,14 +104,17 @@ fn evaluate_against_constants_version() {
         )
     };
 
-    let newer = parse_manifest(manifest("0.2.0").as_bytes()).expect("parse newer");
+    // 2026-12-17 v0.3.0：固定取一个大于当前 VERSION 的高版本（99.0.0），不再写死旧版本号——
+    // 否则版本 bump 后“清单 0.2.0 应判定有更新”会变成同/旧版本而误报。
+    let newer_version = "99.0.0";
+    let newer = parse_manifest(manifest(newer_version).as_bytes()).expect("parse newer");
     assert_eq!(newer.asset_url, "https://example.test/zen.zip");
     assert_eq!(newer.description, "说明", "notes 键应映射到 description");
     let check = UpdateCheck::evaluate(newer, 1);
-    assert!(check.update_available, "清单 0.2.0 应判定有更新");
+    assert!(check.update_available, "清单 {newer_version} 应判定有更新");
     assert_eq!(check.current_version, zen_core::constants::VERSION);
     assert!(check.error.is_none());
-    assert!(check.status_text().contains("0.2.0"), "{}", check.status_text());
+    assert!(check.status_text().contains(newer_version), "{}", check.status_text());
 
     let equal = parse_manifest(manifest(zen_core::constants::VERSION).as_bytes()).expect("parse");
     assert!(!UpdateCheck::evaluate(equal, 2).update_available, "同版本不算更新");

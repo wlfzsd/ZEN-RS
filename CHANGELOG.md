@@ -1,8 +1,52 @@
-# status=active | date=2026-12-17 | verified_at=2026-12-17 01:05 | depends=Cargo.toml#sha256:5f9ebfa6da38a4a1 | supersedes= | scope=ZEN-RS 版本更新日志（v0.2.0 起；发布流程见 docs/RELEASE_PROCESS.md）
+# status=active | date=2026-12-17 | verified_at=2026-12-17 05:20 | depends=Cargo.toml#sha256:817f6721b598b026 | supersedes= | scope=ZEN-RS 版本更新日志（v0.2.0 起；发布流程见 docs/RELEASE_PROCESS.md）
 
 # 更新日志（CHANGELOG）
 
 本文件记录 ZEN-RS 的版本更新。版本号三处一致：`Cargo.toml`（`[workspace.package] version`）↔ git tag `vX.Y.Z` ↔ GitHub Release tag；**每次发布 GitHub 必须同时上传该版本最新成品 exe 与 `SHA256SUMS.txt`**，具体步骤见 [`docs/RELEASE_PROCESS.md`](docs/RELEASE_PROCESS.md)。实测数字与口径详见 [`README.md`](README.md) 与 [`docs/COMPARISON_OFFICIAL.md`](docs/COMPARISON_OFFICIAL.md)。
+
+## v0.3.0 — 2026-12-17
+
+相对 v0.2.0（`333b6e5`；master `437cd8b`）的累计更新。本轮只合入各候选独立复验 PASS-WITH-RISK / 0 blocker 的新提交（6 项）；不含改变过滤判定结果的功能变化（B05 未合入）。集成分支 `integration/night-20261217` @ `7b10d57`。
+
+### 性能与资源
+
+- **规则构建 / 冻结池化 + 并行**（buildfreeze-clean `d2993c4`）：装载期扁平收集，`ensure_tree` / `freeze` 一次物化；新增池化构建器（`zen-core/src/ruletree/poolbuild.rs`）直写冻结 arena（省去盒装节点中间态），按前缀分桶后多线程构建再按序归并；单规则语义/结果不变。
+- **请求期正则预筛**（request-path `4cc4324`）：编译成功后提取必要条件（字面量/长度/后缀，`regex_hints.rs`），只有必然不匹配时短路，其余仍走原引擎。
+- **响应 Cookie 批量改写与候选剪枝**（response-path `002171c`）：纯 `$cookie` 规则走 `CookieBatch` 批量改写；无 `Set-Cookie` 时跳过恒不生效的纯 cookie 响应候选。
+- **域名后缀哈希索引 + 零克隆 + CSS 缓存**（domain-index-clean `d5726fe`）与**回退精确切片**（fallback `78e4cd3`）：主机名匹配改后缀哈希索引（9,249 主机五列 0 不一致；8 组加速 18.4×–3,674×）；注入 ASSETS 回退改精确切片拼接，不再全量解码。
+- **TLS / 连接池保真修正**（fidelity `bd53f8a8`）：ALPN 结论缓存按 offered 画像隔离；池复用保留 `Connection` 头大小写（响应字节/判定不变）。
+- **组合实测（6 项集成树）**：33k_full_x 最终化 832.2→391.1 ms（−53.0%）、总耗时 1,747.6→1,280.1 ms（−26.7%）、请求均值 82.60→70.19 µs（−15.0%）；33k_bare 最终化 −51.9% / 总耗时 −25.7% / 请求均值 −13.5%；5k_full_x 最终化 −48.7% / 总耗时 −20.0% / 请求均值 −18.3%；响应四形状均值 none 44.81→22.27 µs（−50.3%）、true_miss −20.0%、miss −18.1%、hit 70.53→49.15 µs（−30.3%）；注入 ASSETS real 104.4→19.8 µs（5.26×）、回退组 863.9→52.3 µs（16.5×，−93.9%）、非回退组不动；live heap 持平（≈210.5 MB、243.4→243.5 B/规则），private WS −0.8%~−4.1%。
+- **口径与限制**：整机 ABBA 为单 quad、n=2/臂（28/28 编译零干扰），单机单窗、绝对值随窗口漂移；ASSETS 为同窗单轮三探针（±10–15%）；未做多轮/长稳/峰值/真实 app 端到端。≤220 B/规则目标仍未达。数据来自 `final\night_integration_20261217\INTEGRATION_REPORT.md`（§4.1/§4.2）。
+
+### 修复
+
+- **B0 尖括号转义假阴性**：`regex_hints` 对 `\<` / `\>` 等转义/断言的处理修正（旧 `6ae0a2b` 会误跳过应命中规则，`4cc4324` 修复并由回归用例覆盖）。
+- **B1 深嵌套正则栈溢出**：`RegexHints::analyze` 增加深度上限（≤250，超限返回 None 回退全量求值）；只在正则引擎编译成功后提取，失败路径不再触发分析。
+- **B1 CookieBatch 非法 Set-Cookie 延迟校验**：`CookieBatch::apply` 每条规则改写后立即 `HeaderValue::from_str` 校验，非法行即 `remove` 且不前进索引，恢复旧逐条路径的可见性与计数时序。
+- **update_check_config 测试**：不再写死“清单 0.2.0 应判定有更新”（版本 bump 后必然失效），改为大于当前 `VERSION` 的 99.0.0。
+
+### 验证摘要
+
+- 6 项组合（`7b10d57`）：7 形状 parity 全 PASS（请求 3 形状 TSV/verdict/detail 与 base 相同；请求级 APPLIED 行清单 diff=0：33k_full_x 33,303 行/有值 6,459、33k_bare 33,303/5,809、5k 5,000/119；响应 4 形状 8,000/8,000 行 APPLIED diff=0）；注入 ASSETS 6 集 47,418 行五列 diff=0。
+- 测试：`zen-rules` + `zen-filter`（`--features zen-filter/real-rules`）64 个 target 合计 **615 passed / 0 failed / 17 ignored**（EXIT 0）；含 B0/B1 回归（`regex_hints` 14 用例 ok、两项 cookie batch 用例 ok）。6 项 HEAD 重建 3 个对拍探针、注入探针与 64 个测试 target 均 rc=0。
+- 独立审阅：6 项候选各自 PASS-WITH-RISK（0 blocker）——buildfreeze、fidelity、domain-index、fallback、request、response；6 项组合整体独立复验与各候选残余见 `final\night_integration_20261217\INTEGRATION_REPORT.md` §2/§7。
+- 冒烟：`--version` → `zen-plus-rs 0.3.0`（EXIT 0）；`--help` EXIT 0；未知参数 EXIT 2（记录于 `final\release_v0.3.0\RELEASE_v0.3.0_CANDIDATE.md`）。
+
+### 未合入 / 未做（如实）
+
+- B05（`$cookie` 目标域联动等，会改变改写结果，需用户明确授权）未合入；E1 并行预取（无收益）、regexp tokenindex（更慢）、P1a 列表并发预加载（收益上限低、峰值高）未合；L 懒编译正则、D1 等未做。
+- 6 项组合的整机多轮 ABBA、峰值/长稳、真实 app/浏览器端到端、33k 全量响应、`ZEN_COOKIE_INDEX=0` clean、全 workspace 全量测试未测；各候选 S4 未覆盖项继承（详见 `INTEGRATION_REPORT.md` §7 与各候选报告）。
+
+### 已知限制
+
+- 本版本为单台 Windows x64 构建，未做其它平台构建；**自更新仍未接入**（应用内检查/下载/替换更新未实现，升级请手动下载 Releases 资产替换 exe）。
+- v0.2.0 已列限制继续有效：87 万规则量级 + 24h 稳态内存/长稳未测；HTTPS 解密热态内存/延迟未测；真实浏览器整轮长测当前树未复跑；2 小时双臂内存长稳仅 3,144 条规则沙箱为平台；八项验收对象为 12-13 冻结 exe。
+- 组合数字为单 quad / 单轮方向性证据；6 项组合整体独立复验见集成报告/verdict 文件，正式发布前需取得其 PASS/PASS-WITH-RISK 结论。
+
+### 升级与回退
+
+- 升级：在 [Releases](https://github.com/wlfzsd/ZEN-RS/releases) 下载 `zen-plus-rs-v0.3.0-windows-x64.exe`（用 `SHA256SUMS.txt` 校验）→ 退出正在运行的 ZEN-RS → 用新 exe 替换旧文件（保留旧 exe 备份）→ 启动。
+- 回退：退出新实例，重新打开旧 exe（旧 exe 保留即可）；配置 / 数据目录 `%AppData%\Zen`、`%LocalAppData%\Zen` 与 Go 版 / 旧版兼容。
 
 ## v0.2.0 — 2026-12-17
 
