@@ -101,6 +101,9 @@ struct RegexData {
     primary: Option<Regex>,
     /// `regex` 编译失败但 fancy-regex 能编译时的兜底引擎。
     fallback: Option<fancy_regex::Regex>,
+    /// 2026-12-17 请求热路径：编译期提取的廉价必要性门控（见 [`crate::regex_hints`]）。
+    /// 无法安全解析的正则为 `None`（不做门控，走原引擎）。
+    hints: Option<crate::regex_hints::RegexHints>,
 }
 
 /// 规则原文的两种存放形态（2026-12-12 内存优化，对齐 Go `textarena.go`）。
@@ -480,11 +483,15 @@ impl Rule {
             if body.is_empty() {
                 return Err(RuleError::new(raw, "empty regexp rule"));
             }
+            // 2026-12-17：编译期一次性提取必要性门控（`contains`/`ends_with`/长度）；
+            // 只依赖 `body` 文本，与下面选哪个引擎无关；解析失败为 None（不门控）。
+            let hints = crate::regex_hints::RegexHints::analyze(body);
             match Regex::new(body) {
                 Ok(compiled) => {
                     regex_data = Some(Box::new(RegexData {
                         primary: Some(compiled),
                         fallback: None,
+                        hints,
                     }));
                 }
                 Err(primary) => {
@@ -499,6 +506,7 @@ impl Rule {
                             regex_data = Some(Box::new(RegexData {
                                 primary: None,
                                 fallback: Some(compiled),
+                                hints,
                             }));
                             flags |= FLAG_REGEX_FALLBACK;
                             zen_core::zlog_info!(
@@ -579,10 +587,23 @@ impl Rule {
 
     /// 模式是否匹配该 URL（对应 Go 树命中后的完整比对）。
     pub fn matches_url(&self, url: &str) -> bool {
+        // 2026-12-17 请求热路径：先用编译期提取的必要条件（字面量/后缀/长度）剪枝，
+        // `quick_pass == false` 时原引擎必然不匹配，直接返回 false；返回 true 仍走原
+        // 求值路径，判定结果与未加门控完全一致（见 `regex_hints` 模块文档）。
         if let Some(re) = self.regexp() {
+            if let Some(hints) = self.regexp_hints() {
+                if !hints.quick_pass(url) {
+                    return false;
+                }
+            }
             return re.is_match(url);
         }
         if let Some(re) = self.regexp_fallback() {
+            if let Some(hints) = self.regexp_hints() {
+                if !hints.quick_pass(url) {
+                    return false;
+                }
+            }
             // 2026-12-09 性能回归修复（docs/PERF_OPT.md）：
             // ① 先记"求值次数"——它是"修饰符前置到底省掉多少次昂贵匹配"的观测口径；
             // ② 命中日志不再逐条 INFO（实测 9.068 条/请求、100.43 MB/分钟写盘），改为
@@ -1146,6 +1167,13 @@ impl Rule {
         self.extras()
             .and_then(|extras| extras.regex.as_deref())
             .and_then(|data| data.fallback.as_ref())
+    }
+
+    /// `/正则/` 规则的快速门控提示（2026-12-17；无法安全提取时为 `None`）。
+    fn regexp_hints(&self) -> Option<&crate::regex_hints::RegexHints> {
+        self.extras()
+            .and_then(|extras| extras.regex.as_deref())
+            .and_then(|data| data.hints.as_ref())
     }
 
     /// 该规则是否走了 `filter=regex_fallback` 兜底（日志/诊断用）。
