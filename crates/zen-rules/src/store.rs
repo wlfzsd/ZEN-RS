@@ -584,7 +584,20 @@ pub struct RuleStore<T: PatternedRule> {
     seen: std::collections::HashSet<T>,
     /// 被插入期去重丢弃的重复条数。
     duplicates: usize,
+    /// B（2026-12-16）：`seen` 是否落后于 `all`。
+    ///
+    /// 跨列表暂存区灌入时（`insert_prevalidated_unique`）规则已按 `dedup_key` 唯一，
+    /// 跳过 `seen` 插入（省掉 85 万次 `Rule` 的 Hash/Eq 重算与哈希表扩容）；若此后
+    /// 还有直接 `insert`（暂存区已落地，如装载中途被物化后再补规则），先按 `all`
+    /// 重建 `seen`，语义与旧路径逐位一致（见 `rebuild_seen`）。
+    seen_stale: bool,
 }
+
+/// B 诊断计数：`rebuild_seen` 被触发的次数（`ZEN_SEEN_PROFILE=1` 时随 freeze 打印）。
+///
+/// 生产语料装载应恒为 0（暂存区灌入后不再直接 `insert`）；非 0 说明走了"publish 后
+/// 追加"的低频路径，`seen` 重建保持了旧语义但会多一次 O(n) 扫描。
+pub static SEEN_REBUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl<T: PatternedRule> Default for RuleStore<T> {
     fn default() -> Self {
@@ -626,6 +639,7 @@ impl<T: PatternedRule> RuleStore<T> {
             all: Vec::new(),
             seen: std::collections::HashSet::new(),
             duplicates: 0,
+            seen_stale: false,
         }
     }
 
@@ -636,6 +650,11 @@ impl<T: PatternedRule> RuleStore<T> {
     /// 依据: coveragededup.go:1-40「重复规则只影响内存不影响匹配」| 移除: 需要精确
     /// 还原 Go 的重复规则计数时去掉 `seen` 判重。
     pub fn insert(&mut self, item: T) -> Result<(), String> {
+        // B（2026-12-16）：暂存区灌入的规则未写 `seen`；任何直接 insert 前先补齐，
+        // 保持"与已发布规则去重、重复计数"旧语义。常规装载（暂存区路径）不触发。
+        if self.seen_stale {
+            self.rebuild_seen();
+        }
         // 2026-12-10 装载侧性能（`docs/LOAD_PERF.md`）：旧实现每条规则先
         // `item.pattern().to_string()` 一次（全量 435k 条 ≈ 435k 次堆分配）。
         // 这里改为借用 `pattern`；真正需要 `&str` 又同时要移动 `item` 的树插入处，
@@ -665,6 +684,48 @@ impl<T: PatternedRule> RuleStore<T> {
         let pattern = item.pattern();
         self.tree.insert(pattern, item.clone());
         Ok(())
+    }
+
+    /// B（2026-12-16）：供跨列表暂存区灌入使用——规则已通过 `validate_pattern`，
+    /// 且与暂存区其它规则按 `dedup_key` 两两不同。
+    ///
+    /// 与 `insert` 的唯一差别：不重跑 `validate_pattern`、不写 `seen`（只把
+    /// `seen_stale` 置真，后续直接 `insert` 时重建）。`all`/`generic`/`regexp`/树
+    /// 的落点与顺序与 `insert` 逐行相同（`duplicates` 不变：暂存区唯一键在旧路径
+    /// 下 `seen.insert` 也恒为真）。
+    pub(crate) fn insert_prevalidated_unique(&mut self, item: T) {
+        let pattern = item.pattern();
+        debug_assert!(
+            validate_pattern(pattern).is_ok(),
+            "staged rule must have been validated before publish"
+        );
+        self.all.push(item.clone());
+        if pattern.is_empty() {
+            self.seen_stale = true;
+            self.generic.push(item);
+            return;
+        }
+        if crate::parse::is_regexp_pattern(pattern) {
+            let body = crate::parse::regexp_pattern_body(pattern);
+            let literal = extract_required_literal(body);
+            self.seen_stale = true;
+            self.regexp.push(RegexSlot { literal, item });
+            return;
+        }
+        let pattern = item.pattern();
+        self.tree.insert(pattern, item.clone());
+        self.seen_stale = true;
+    }
+
+    /// B：按当前 `all` 重建 `seen`（只有"暂存区已灌入、之后又有直接 insert"的
+    /// 低频路径会走到；生产装载在 publish 后不再插主规则，不触发）。
+    fn rebuild_seen(&mut self) {
+        SEEN_REBUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if std::env::var_os("ZEN_SEEN_PROFILE").is_some() {
+            eprintln!("[rebuild_seen] all={}", self.all.len());
+        }
+        self.seen = self.all.iter().cloned().collect();
+        self.seen_stale = false;
     }
 
     /// Go: `ruleStore.Get`（rulestore.go:52）：generic + tree + regexp，稳定去重。
@@ -799,7 +860,24 @@ impl<T: PatternedRule> RuleStore<T> {
 
     /// 冻结成只读存储（零拷贝：树直接移动，列表转 `Box<[T]>`；`seen` 丢弃）。
     pub fn freeze(self) -> FrozenRuleStore<T> {
-        let generic = self.generic.into_boxed_slice();
+        let RuleStore {
+            tree,
+            generic,
+            regexp,
+            all,
+            seen: _seen,
+            duplicates,
+            seen_stale: _seen_stale,
+        } = self;
+        if std::env::var_os("ZEN_SEEN_PROFILE").is_some() {
+            eprintln!(
+                "[freeze-store] all={} seen_rebuilds={}",
+                all.len(),
+                SEEN_REBUILDS.load(std::sync::atomic::Ordering::Relaxed)
+            );
+        }
+        let tree = tree.freeze();
+        let generic = generic.into_boxed_slice();
         let (generic_always, generic_by_suffix, generic_by_tld) = build_generic_index(&generic);
         // 2026-12-12：把"match-all＋纯 Exact `$removeparam`"的 generic 规则按参数名建反查表，
         // 请求期只按 query 里出现的参数名取候选（与 Go `actionindex.go` 的
@@ -820,11 +898,11 @@ impl<T: PatternedRule> RuleStore<T> {
             }
         }
         FrozenRuleStore {
-            tree: self.tree.freeze(),
+            tree,
             generic,
-            regexp: self.regexp.into_boxed_slice(),
-            all: self.all.into_boxed_slice(),
-            duplicates: self.duplicates,
+            regexp: regexp.into_boxed_slice(),
+            all: all.into_boxed_slice(),
+            duplicates,
             generic_always,
             generic_always_rest: always_rest.into_boxed_slice(),
             removeparam_by_param: removeparam_by_param

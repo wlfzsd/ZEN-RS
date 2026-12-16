@@ -200,14 +200,28 @@ impl BuildState {
         let Some(staging) = self.cross.take() else {
             return 0;
         };
-        let merged = staging.merged_same_list + staging.merged_cross_list;
-        self.staged_merged_same_list += staging.merged_same_list;
-        self.staged_merged_cross_list += staging.merged_cross_list;
-        for rule in staging.staged {
-            // 唯一键之间已不会触发插入期去重；失败只可能是"|| 不在首位"这类
-            // 已在解析期报过错的输入，这里按既有约定忽略（store.insert 返回 Err 时
-            // 该规则不进树，等同上一条解析错误的处理）。
-            let _ = self.primary.insert(rule);
+        let CrossListStaging {
+            staged,
+            by_hash,
+            collisions,
+            merged_same_list,
+            merged_cross_list,
+        } = staging;
+        let merged = merged_same_list + merged_cross_list;
+        self.staged_merged_same_list += merged_same_list;
+        self.staged_merged_cross_list += merged_cross_list;
+        // B（2026-12-16）：先释放去重索引再灌入——`by_hash` 约 17MB（85 万条 × 16B
+        // 槽位 + 控制字节）与 `collisions` 在灌入阶段已不需要（唯一键由暂存区保证），
+        // 提前 drop 让堆块供规则树/`all` 扩容复用，压低 finalize 峰值。
+        drop(by_hash);
+        drop(collisions);
+        for rule in staged {
+            // 校验不变量：所有进暂存区的规则都已校验——串行路在 `insert_primary`
+            // （见该函数 `validate_pattern`），批量路在 `parse_rule_pending` 的
+            // `prepare_key` 分支（只有它产出哈希）；暂存区按 `same_dedup_key`
+            // 两两不同，因此无需再走 `RuleStore::insert` 的校验与 `seen` 查重
+            // （`seen` 延迟到后续直接 insert 时按 `all` 重建）。
+            self.primary.insert_prevalidated_unique(rule);
         }
         merged
     }
