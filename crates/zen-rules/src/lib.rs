@@ -29,6 +29,7 @@ pub mod modifier;
 pub mod networkrules;
 pub mod parse;
 pub mod regex_fallback;
+pub mod regex_hints;
 pub mod regex_intern;
 pub mod rule;
 pub mod source_set;
