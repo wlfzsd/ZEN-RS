@@ -14,6 +14,9 @@ exclude = [
     "third_party/fancy-regex-0.14.0",
     "third_party/bit-set-0.8.0",
     "third_party/bit-vec-0.8.0",
+    # 2026-12-16 Go zen-plus 对齐（GBK 等非 UTF-8 响应改写）：WHATWG 字符集编解码纯 Rust
+    # 实现，vendor 自上游发布包（不引入 crates.io 索引依赖，离线可复现，原因同 fancy-regex）。
+    "third_party/encoding_rs-0.8.35",
     "third_party/h2-0.4.21",
     # 2026-12-15 用户令（T5 / S-B5.2 h2 入站 1xx 中间响应回传）：vendor 的 hyper 1.13.1
     # 只作路径依赖参与编译，不是 workspace 成员（同 h2 vendor 做法）。
@@ -62,6 +65,19 @@ zstd = "0.14"
 # 2026-12-09 实测本机 crates.io 索引不可用（只有 static.crates.io 可达），
 # 源码取自 static.crates.io 的 .crate 包，离线可复现。
 fancy-regex = { path = "third_party/fancy-regex-0.14.0" }
+# 2026-12-16 Go zen-plus 对齐（`internal/httprewrite/rawbody.go:224-323` 的
+# `bodyCharsetCodec`/`newDecodedReader`）：GBK/Shift_JIS/windows-125x/UTF-16 等非 UTF-8
+# 响应按声明的字符集解码 → 改写 → 重编码回原字符集，并保留 legacy 原 Content-Type。
+#
+# 为什么 vendor 而不是直接 `encoding_rs = "0.8"`：
+# * 仓库既有先例：本机 crates.io 索引曾不可用（fancy-regex 即因此 vendor），vendor 后
+#   `cargo build` 完全离线可复现；
+# * 选 0.8.35（edition 2018、无 build.rs、唯一普通依赖 `cfg-if` 已在 Cargo.lock/cache 中），
+#   避免新版新增的 build-dependency 链（rustversion/multiversion 等）带来的额外 vendor 面。
+# 来源：https://static.crates.io/crates/encoding_rs/encoding_rs-0.8.35.crate
+# （sha256 75030F3C4F45DAFD7586DD6780965A8C7E8E285A5ECB86713E63A79C5B2766F3，555KB 压缩包）；
+# 许可：(Apache-2.0 OR MIT) AND BSD-3-Clause（见 third_party/encoding_rs-0.8.35/LICENSE-*）。
+encoding_rs = { path = "third_party/encoding_rs-0.8.35" }
 
 # 同上：fancy-regex 0.14 依赖 bit-set 0.8 / bit-vec 0.8，二者源码已随仓库落到
 # `third_party/`（本机无 0.8 版缓存）。只影响编进本 workspace 的这份 fancy-regex。
