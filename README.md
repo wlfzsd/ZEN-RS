@@ -61,7 +61,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 build --release
 
 | 项目 | 最近实测 | 说明 |
 |---|---|---|
-| 全量测试 | **1,290 passed / 0 failed / 21 ignored**（102 个测试套件） | 2026-12-16 18:22 集成分支（`integration/verified-20261216`）独立 target：`cargo test --release -p zen-core -p zen-rules -p zen-filter -p zen-net -p zen-gui --no-fail-fast`，退出码 0；另 `-p zen-filter --features real-rules` 复跑 209 passed / 0 failed / 1 ignored，退出码 0 |
+| 全量测试 | **1,290 passed / 0 failed / 21 ignored**（102 次测试运行／101 个目标，含 4 个 doc-tests） | 2026-12-16 18:22 集成分支（`integration/verified-20261216`）独立 target：`cargo test --release -p zen-core -p zen-rules -p zen-filter -p zen-net -p zen-gui --no-fail-fast`，退出码 0；另 `-p zen-filter --features real-rules` 复跑 209 passed / 0 failed / 2 ignored，退出码 0 |
 | Release 构建 | **成功**：20,143,616 B，sha256 `ecca08ab…`（12-16 13:07 隔离 target 重建；集成分支未重新构建产品 exe） | `--version` / `--help` 退出码 0；仓库不提交二进制。当前运行中的 11:04 旧实例仍锁定旧 exe（`80749917…`），未被替换 |
 | 真实配置规模 | 63 个订阅列表 / 12 启用，约 **87 万条规则**，稳态内存基线约 **650 MB** | 真实数据目录实测；该量级下短窗内存漂移不可测 |
 | 2 小时双臂内存长稳 | `LEAK=PLATEAU`：A 臂 +0.2261、B 臂（空规则）+0.1478、净 **+0.0783 MB/h**（判据 ≤1） | 120 min × 121 点；`EmptyWorkingSet` 后 WS −98.4%、私有提交不回落（分配器保留）；**A 臂为 3,144 条规则沙箱，不是 87 万量级**；另一次 872,968 合成规则 2h 私有提交 +6.21 MB/h，未达 ≤1 MB/h 平台判据、根因未定位 |
@@ -85,7 +85,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 build --release
 完整报告：[`docs/COMPARISON_OFFICIAL.md`](docs/COMPARISON_OFFICIAL.md)（官方 v0.31.2 `16cbee0`；Rust 集成分支 `integration/verified-20261216`；
 同语料 corpus-app11：11 个缓存文件 52,430,086 B / 33,303 个 URL；原始数据与复现方法在报告内）。
 
-> 下列为 2026-12-16 **独立复验干净窗**（33k full_x，ABBA 交替，3 轮 99,909 样本，load 23–49）与**合并后短窗复测**（18:25–18:28，2 轮）。绝对 µs 随窗口/负载漂移（官方 99.41→106.85 µs、base 331.9→347.59 µs），**结论看同窗相对 Δ**，不应当成稳定常数。
+> 下列为 2026-12-16 **独立复验干净窗**（33k full_x 正向轮 R1，3 轮 99,909 样本，load 23–49；反向轮受编译风暴污染作废，bare 取 R2 clean 段正/反两轮）与**合并后短窗复测**（18:25–18:28，2 轮 ABBA）。绝对 µs 随窗口/负载漂移（官方 99.41→106.85 µs、base 331.9→347.59 µs），**结论看同窗相对 Δ**，不应当成稳定常数。
 
 ### 引擎匹配速度（对齐请求形状；3 轮 / 99,909 样本）
 
@@ -94,13 +94,13 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 build --release
 | 均值（干净窗 R1） | **106.85 µs**（99.4–107.5） | **347.59 µs**（331.9–354.4） | c4 101.50 µs；arch2 97.52 µs（**0.913×**）；合并后短窗 **90.35 µs**（**0.886×**） |
 | p50 / p95 | 65.3 / 323.3 µs | 305.9 / 646.2 µs | c4 70.5 / 258.9；arch2 71.2 / 252.7；短窗 65.5 / 234.6 |
 | 相对官方 | 1.00× | **3.25×**（3.25–3.30×） | c4 **0.950×**；arch2 **0.913×**；合并后短窗 **≈0.89×** |
-| 裸 GET（bare，p50） | 89.30 µs（51.65） | 116.91 µs（1.31×） | c4 57.42；arch2 56.55；合并后短窗 **56.02 µs（0.629×）** |
+| 裸 GET（bare，均值；p50 51.65） | 89.30 µs | 116.91 µs（1.31×） | c4 57.42；arch2 56.55；合并后短窗 **56.02 µs（0.629×）** |
 | 装载 + finalize（11 文件 / 52.4 MB） | 684.9 ms（旧窗 607.2 + 77.8）；短窗 700–1,165 ms | **2,687 ms**（1,011.2 + 1,676.1；抖动 2,396–2,687） | **2,065 ms**（arch2；953.2 + 1,111.8）；合并后短窗 1,918–1,988 ms；**≤1,800 ms 未达** |
 
 **条件**：同一 33,303 URL、各 3 轮 99,909 样本；两侧均为 `GET` + `Referer: https://example.com/` + `Sec-Fetch-Dest: script`
-+ `Sec-Fetch-Site: cross-site` + 同 UA/Accept/Accept-Language（`$script` 与 `$third-party` 同时成立）、同语料同机、各自单进程、ABBA 正反交替。
++ `Sec-Fetch-Site: cross-site` + 同 UA/Accept/Accept-Language（`$script` 与 `$third-party` 同时成立）、同语料同机、各自单进程；full_x 取 R1 正向轮（official→base→c1→…→arch2→cand），bare 取 R2 clean 段正/反两轮；双向 ABBA 见合并后短窗 2 轮。
 **优化分解（同窗 R1）**：base 347.59 → c1 145.82（**−58.0%**，`$domain` 去分配 + 单遍早退）→ c2 144.17（mean −1.1%、p50 −5.4%，去重复 `matches_url`）→ c3 101.75（**−29.4%**，候选精确剔除）→ c4 101.50（p50 −6.0%，prefilter 优先）→ arch2 97.52（−71.9%，arena V2/零分配 domain 集/正则 intern/跨表暂存/A-fix）。
-**口径**：单窗/单次测量，非稳定常数；绝对 µs 约 ±5–8% 窗口漂移；R1 正向顺序对后跑者不利；交叉核对（优化器独立窗）得 c4/官方 0.953×、base/官方 3.30×，与 R1 的 0.950×/3.25× 同向；**未做逐请求归因**（收益由 c1–c4/arch 提交逐级对照定位）。完整探针演进与源码指认见对比报告 §3.1–§3.2。
+**口径**：单窗/单次测量，非稳定常数；绝对 µs 约 ±5–8% 窗口漂移；R1 正向顺序（base 先于优化臂）对后跑者不利；交叉核对（优化器独立窗）得 c4/官方 0.953×、base/官方 3.30×，与 R1 的 0.950×/3.25× 同向；**未做逐请求归因**（收益由 c1–c4/arch 提交逐级对照定位）。完整探针演进与源码指认见对比报告 §3.1–§3.2。
 
 **判定一致性（同条件）**：blocked 5,559 vs 5,560（Rust 仅多 1 条 `translate.googleapis.com/element/log`）；改写/重定向 899 vs 901
 （Rust 仅多 2 条 `ssl.p.jwpcdn.com/.../googima.js`）；官方项全部被 Rust 覆盖。合并后 9 档 33k/5k TSV 与 base **逐字节相同**（SHA-256 全同），规则数 864,775、parse_errors 2,389、dedup 101,198 不变。
@@ -112,7 +112,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 build --release
 | live heap（33k full_x） | 232.56 MB（221.8 MiB） | **210.50 MB（200.7 MiB）** | **−9.48%** |
 | 每规则活堆 | 268.93 B/规则 | **243.42 B/规则** | **≤220 B 未达**（差 23.4 B）；eager 回放 265.8 B/规则 |
 | 整进程 WS | 287.3–289.5 MB | 256.5–257.9 MB（短窗 256.7–261.9 MB） | **−10.1%～−10.7%** |
-| 官方对照 | 官方 v0.31.2（867,567 条）：3 轮后 WS 408.3–410.1 MiB / 私有 441.6–443.5 MiB；`heap_alloc` 稳定 167.5 MiB（增长是 Go GC 堆目标扩张） | 同左 | 两侧口径/进程模型不同，不能简单说谁更省，不能据此判泄漏 |
+| 官方对照 | 官方 v0.31.2（867,567 条）：3 轮后 WS 408.3–410.1 MiB / 私有 441.6–443.5 MiB（独立复验 R1 窗；合并后短窗 clean_ab 实测 WS 404.9–407.1 / 私有 441.9–444.7 MiB）；`heap_alloc` 稳定 167.5 MiB（增长是 Go GC 堆目标扩张） | 同左 | 两侧口径/进程模型不同，不能简单说谁更省，不能据此判泄漏 |
 
 内存目标 ≤220 B/规则 **未达**；F 线未合并、L/D1/E 未落地；eager 回放 265.8 B 为探针参考值、未独立重跑。
 
