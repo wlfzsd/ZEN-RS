@@ -1360,7 +1360,8 @@ impl Rule {
 }
 
 /// FNV-1a 32 位（只用于 [`Rule::disable_key`] 的分布，不参与正确性判定）。
-fn fnv1a32(bytes: &[u8], seed: u32) -> u32 {
+/// 1b-C（2026-12-16）：`pub(crate)` 供 `apply_badfilters` 的 badfilter 查表指纹复用（同一哈希族）。
+pub(crate) fn fnv1a32(bytes: &[u8], seed: u32) -> u32 {
     let mut hash = seed;
     for &byte in bytes {
         hash ^= byte as u32;
