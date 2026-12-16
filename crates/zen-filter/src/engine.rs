@@ -1107,6 +1107,41 @@ fn is_local_list_url(url: &str) -> bool {
     }
 }
 
+/// 列表中 `!#include` 指令的原始字节标记（与 [`scan_stream`] 的 `strip_prefix("!#include")` 一致）。
+///
+/// 2026-12-16 dup-ops L1b：`list_sources_changed` / `list_cache_digests` 只消费
+/// `scan_stream` 的 `includes`，而 include 行经 `line.trim()` 后必须以 `!#include` 开头
+/// ⇒ 正文（按字节）不含该子串时 includes 必为空，可跳过 UTF-8 解码与整份文本扫描。
+const INCLUDE_DIRECTIVE_BYTES: &[u8] = b"!#include";
+
+/// 收集一份列表正文中的 `!#include` 目标（解析后的绝对 URL 字符串，顺序与旧实现一致）。
+///
+/// 2026-12-16 dup-ops L1b：`!bytes.contains("!#include")` 是 includes 为空的**必要条件**
+/// （`!#include` 是纯 ASCII，`from_utf8_lossy` 不会凭空造出它；`strip_bom` 只剥文件头 BOM，
+/// 不影响该子串），因此字节门控只跳过"必然无 include"的整篇解码+逐行扫描，不改变任何
+/// include 语义（条件块内 include、`!#included` 边界错误、相对路径解析仍全部交给 `scan_stream`）。
+fn include_targets(bytes: &[u8], current: &str) -> Vec<String> {
+    if !bytes
+        .windows(INCLUDE_DIRECTIVE_BYTES.len())
+        .any(|w| w == INCLUDE_DIRECTIVE_BYTES)
+    {
+        return Vec::new();
+    }
+    let decoded = String::from_utf8_lossy(bytes);
+    let text = zen_core::strip_bom(&decoded);
+    let base = Url::parse(current).ok();
+    let scan = scan_stream(&text, base.as_ref());
+    let mut targets = Vec::new();
+    for inc in &scan.includes {
+        if let Ok(target) = &inc.resolved {
+            if let Ok(u) = Url::parse(target) {
+                targets.push(u.to_string());
+            }
+        }
+    }
+    targets
+}
+
 pub async fn list_sources_changed(
     store: &ListStore,
     fetcher: &dyn ListFetcher,
@@ -1162,16 +1197,8 @@ pub async fn list_sources_changed(
 
         changed |= source.changed;
 
-        let decoded = String::from_utf8_lossy(&source.bytes);
-        let text = zen_core::strip_bom(&decoded);
-        let base = Url::parse(&current).ok();
-        let scan = scan_stream(&text, base.as_ref());
-        for inc in &scan.includes {
-            if let Ok(target) = &inc.resolved {
-                if let Ok(u) = Url::parse(target) {
-                    queue.push_back((u.to_string(), depth + 1));
-                }
-            }
+        for target in include_targets(&source.bytes, &current) {
+            queue.push_back((target, depth + 1));
         }
     }
 
@@ -1247,16 +1274,8 @@ pub fn list_cache_digests(store: &ListStore, url: &str) -> zen_core::Result<Vec<
             hash,
         });
 
-        let decoded = String::from_utf8_lossy(&bytes);
-        let text = zen_core::strip_bom(&decoded);
-        let base = Url::parse(&current).ok();
-        let scan = scan_stream(&text, base.as_ref());
-        for inc in &scan.includes {
-            if let Ok(target) = &inc.resolved {
-                if let Ok(u) = Url::parse(target) {
-                    queue.push_back((u.to_string(), depth + 1));
-                }
-            }
+        for target in include_targets(&bytes, &current) {
+            queue.push_back((target, depth + 1));
         }
     }
 
@@ -1325,5 +1344,98 @@ mod w1_lock_tests {
             "handle_request 热路径进入了 parse_log 互斥锁 {} 次：W1 要求每请求零锁",
             after - before
         );
+    }
+}
+
+/// 2026-12-16 dup-ops L1b 回归：`include_targets` 字节门控与旧实现（全量解码 + `scan_stream`）
+/// 在 include 语法全语料上产出完全一致的 include 目标集合。
+#[cfg(test)]
+mod dup_ops_include_gate_tests {
+    use super::*;
+
+    /// 改动前两处调用点的逐字实现（对照基线）。
+    fn legacy_include_targets(bytes: &[u8], current: &str) -> Vec<String> {
+        let decoded = String::from_utf8_lossy(bytes);
+        let text = zen_core::strip_bom(&decoded);
+        let base = Url::parse(current).ok();
+        let scan = scan_stream(&text, base.as_ref());
+        let mut targets = Vec::new();
+        for inc in &scan.includes {
+            if let Ok(target) = &inc.resolved {
+                if let Ok(u) = Url::parse(target) {
+                    targets.push(u.to_string());
+                }
+            }
+        }
+        targets
+    }
+
+    fn has_marker(bytes: &[u8]) -> bool {
+        bytes
+            .windows(b"!#include".len())
+            .any(|w| w == b"!#include")
+    }
+
+    #[test]
+    fn include_gate_matches_legacy_across_full_syntax_corpus() {
+        let base = "https://lists.example/dir/root.txt";
+        // 覆盖：无 include / 非法 UTF-8 / BOM / 缩进 / CRLF / 条件块（0 与 1）/
+        // `!#included` 边界错误 / 大小写 / 正文中出现字样 / 根相对与父相对 / 重复 include /
+        // 空目标 / 非法 UTF-8 紧邻标记 / 编码后的 U+FFFD。
+        let corpus: [(&str, &[u8]); 16] = [
+            ("plain-no-include", b"! Title: list\n||example.com^\n"),
+            ("invalid-utf8-no-include", b"\xff\xfe ||example.com^\n"),
+            ("bom-then-include", b"\xEF\xBB\xBF!#include https://lists.example/sub.txt\n"),
+            ("indented-relative", b"  !#include sub.txt\n||x.com^\n"),
+            ("crlf", b"!#include https://lists.example/a.txt\r\n||x.com^\r\n"),
+            ("inside-if-0", b"!#if 0\n!#include https://lists.example/hidden.txt\n!#endif\n"),
+            ("inside-if-1", b"!#if 1\n!#include https://lists.example/on.txt\n!#endif\n"),
+            ("boundary-error", b"!#included https://lists.example/x.txt\n"),
+            ("uppercase-not-include", b"!#INCLUDE https://lists.example/upper.txt\n"),
+            ("marker-mid-line", b"||example.com^$comment=!#include\n"),
+            ("root-relative", b"!#include /root-relative.txt\n"),
+            ("parent-relative", b"!#include ../up.txt\n"),
+            ("duplicate-includes", b"!#include https://lists.example/a.txt\n!#include https://lists.example/a.txt\n"),
+            ("empty-target", b"!#include\n"),
+            ("invalid-byte-before-marker", b"\xff!#include https://lists.example/z.txt\n"),
+            ("replacement-char-before-marker", b"\xEF\xBF\xBD!#include https://lists.example/r.txt\n"),
+        ];
+        for (name, bytes) in corpus {
+            let legacy = legacy_include_targets(bytes, base);
+            let now = include_targets(bytes, base);
+            assert_eq!(now, legacy, "{name}: include 集合应与旧实现全等");
+            // 门控不变量：字节不含标记 ⇒ 必然无 include；且"字节含标记" ⇔ 解码文本含标记
+            //（`!#include` 为纯 ASCII，`from_utf8_lossy` 不会凭空造出/破坏该子串）。
+            let decoded_has_marker = String::from_utf8_lossy(bytes).contains("!#include");
+            assert_eq!(has_marker(bytes), decoded_has_marker, "{name}: 字节门控与解码后含标记应等价");
+            if has_marker(bytes) {
+                // 有标记不一定有 include（条件块/正文/边界错误/大小写），交由 scan_stream 原语义。
+            } else {
+                assert!(now.is_empty(), "{name}: 无标记必须直接空");
+                assert!(legacy.is_empty(), "{name}: 旧实现也不应有 include");
+            }
+        }
+    }
+
+    #[test]
+    fn include_gate_keeps_relative_resolution_and_order() {
+        let base = "https://lists.example/dir/root.txt";
+        let bytes = b"!#include a.txt\n!#include ../b.txt\n!#include https://lists.example/other/c.txt\n";
+        let got = include_targets(bytes, base);
+        assert_eq!(
+            got,
+            vec![
+                "https://lists.example/dir/a.txt".to_string(),
+                "https://lists.example/b.txt".to_string(),
+                "https://lists.example/other/c.txt".to_string(),
+            ],
+            "相对路径解析与 include 顺序必须与旧实现一致"
+        );
+        assert_eq!(got, legacy_include_targets(bytes, base));
+        // 跨域绝对 include 是错误项（`resolve_include` 判 forbidden cross-origin），
+        // 新旧实现都不产出目标（`!#include` 语法门控不改变该判定）。
+        let cross = include_targets(b"!#include https://other.example/c.txt\n", base);
+        assert!(cross.is_empty(), "跨域 include 不应产出目标：{cross:?}");
+        assert_eq!(cross, legacy_include_targets(b"!#include https://other.example/c.txt\n", base));
     }
 }
