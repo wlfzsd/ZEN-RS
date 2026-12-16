@@ -1596,7 +1596,9 @@ pub(crate) async fn handle_mitm_request(
 }
 
 fn build_req_info(parts: &http::request::Parts, url: &Url, client: &ClientInfo) -> ReqInfo {
-    let mut info = ReqInfo::new(parts.method.clone(), url.as_str());
+    // 这里的 `url` 已由调用方解析（绝对 URI / CONNECT 目标）；直接复用解析结果，
+    // 不再经 `ReqInfo::new(.., url.as_str())` 二次 `Url::parse`。
+    let mut info = ReqInfo::new_with_url(parts.method.clone(), url.clone());
     info.headers = parts.headers.clone();
     info.req_type = infer_request_type(&parts.headers);
     // 请求详情面板：把连接建立时反查到的客户端进程信息（pid/名称/路径）带进本次请求，
@@ -1836,8 +1838,8 @@ async fn forward(
     if pool_reuse_eligible {
         if let Some(response) = try_pooled_reuse(
             ctx.clone(),
-            info.clone(),
-            host.clone(),
+            &info,
+            &host,
             port,
             secure,
             direct,
@@ -2111,13 +2113,15 @@ async fn forward(
             let (parts, body) = response.into_parts();
             let body = with_ttfb_probe(
                 body,
-                info.clone(),
-                host.clone(),
-                port,
-                "h1",
-                t_forward_start,
-                Some(t_connect_done),
-                uses_close,
+                TtfbProbe::for_request(
+                    &info,
+                    &host,
+                    port,
+                    "h1",
+                    t_forward_start,
+                    Some(t_connect_done),
+                    uses_close,
+                ),
             );
             Response::from_parts(parts, body)
         }
@@ -2202,10 +2206,14 @@ fn spec_fingerprint() -> String {
 
 /// 出站池命中尝试（dial/TLS 之前）：成功直接返回最终响应；未命中/复用失败返回 `None`，
 /// 调用方继续走原有「新建连接」路径。只允许空体请求进入——失败可安全回退。
+///
+/// 2026-12-16 dup-ops H2：`info`/`host` 改为借用——未命中/复用失败路径不再克隆整个
+/// `ReqInfo`（含 headers/extensions）与 host；只有真正命中、需要把所有权交给
+/// [`finish_pool_hit`] 时才克隆一次 `info`（host 由 [`TtfbProbe::for_request`] 按字段拷贝）。
 async fn try_pooled_reuse(
     ctx: Arc<ProxyCtx>,
-    info: ReqInfo,
-    host: String,
+    info: &ReqInfo,
+    host: &str,
     port: u16,
     secure: bool,
     direct: bool,
@@ -2229,7 +2237,7 @@ async fn try_pooled_reuse(
     // 2026-12-15 用户令：S-B4d C5——`secure` 由调用方传入：明文键为 `...|http|...|alpn=h1|
     // spec=no-spec`，与 `forward` 新连接入池时的 `h1_pool_key` 同式（旧实现固定 secure=true
     // ⇒ 明文永远匹配不上池键，复用从未生效）。
-    let base = pool_key(&ctx, &host, port, secure, direct);
+    let base = pool_key(&ctx, host, port, secure, direct);
     let spec = spec_fingerprint();
     let header_timeout = ctx.opts.timeouts.response_header;
 
@@ -2265,7 +2273,7 @@ async fn try_pooled_reuse(
             {
                 Ok(response) => {
                     return Some(
-                        finish_pool_hit(ctx, info, host, port, "h2", t_start, is_head, response)
+                        finish_pool_hit(ctx, info.clone(), host, port, "h2", t_start, is_head, response)
                             .await,
                     );
                 }
@@ -2310,7 +2318,8 @@ async fn try_pooled_reuse(
         {
             Ok(response) => {
                 return Some(
-                    finish_pool_hit(ctx, info, host, port, "h1", t_start, is_head, response).await,
+                    finish_pool_hit(ctx, info.clone(), host, port, "h1", t_start, is_head, response)
+                        .await,
                 );
             }
             Err(e) => {
@@ -2324,10 +2333,13 @@ async fn try_pooled_reuse(
 }
 
 /// 池命中后的收尾：计时日志（建连耗时按 0 记）→ TTFB 探针 → 清透明租约 → 统一响应处理。
+///
+/// 2026-12-16 dup-ops H2：`host` 改为借用（探针按字段拷一份）；信息只保留一次所有权，
+/// 不再为探针克隆整份 `ReqInfo`。
 async fn finish_pool_hit(
     ctx: Arc<ProxyCtx>,
     info: ReqInfo,
-    host: String,
+    host: &str,
     port: u16,
     proto: &'static str,
     t_start: std::time::Instant,
@@ -2348,16 +2360,18 @@ async fn finish_pool_hit(
     let (parts, body) = response.into_parts();
     let body = with_ttfb_probe(
         body,
-        info.clone(),
-        host.clone(),
-        port,
-        proto,
-        t_start,
-        Some(std::time::Duration::ZERO),
-        false,
+        TtfbProbe::for_request(
+            &info,
+            host,
+            port,
+            proto,
+            t_start,
+            Some(std::time::Duration::ZERO),
+            false,
+        ),
     );
     let response = Response::from_parts(parts, body);
-    ctx.clear_transparent(&host);
+    ctx.clear_transparent(host);
     finalize_response(ctx, info, response, is_head, false).await
 }
 
@@ -2515,13 +2529,7 @@ async fn forward_h2(
             let (parts, body) = response.into_parts();
             let body = with_ttfb_probe(
                 body,
-                info.clone(),
-                host.clone(),
-                port,
-                "h2",
-                t_h2_start,
-                None,
-                false,
+                TtfbProbe::for_request(&info, &host, port, "h2", t_h2_start, None, false),
             );
             Response::from_parts(parts, body)
         }
@@ -3284,20 +3292,18 @@ fn response_media_type_may_need_body(headers: &HeaderMap) -> bool {
 ///
 /// 只保留 `scheme://host[:port]/path`：去掉 query（可能含 token 等敏感值）与 fragment，
 /// 也不输出 userinfo（用户名/密码）；IPv6 主机的 `Url::host_str` 自带方括号。
-/// 解析失败时退化为截到 `?`/`#` 之前，仍保证不落 query。只影响日志文本，不改请求转发
-/// （源站仍收到完整 query，见 `crates/zen-net/tests/log_redaction_test.rs`）。
-fn redact_url_for_log(url: &str) -> String {
-    match Url::parse(url) {
-        Ok(parsed) => {
-            let mut out = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
-            if let Some(port) = parsed.port() {
-                out.push_str(&format!(":{port}"));
-            }
-            out.push_str(parsed.path());
-            out
-        }
-        Err(_) => url.split(['?', '#']).next().unwrap_or("").to_string(),
+/// 入参直接复用 `ReqInfo` 里**已解析**的 `Url`：旧实现收字符串并 `Url::parse` 一遍，
+/// 而同一请求在构建 `ReqInfo` 时已经解析过（`ReqInfo::new_with_url`），日志这里再解析
+/// 一次纯属重复。只影响日志文本，不改请求转发（源站仍收到完整 query，见
+/// `crates/zen-net/tests/log_redaction_test.rs`）；脱敏输出与原实现逐字符一致
+/// （`ReqInfo::url` 必来自成功解析，旧实现的"解析失败退化"分支不可达）。
+fn redact_url_for_log(parsed: &Url) -> String {
+    let mut out = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
+    if let Some(port) = parsed.port() {
+        out.push_str(&format!(":{port}"));
     }
+    out.push_str(parsed.path());
+    out
 }
 
 /// 请求阶段计时日志（诊断旁路，lead 2026-12-11 裁决②授权）：只写日志，不改变任何控制流。
@@ -3308,6 +3314,35 @@ fn redact_url_for_log(url: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 fn log_req_timing(
     info: &ReqInfo,
+    host: &str,
+    port: u16,
+    proto: &str,
+    t_connect: Option<std::time::Duration>,
+    t_headers: std::time::Duration,
+    t_ttfb: Option<std::time::Duration>,
+    uses_close: bool,
+    err_kind: &str,
+) {
+    // 2026-12-16 dup-ops H2：本函数实际只消费 `info.url`（脱敏后写 `url=`）；探测路径把
+    // "已脱敏 URL + host 等字段"装进 `TtfbProbe`，避免为一行日志克隆整份 `ReqInfo`。
+    let url = redact_url_for_log(&info.url);
+    log_req_timing_line(
+        &url,
+        host,
+        port,
+        proto,
+        t_connect,
+        t_headers,
+        t_ttfb,
+        uses_close,
+        err_kind,
+    );
+}
+
+/// `req_timing` 行格式的唯一落点（`log_req_timing` 与 [`TtfbProbe`] 共用；逐字符不变）。
+#[allow(clippy::too_many_arguments)]
+fn log_req_timing_line(
+    url: &str,
     host: &str,
     port: u16,
     proto: &str,
@@ -3335,40 +3370,78 @@ fn log_req_timing(
         ttfb_ms,
         u8::from(uses_close),
         err_kind,
-        redact_url_for_log(&info.full_url())
+        url
     );
 }
 
-/// 给响应体套一层「上游首字节（TTFB）计时」探针：**只观测，不改数据/错误/控制流**。
+/// TTFB 探针的载荷：**只携带 `log_req_timing` 实际使用的字段**（脱敏 URL、host、port、
+/// proto、计时起点、建连耗时、uses_close）；不再持有整份 [`ReqInfo`]。
 ///
-/// 为什么需要：`stage=upstream` 记的是隧道/建连耗时（`server.rs` 里 `upstream_error_response`
-/// 的分段），没有真正"等源站第一字节"的计时点，上游慢时无法与"我们慢"分离（lead 2026-12-11）。
-#[allow(clippy::too_many_arguments)]
-fn with_ttfb_probe(
-    body: RespBody,
-    info: ReqInfo,
+/// 2026-12-16 dup-ops H2：旧实现 `with_ttfb_probe(body, info.clone(), host.clone(), ...)`
+/// 在每次成功响应（h1 新建/h2 新建/池命中）都克隆整份 `ReqInfo`（含 headers 与 extensions
+/// 的 Arc 表），而首帧只用到 `url=` 一个字段。
+struct TtfbProbe {
+    /// 已脱敏的 URL（与 `log_req_timing` 里 `redact_url_for_log(&info.url)` 同值）。
+    url: String,
     host: String,
     port: u16,
     proto: &'static str,
     started: std::time::Instant,
     t_connect: Option<std::time::Duration>,
     uses_close: bool,
-) -> RespBody {
+}
+
+impl TtfbProbe {
+    /// 从请求上下文提取探针所需字段；`url` 在此刻脱敏（URL 在响应阶段不再变化，等价于
+    /// 旧实现首帧时才做脱敏）。
+    fn for_request(
+        info: &ReqInfo,
+        host: &str,
+        port: u16,
+        proto: &'static str,
+        started: std::time::Instant,
+        t_connect: Option<std::time::Duration>,
+        uses_close: bool,
+    ) -> Self {
+        Self {
+            url: redact_url_for_log(&info.url),
+            host: host.to_string(),
+            port,
+            proto,
+            started,
+            t_connect,
+            uses_close,
+        }
+    }
+
+    /// 首帧到达时记一行 `req_timing`（与旧 `with_ttfb_probe` 同序：先取 t_headers 再取 t_ttfb）。
+    fn log_first_frame(&self) {
+        let t_headers = self.started.elapsed();
+        let t_ttfb = Some(self.started.elapsed());
+        log_req_timing_line(
+            &self.url,
+            &self.host,
+            self.port,
+            self.proto,
+            self.t_connect,
+            t_headers,
+            t_ttfb,
+            self.uses_close,
+            "none",
+        );
+    }
+}
+
+/// 给响应体套一层「上游首字节（TTFB）计时」探针：**只观测，不改数据/错误/控制流**。
+///
+/// 为什么需要：`stage=upstream` 记的是隧道/建连耗时（`server.rs` 里 `upstream_error_response`
+/// 的分段），没有真正"等源站第一字节"的计时点，上游慢时无法与"我们慢"分离（lead 2026-12-11）。
+fn with_ttfb_probe(body: RespBody, probe: TtfbProbe) -> RespBody {
     let mut logged = false;
     body.map_frame(move |frame| {
         if !logged {
             logged = true;
-            log_req_timing(
-                &info,
-                &host,
-                port,
-                proto,
-                t_connect,
-                started.elapsed(),
-                Some(started.elapsed()),
-                uses_close,
-                "none",
-            );
+            probe.log_first_frame();
         }
         frame
     })
@@ -5561,5 +5634,338 @@ mod h2_fallback_tests {
             .headers
             .insert(CONNECTION, HeaderValue::from_static("close"));
         assert_eq!(choose_conn_policy(&h2_in, true), ConnPolicy::KeepAlive);
+    }
+}
+
+/// H1（重复操作审计）：`redact_url_for_log` 改为直接复用 `ReqInfo.url` 解析结果后，
+/// 脱敏输出必须与旧实现（`Url::parse(&info.full_url())` + 同格式）逐字符一致。
+#[cfg(test)]
+mod dup_ops_redact_tests {
+    use super::*;
+
+    /// 改动前 `redact_url_for_log` 的逐字实现副本（仅作对照基线）。
+    fn legacy_redact_url_for_log(url: &str) -> String {
+        match Url::parse(url) {
+            Ok(parsed) => {
+                let mut out = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
+                if let Some(port) = parsed.port() {
+                    out.push_str(&format!(":{port}"));
+                }
+                out.push_str(parsed.path());
+                out
+            }
+            Err(_) => url.split(['?', '#']).next().unwrap_or("").to_string(),
+        }
+    }
+
+    #[test]
+    fn redact_url_for_log_matches_legacy_and_drops_query_fragment_userinfo() {
+        // 边界语料（Lead 16:57 批准要求）：空 query、空 path、IPv6 无端口、默认/显式端口、
+        // 非 ASCII path、仅 user、多值 query、`@` 在 path、http 空 path。
+        for raw in [
+            "https://example.com/path?token=secret#frag",
+            "http://user:pw@example.com:8080/a/b?x=1#y",
+            "https://[::1]:8443/x?y=2",
+            "http://example.com/",
+            "https://example.com/%E4%B8%AD?q=%22",
+            "https://example.com/path?",
+            "http://example.com/a?b=1&c=2",
+            "https://example.com/path?",
+            "https://[::1]/x?y=2",
+            "https://example.com:443/a?b=1",
+            "http://example.com:80/a?b=1",
+            "https://example.com:8443/a?b=1",
+            "https://example.com/%E4%B8%AD%E6%96%87?q=1",
+            "https://example.com/中文?q=1",
+            "http://user@example.com/a?x=1",
+            "https://example.com/a?b=1&c=2&d=3",
+            "https://example.com/a@b?x=1",
+            "https://example.com",
+            "https://example.com?x=1",
+            "http://example.com",
+        ] {
+            let info = ReqInfo::new(Method::GET, raw);
+            // 旧实现：字符串重新解析；新实现：复用 info.url。
+            let legacy = legacy_redact_url_for_log(&info.full_url());
+            let now = redact_url_for_log(&info.url);
+            assert_eq!(now, legacy, "raw={raw}");
+            // 脱敏性质不变：query/fragment/userinfo 一个都不落。
+            assert!(!now.contains('?'), "raw={raw} out={now}");
+            assert!(!now.contains('#'), "raw={raw} out={now}");
+            assert!(!now.contains("secret"), "raw={raw} out={now}");
+            assert!(!now.contains("user"), "raw={raw} out={now}");
+        }
+        // 关键边界的具体期望值（逐字符钉住"源站仍收完整 query、日志只留 scheme://host[:port]/path"）。
+        for (raw, expected) in [
+            ("https://example.com", "https://example.com/"),
+            ("https://example.com?x=1", "https://example.com/"),
+            ("http://example.com", "http://example.com/"),
+            ("https://example.com/path?", "https://example.com/path"),
+            ("https://[::1]/x?y=2", "https://[::1]/x"),
+            ("https://example.com:443/a?b=1", "https://example.com/a"),
+            ("http://example.com:80/a?b=1", "http://example.com/a"),
+            ("https://example.com:8443/a?b=1", "https://example.com:8443/a"),
+            ("http://user@example.com/a?x=1", "http://example.com/a"),
+            ("https://example.com/a?b=1&c=2&d=3", "https://example.com/a"),
+            ("https://example.com/a@b?x=1", "https://example.com/a@b"),
+            ("https://example.com/%E4%B8%AD%E6%96%87?q=1", "https://example.com/%E4%B8%AD%E6%96%87"),
+        ] {
+            let info = ReqInfo::new(Method::GET, raw);
+            assert_eq!(redact_url_for_log(&info.url), expected, "raw={raw}");
+            assert_eq!(
+                redact_url_for_log(&info.url),
+                legacy_redact_url_for_log(&info.full_url()),
+                "raw={raw}"
+            );
+        }
+    }
+}
+
+/// 2026-12-16 dup-ops H2 回归：`TtfbProbe` 与旧 `with_ttfb_probe` 的 `req_timing` 逐字符对照。
+///
+/// 覆盖 Lead 要求的 4 个成功路径（h1 新建 / h2 新建 / h1 池命中 / h2 池命中）的字段形态、
+/// 无首帧（空体不记）、多帧只记首帧、错误路径逐字符不变、URL 脱敏不变。
+#[cfg(test)]
+mod dup_ops_ttfb_tests {
+    use super::*;
+    use http_body_util::{BodyExt, Empty};
+    use hyper::body::Frame;
+    use std::convert::Infallible;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use std::time::{Duration, Instant};
+
+    fn req_timing_lines(token: &str) -> Vec<String> {
+        zen_core::log::recent(8000)
+            .into_iter()
+            .filter_map(|line| {
+                let idx = line.find("req_timing proto=")?;
+                let body = line[idx..].to_string();
+                if body.contains(token) {
+                    Some(body)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn strip_ts(line: &str) -> &str {
+        line.find("req_timing proto=").map(|i| &line[i..]).unwrap_or(line)
+    }
+
+    /// 改动前 `with_ttfb_probe` 首帧日志的逐字参考实现（仅作对照基线）。
+    fn legacy_ttfb_line(
+        info: &ReqInfo,
+        host: &str,
+        port: u16,
+        proto: &str,
+        started: Instant,
+        t_connect: Option<Duration>,
+        uses_close: bool,
+    ) -> String {
+        let connect_ms = match t_connect {
+            Some(d) => d.as_millis().to_string(),
+            None => "-".to_string(),
+        };
+        let t_headers = started.elapsed();
+        let t_ttfb = Some(started.elapsed());
+        let ttfb_ms = match t_ttfb {
+            Some(d) => d.as_millis().to_string(),
+            None => "-".to_string(),
+        };
+        format!(
+            "req_timing proto={} host={}:{} t_connect_ms={} t_headers_ms={} t_ttfb_ms={} uses_close={} err_kind={} url={}",
+            proto,
+            host,
+            port,
+            connect_ms,
+            t_headers.as_millis(),
+            ttfb_ms,
+            u8::from(uses_close),
+            "none",
+            redact_url_for_log(&info.url)
+        )
+    }
+
+    /// 计时数字在两次 `elapsed()` 里天然有 0–1ms 抖动；仅把这两个值归一化后逐字符比较，
+    /// 其余字段/分隔符/顺序必须完全一致。
+    fn normalize_timing(line: &str) -> String {
+        let mut out = String::with_capacity(line.len());
+        let mut rest = line;
+        for key in ["t_headers_ms=", "t_ttfb_ms="] {
+            if let Some(pos) = rest.find(key) {
+                out.push_str(&rest[..pos + key.len()]);
+                let after = &rest[pos + key.len()..];
+                let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if digits > 0 {
+                    out.push('#');
+                    rest = &after[digits..];
+                } else {
+                    rest = after;
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    fn field_ms(line: &str, key: &str) -> u64 {
+        let pos = line.find(key).unwrap_or_else(|| panic!("缺少 {key}：{line}"));
+        let after = &line[pos + key.len()..];
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u64>().unwrap_or_else(|e| panic!("{key} 不是数字：{line}（{e}）"))
+    }
+
+    /// Lead 要求：4 场景 `req_timing` 逐字符对照（h1 新建 / h2 新建 / h1 池命中 / h2 池命中）。
+    #[tokio::test]
+    async fn ttfb_probe_matches_legacy_in_four_paths() {
+        let scenarios: [(&str, &str, &str, Option<Duration>, bool, &str); 4] = [
+            ("h1-new", "ttfb-h1new.example", "h1", Some(Duration::from_millis(123)), true, "123"),
+            ("h2-new", "ttfb-h2new.example", "h2", None, false, "-"),
+            ("h1-pool", "ttfb-h1pool.example", "h1", Some(Duration::ZERO), false, "0"),
+            ("h2-pool", "ttfb-h2pool.example", "h2", Some(Duration::ZERO), false, "0"),
+        ];
+        for (name, host, proto, t_connect, uses_close, expect_connect) in scenarios {
+            let token = format!("host={host}:443 ");
+            let info = ReqInfo::new(
+                Method::GET,
+                "https://example.com/p?token=secret",
+            );
+            let started = Instant::now() - Duration::from_millis(40);
+            let legacy = legacy_ttfb_line(&info, host, 443, proto, started, t_connect, uses_close);
+            let probe = TtfbProbe::for_request(&info, host, 443, proto, started, t_connect, uses_close);
+            let body = with_ttfb_probe(full_body(Bytes::from_static(b"ok")), probe);
+            let collected = body.collect().await.expect("收集探针响应体失败");
+            assert_eq!(collected.to_bytes(), Bytes::from_static(b"ok"), "{name}: 探针不得改数据");
+
+            let lines = req_timing_lines(&token);
+            assert_eq!(lines.len(), 1, "{name}: 应恰好 1 行 req_timing；实际: {lines:?}");
+            let now = &lines[0];
+            assert_eq!(
+                normalize_timing(now),
+                normalize_timing(&legacy),
+                "{name}: 新探针与旧实现输出应逐字符一致\n now   ={now}\n legacy={legacy}"
+            );
+            // 计时值仍合理（started 在 40ms 前）：t_headers 有值、t_ttfb 不小于 t_headers。
+            let h = field_ms(now, "t_headers_ms=");
+            let t = field_ms(now, "t_ttfb_ms=");
+            assert!(h >= 30, "{name}: t_headers_ms 应约 40ms，实际 {h}：{now}");
+            assert!(t >= h, "{name}: t_ttfb_ms({t}) 应 >= t_headers_ms({h})：{now}");
+            assert!(
+                now.contains(&format!("t_connect_ms={expect_connect} ")),
+                "{name}: t_connect_ms 应为 {expect_connect}：{now}"
+            );
+            assert!(
+                now.contains(&format!("uses_close={} ", u8::from(uses_close))),
+                "{name}: uses_close 不符：{now}"
+            );
+            assert!(now.contains("err_kind=none "), "{name}: 首帧应记 err_kind=none：{now}");
+            // 脱敏性质不变：query/fragment/userinfo 不落日志，url 仍是最后一个字段。
+            assert!(now.ends_with("url=https://example.com/p"), "{name}: url 脱敏不符：{now}");
+            assert!(!now.contains('?') && !now.contains('#') && !now.contains("secret"), "{name}: 泄漏 query：{now}");
+        }
+    }
+
+    /// 错误路径（h1/h2 响应头前失败）仍走 `log_req_timing(&ReqInfo, ...)`：逐字符不变。
+    #[test]
+    fn error_path_log_req_timing_is_char_identical() {
+        let cases: [(&str, &str, u16, &str, Option<Duration>, Duration, bool, &str, &str, &str); 2] = [
+            (
+                "ttfb-err-h1.example",
+                "h1",
+                443,
+                "h1",
+                Some(Duration::from_millis(12)),
+                Duration::from_millis(37),
+                true,
+                "tcp",
+                "http://user:pw@example.com:8080/a/b?x=1#frag",
+                "url=http://example.com:8080/a/b",
+            ),
+            (
+                "ttfb-err-h2.example",
+                "h2",
+                8443,
+                "h2",
+                None,
+                Duration::from_millis(55),
+                false,
+                "h2",
+                "https://example.com:8443/p?q=1",
+                "url=https://example.com:8443/p",
+            ),
+        ];
+        for (host, _tag, port, proto, t_connect, t_headers, uses_close, err_kind, raw, expect_url) in cases {
+            let info = ReqInfo::new(Method::GET, raw);
+            log_req_timing(&info, host, port, proto, t_connect, t_headers, None, uses_close, err_kind);
+            let token = format!("host={host}:{port} ");
+            let lines = req_timing_lines(&token);
+            assert_eq!(lines.len(), 1, "{host}: 应恰好 1 行；实际: {lines:?}");
+            let expected = format!(
+                "req_timing proto={} host={}:{} t_connect_ms={} t_headers_ms={} t_ttfb_ms=- uses_close={} err_kind={} {}",
+                proto,
+                host,
+                port,
+                match t_connect { Some(d) => d.as_millis().to_string(), None => "-".to_string() },
+                t_headers.as_millis(),
+                u8::from(uses_close),
+                err_kind,
+                expect_url
+            );
+            assert_eq!(strip_ts(&lines[0]), expected, "{host}: 错误路径格式应逐字符不变");
+        }
+    }
+
+    /// 无首帧：空响应体永不记 `req_timing`（旧实现同样只在首帧记）；探针不改控制流。
+    #[tokio::test]
+    async fn ttfb_probe_never_logs_for_empty_body() {
+        let host = "ttfb-empty.example";
+        let info = ReqInfo::new(Method::GET, "https://example.com/e?x=1");
+        let probe = TtfbProbe::for_request(&info, host, 443, "h1", Instant::now(), None, false);
+        let empty: RespBody = Empty::new()
+            .map_err(|e: Infallible| -> BoxErr { match e {} })
+            .boxed();
+        let body = with_ttfb_probe(empty, probe);
+        let collected = body.collect().await.expect("收集空响应体失败");
+        assert!(collected.to_bytes().is_empty());
+        let lines = req_timing_lines(&format!("host={host}:443 "));
+        assert!(lines.is_empty(), "空体不应记 req_timing；实际: {lines:?}");
+    }
+
+    /// 多帧响应：只在首帧记一行（旧实现 `logged` 标志语义不变），后续帧原样透传。
+    #[tokio::test]
+    async fn ttfb_probe_logs_once_at_first_frame_and_passes_frames_through() {
+        struct TwoFrames {
+            remaining: u8,
+        }
+        impl hyper::body::Body for TwoFrames {
+            type Data = Bytes;
+            type Error = BoxErr;
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Bytes>, BoxErr>>> {
+                if self.remaining == 0 {
+                    return Poll::Ready(None);
+                }
+                self.remaining -= 1;
+                let bytes = if self.remaining == 1 {
+                    Bytes::from_static(b"first-")
+                } else {
+                    Bytes::from_static(b"second")
+                };
+                Poll::Ready(Some(Ok(Frame::data(bytes))))
+            }
+        }
+        let host = "ttfb-twoframes.example";
+        let info = ReqInfo::new(Method::GET, "https://example.com/two?x=1");
+        let probe = TtfbProbe::for_request(&info, host, 443, "h2", Instant::now(), None, false);
+        let body = with_ttfb_probe(BoxBody::new(TwoFrames { remaining: 2 }), probe);
+        let collected = body.collect().await.expect("收集多帧响应体失败");
+        assert_eq!(collected.to_bytes(), Bytes::from_static(b"first-second"), "帧内容/顺序应原样透传");
+        let lines = req_timing_lines(&format!("host={host}:443 "));
+        assert_eq!(lines.len(), 1, "多帧只应在首帧记 1 行；实际: {lines:?}");
+        assert!(lines[0].ends_with("url=https://example.com/two"), "首帧行脱敏不符：{}", lines[0]);
     }
 }

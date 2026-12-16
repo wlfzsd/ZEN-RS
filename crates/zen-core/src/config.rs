@@ -1644,6 +1644,20 @@ impl ConfigStore {
         self.inner.read().update_policy
     }
 
+    /// 标量读：`filter.regexFallback`（与 `snapshot().filter.regex_fallback` 同值）。
+    ///
+    /// 2026-12-16 dup-ops L3：单字段读不再克隆整份 `Config`（`snapshot()` 语义保持不变）。
+    pub fn regex_fallback(&self) -> bool {
+        self.inner.read().filter.regex_fallback
+    }
+
+    /// 小结构读：`update` 段（与 `snapshot().update` 同值）。
+    ///
+    /// 2026-12-16 dup-ops L3：更新检查只需 `manifestUrl`，不再为取它克隆整份 `Config`。
+    pub fn update_config(&self) -> UpdateConfig {
+        self.inner.read().update.clone()
+    }
+
     pub fn upstream(&self) -> UpstreamProxyConfig {
         self.inner.read().proxy.upstream.clone()
     }
@@ -3744,5 +3758,34 @@ mod tests {
         assert!(s.import_go_config(&missing).is_err());
         assert_eq!(s.snapshot().filter.filter_lists.len(), 7);
         assert_eq!(s.port(), 4512);
+    }
+
+    /// 2026-12-16 dup-ops L3：`regex_fallback()`/`update_config()`/`update_policy()`
+    /// 与 `snapshot()` 同值且随 `update()` 同步变化（不缓存旧值）。
+    #[test]
+    fn dup_ops_scalar_getters_match_snapshot() {
+        let dir = crate::test_support::unique_dir("config-dup-ops-getters");
+        let s = ConfigStore::load_from(&dir).expect("load");
+        let snap = s.snapshot();
+        assert_eq!(s.regex_fallback(), snap.filter.regex_fallback);
+        assert_eq!(s.update_config(), snap.update);
+        assert_eq!(s.update_policy(), snap.update_policy);
+
+        s.update(|cfg| {
+            cfg.filter.regex_fallback = !cfg.filter.regex_fallback;
+            cfg.update.manifest_url = "https://example.com/dup-ops.json".to_string();
+            cfg.update_policy = UpdatePolicy::Disabled;
+            Ok(())
+        })
+        .expect("update");
+
+        let snap = s.snapshot();
+        assert_eq!(s.regex_fallback(), snap.filter.regex_fallback);
+        assert_eq!(s.update_config(), snap.update);
+        assert_eq!(s.update_policy(), UpdatePolicy::Disabled);
+        assert_eq!(
+            s.update_config().manifest_url,
+            "https://example.com/dup-ops.json"
+        );
     }
 }

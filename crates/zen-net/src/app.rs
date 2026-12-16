@@ -510,11 +510,11 @@ async fn check_update_impl(
     config: &ConfigStore,
 ) -> zen_core::Result<zen_core::update::UpdateCheck> {
     use zen_core::update::{
-        manifest_setting, parse_manifest, UpdateCheck, HTTP_TIMEOUT_SECS, MAX_MANIFEST_BYTES,
+        manifest_setting_of, parse_manifest, UpdateCheck, HTTP_TIMEOUT_SECS, MAX_MANIFEST_BYTES,
     };
 
     // 硬门：默认留空 = 不检查、不联网（不是“查到空再判”）。
-    let setting = manifest_setting(&config.snapshot());
+    let setting = manifest_setting_of(&config.update_config());
     let Some(url) = setting.manifest_url.clone() else {
         zlog_info!(
             "更新检查已跳过：update.manifestUrl 为空（来源={}，默认不检查更新、不联网）",
@@ -595,7 +595,7 @@ impl App {
         // 更新检查生效值自报（规则30 口径，lead 2026-12-09 裁决）：
         // 默认空＝不检查更新、不联网；有值才在启动日志里给出 URL 与来源。
         {
-            let setting = zen_core::update::manifest_setting(&config.snapshot());
+            let setting = zen_core::update::manifest_setting_of(&config.update_config());
             match &setting.manifest_url {
                 Some(url) => zlog_info!(
                     "更新检查：update.manifestUrl 生效值=\"{url}\"（来源={}；判定基准={}）",
@@ -894,7 +894,7 @@ impl App {
     fn engine_inputs_now(&self) -> EngineInputs {
         let lists = self.config.filter_lists();
         let rules = self.config.rules();
-        let regex_fallback = self.config.snapshot().filter.regex_fallback;
+        let regex_fallback = self.config.regex_fallback();
         EngineInputs {
             config_hash: engine_config_hash(&lists, &rules, regex_fallback),
             snapshot: list_cache_snapshot(&self.config, &self.filter_cache_dir),
@@ -1398,11 +1398,11 @@ impl App {
         if self.update_scheduled.swap(true, Ordering::SeqCst) {
             return;
         }
-        if !zen_core::update::should_auto_check(self.config.snapshot().update_policy) {
+        if !zen_core::update::should_auto_check(self.config.update_policy()) {
             zlog_debug!("更新策略不是 automatic，未排期自动检查更新");
             return;
         }
-        if zen_core::update::manifest_setting(&self.config.snapshot())
+        if zen_core::update::manifest_setting_of(&self.config.update_config())
             .manifest_url
             .is_none()
         {
@@ -1420,7 +1420,7 @@ impl App {
             .await;
             loop {
                 // 每轮重读配置：用户清空 URL 后立即停止，不再发任何请求。
-                if zen_core::update::manifest_setting(&config.snapshot())
+                if zen_core::update::manifest_setting_of(&config.update_config())
                     .manifest_url
                     .is_none()
                 {
@@ -1443,7 +1443,7 @@ impl App {
                 }
                 tokio::time::sleep(Duration::from_secs(zen_core::update::CHECK_INTERVAL_SECS))
                     .await;
-                if !zen_core::update::should_auto_check(config.snapshot().update_policy) {
+                if !zen_core::update::should_auto_check(config.update_policy()) {
                     zlog_info!("更新策略已离开 automatic，自动检查更新停止");
                     return;
                 }
@@ -2298,8 +2298,7 @@ async fn build_engine_impl(
     // 配置只读这一次：输入摘要与真正装载用的是同一份，避免"摘要算的是 A、装的是 B"。
     let lists = config.filter_lists();
     let user_rules = config.rules();
-    let config_hash =
-        engine_config_hash(&lists, &user_rules, config.snapshot().filter.regex_fallback);
+    let config_hash = engine_config_hash(&lists, &user_rules, config.regex_fallback());
     let store = zen_filter::ListStore::new(cache_dir.to_path_buf());
     // CacheOnly 用一个"必定失败"的 fetcher：ListStore 在抓取失败时会回退到磁盘副本
     // （`list_store.rs:444` serving stale cache copy），于是规则照样装得进来。

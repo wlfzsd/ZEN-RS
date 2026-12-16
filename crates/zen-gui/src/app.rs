@@ -154,7 +154,8 @@ impl GuiApp {
         start_on_launch: bool,
         fonts_ok: bool,
     ) -> Self {
-        let view = Self::make_view(&backend, fonts_ok);
+        // 初始 show_logs=false（StatusPage::default）：不从日志环取运行日志。
+        let view = Self::make_view(&backend, fonts_ok, false);
         // 先取首启标记（`backend` 随后会被 move 进结构体）。
         let intro = backend.config().first_launch();
         let header_icon = load_header_icon(ctx);
@@ -202,7 +203,9 @@ impl GuiApp {
         app
     }
 
-    fn make_view(backend: &Arc<dyn Backend>, fonts_ok: bool) -> AppView {
+    /// 2026-12-16 dup-ops L2a：`include_logs` 仅当主页二级入口「日志页」可见（`show_logs`）时
+    /// 才取 `log::recent(500)`；旧实现每 400ms 无条件取 500 行并 clone 进 `AppView`。
+    fn make_view(backend: &Arc<dyn Backend>, fonts_ok: bool, include_logs: bool) -> AppView {
         let config = backend.config().snapshot();
         let lang = Lang::from_locale(&config.locale);
         let stats = backend.stats();
@@ -212,7 +215,11 @@ impl GuiApp {
             backend_kind: backend.kind(),
             lang,
             config,
-            log_lines: zen_core::log::recent(500),
+            log_lines: if include_logs {
+                zen_core::log::recent(500)
+            } else {
+                Vec::new()
+            },
             requests: stats.recent(200),
             fonts_ok,
             list_update: backend.list_update_state(),
@@ -221,7 +228,7 @@ impl GuiApp {
     }
 
     fn refresh(&mut self) {
-        self.view = Self::make_view(&self.backend, self.fonts_ok);
+        self.view = Self::make_view(&self.backend, self.fonts_ok, self.status.show_logs);
         self.last_refresh = Instant::now();
         // BUG-22：列表后台更新完成/失败时主动告知一次（不阻塞界面、不重复刷屏）。
         if let Some((kind, text)) =
@@ -292,6 +299,9 @@ impl GuiApp {
         {
             self.tab = Tab::Home;
             self.status.show_logs = !self.status.show_logs;
+            // 2026-12-16 dup-ops L2a：日志入口开/关当帧刷新视图——打开立刻看到最新日志
+            // （不等下一次 400ms 周期），关闭立刻释放 `log_lines`；不改变 400ms/500ms 节奏。
+            self.refresh();
         }
 
         egui::Panel::top("zen_header").show(ui, |ui| self.header(ui));
@@ -316,7 +326,11 @@ impl GuiApp {
                     if ui::tab_button(ui, self.tab == tab, text, tab.icon(), slot).clicked() {
                         // 切页签时退出主页二级入口（日志页）：页签语义保持"主页＝运行态"。
                         self.tab = tab;
-                        self.status.show_logs = false;
+                        if self.status.show_logs {
+                            self.status.show_logs = false;
+                            // 2026-12-16 dup-ops L2a：关闭日志入口后下一帧刷新并按需释放 log_lines。
+                            self.dirty = true;
+                        }
                     }
                 }
             });
@@ -430,13 +444,15 @@ impl GuiApp {
             });
         egui::CentralPanel::default().show(ui, |ui| {
             match self.tab {
-                Tab::Home => ui::status::show(
-                    ui,
-                    &self.view,
-                    &mut self.status,
-                    &mut self.logs,
-                    &mut ops,
-                ),
+                Tab::Home => {
+                    let logs_was_open = self.status.show_logs;
+                    ui::status::show(ui, &self.view, &mut self.status, &mut self.logs, &mut ops);
+                    // 2026-12-16 dup-ops L2a：二级入口「← 返回主页」把 show_logs 置 false；
+                    // 置 dirty 让下一帧 refresh 释放 log_lines（打开路径在 Ctrl+L 处已同帧刷新）。
+                    if logs_was_open && !self.status.show_logs {
+                        self.dirty = true;
+                    }
+                }
                 Tab::Filters => {
                     ui::filters::show(ui, &self.view, &mut self.filters, &mut ops, &self.backend)
                 }
@@ -1539,6 +1555,69 @@ mod tests {
         let p2 = std::path::Path::new(r"C:\Program Files\Zen\Zen.exe");
         let (_, args2) = super::restart_command_line(p2);
         assert!(args2[4].contains(r"'C:\Program Files\Zen\Zen.exe'"), "{}", args2[4]);
+    }
+
+    /// 2026-12-16 dup-ops L2a：运行日志只在主页二级入口「日志页」可见时才取
+    /// （旧实现每 400ms 无条件 `log::recent(500)` + clone 进 `AppView`）。
+    #[test]
+    fn dup_ops_log_lines_only_loaded_when_logs_visible() {
+        let (mut app, _backend, _runtime, ctx) = app_with_backend();
+        assert!(!app.status.show_logs, "初始应为主页（日志二级入口关闭）");
+        assert!(app.view.log_lines.is_empty(), "关闭日志入口时不应持有运行日志副本");
+
+        // 1) 关闭状态 + 周期到期：刷新后仍不取日志。
+        let token = format!("dup-ops-l2a-{}", std::process::id());
+        zen_core::log::write("INFO", &format!("{token}-hidden"));
+        app.last_refresh = Instant::now() - Duration::from_millis(1000);
+        run_frame(&ctx, &mut app);
+        assert!(!app.status.show_logs, "周期刷新不应打开日志入口");
+        assert!(
+            app.view.log_lines.is_empty(),
+            "日志入口关闭时刷新不应取日志，实际 {} 行",
+            app.view.log_lines.len()
+        );
+
+        // 2) Ctrl+L 打开：同一帧内 refresh，最新日志立刻可见（不等下一次 400ms）。
+        zen_core::log::write("WARN", &format!("{token}-opened"));
+        let mut input = test_input();
+        input.events.push(egui::Event::ModifiersChanged(egui::Modifiers::CTRL));
+        input.events.push(egui::Event::Key {
+            key: egui::Key::L,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        });
+        let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+        out.textures_delta.clear();
+        assert!(app.status.show_logs, "Ctrl+L 应打开日志二级入口");
+        assert!(
+            app.view
+                .log_lines
+                .iter()
+                .any(|line| line.contains(&format!("{token}-opened"))),
+            "打开当帧应看到最新日志（实际 {} 行）",
+            app.view.log_lines.len()
+        );
+
+        // 3) 再按 Ctrl+L 关闭：当帧 refresh 释放 log_lines。
+        let mut input = test_input();
+        input.events.push(egui::Event::ModifiersChanged(egui::Modifiers::CTRL));
+        input.events.push(egui::Event::Key {
+            key: egui::Key::L,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        });
+        let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+        out.textures_delta.clear();
+        assert!(!app.status.show_logs, "再次 Ctrl+L 应关闭日志入口");
+        assert!(
+            app.view.log_lines.is_empty(),
+            "关闭当帧应释放 log_lines（实际 {} 行）",
+            app.view.log_lines.len()
+        );
     }
 }
 

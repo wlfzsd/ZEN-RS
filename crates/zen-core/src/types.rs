@@ -159,7 +159,15 @@ pub enum Scheme {
 impl ReqInfo {
     /// 构造一个最小请求（测试用）。
     pub fn new(method: Method, url: &str) -> Self {
-        let parsed = Url::parse(url).expect("valid url");
+        Self::new_with_url(method, Url::parse(url).expect("valid url"))
+    }
+
+    /// 用**已解析**的 URL 构造最小请求。
+    ///
+    /// 为什么单独留这个入口：生产链路（`server.rs` 的 `build_req_info`）解析请求目标时
+    /// 已经拿到 `Url`（用于路由/改写/日志），再走 `ReqInfo::new(.., url.as_str())` 会把同一
+    /// URL 二次解析；这里直接接收解析结果。`new` 的签名与错误语义保持不变。
+    pub fn new_with_url(method: Method, parsed: Url) -> Self {
         let scheme = if parsed.scheme() == "https" {
             Scheme::Https
         } else {
@@ -369,4 +377,46 @@ pub struct RequestLogEntry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rule_sources: Vec<RuleSource>,
     pub timestamp_ms: u64,
+}
+
+#[cfg(test)]
+mod dup_ops_url_reuse_tests {
+    use super::*;
+
+    /// `new_with_url` 与 `new` 必须产出完全等价的 `ReqInfo`（H1：避免二次 `Url::parse`）。
+    #[test]
+    fn new_with_url_is_equivalent_to_new() {
+        // 边界语料（Lead 16:57 批准要求）：空 path、默认/显式端口、IPv6 无端口、仅 user、
+        // 多值 query、`@` 在 path、非 ASCII path、http 空 path。
+        for raw in [
+            "https://example.com/a?x=1",
+            "http://user:pw@Example.COM:8080/P?q=1#frag",
+            "https://[::1]:8443/x",
+            "http://example.com/",
+            "https://example.com",
+            "https://example.com?x=1",
+            "https://[::1]/x?y=2",
+            "https://example.com:443/a?b=1",
+            "http://example.com:80/a?b=1",
+            "https://example.com:8443/a?b=1",
+            "http://user@example.com/a?x=1",
+            "https://example.com/a?b=1&c=2&d=3",
+            "https://example.com/a@b?x=1",
+            "https://example.com/%E4%B8%AD%E6%96%87?q=1",
+            "https://example.com/中文?q=1",
+            "http://example.com",
+            "https://example.com/path?",
+        ] {
+            let parsed = Url::parse(raw).expect("valid url");
+            let a = ReqInfo::new(Method::GET, raw);
+            let b = ReqInfo::new_with_url(Method::GET, parsed);
+            assert_eq!(a.url, b.url, "url={raw}");
+            assert_eq!(a.full_url(), b.full_url(), "url={raw}");
+            assert_eq!(a.scheme, b.scheme, "url={raw}");
+            assert_eq!(a.method, b.method, "url={raw}");
+            assert_eq!(a.url_without_port(), b.url_without_port(), "url={raw}");
+        }
+        // 非法 URL：`new` 的既有 panic 语义不变（仍走 `Url::parse` 的 expect）。
+        assert!(std::panic::catch_unwind(|| ReqInfo::new(Method::GET, "not a url")).is_err());
+    }
 }
