@@ -1,0 +1,96 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zen-core",
+    "crates/zen-rules",
+    "crates/zen-filter",
+    "crates/zen-net",
+    "crates/zen-gui",
+]
+# `third_party/` 下是 vendored 源码（fancy-regex 及其 bit-set/bit-vec，以及 P2 为帧级
+# 头顺序补丁 vendor 的 h2），只作为路径依赖参与编译，不是本 workspace 的成员——排除后
+# `cargo test --workspace` 不会跑它们的测试。
+exclude = [
+    "third_party/fancy-regex-0.14.0",
+    "third_party/bit-set-0.8.0",
+    "third_party/bit-vec-0.8.0",
+    "third_party/h2-0.4.21",
+    # 2026-12-15 用户令（T5 / S-B5.2 h2 入站 1xx 中间响应回传）：vendor 的 hyper 1.13.1
+    # 只作路径依赖参与编译，不是 workspace 成员（同 h2 vendor 做法）。
+    "third_party/hyper-1.13.1",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/wlfzsd/ZEN-RS"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "client", "http1"] }
+hyper-util = { version = "0.1", features = ["server", "client-legacy", "http1", "tokio"] }
+# h2 出站（crates/zen-net/src/proxy/h2_egress.rs）：hyper 的 h2 客户端 builder 只暴露
+# 窗口/帧大小/并发等子集，无法对齐 SETTINGS 全部字段；直接用 hyper 已依赖的 h2 crate。
+h2 = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs", "signal"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
+url = "2"
+once_cell = "1"
+parking_lot = "0.13"
+base64 = "0.23"
+sha2 = "0.11"
+dirs = "7"
+time = { version = "0.3", features = ["formatting", "local-offset", "macros"] }
+percent-encoding = "2"
+# 响应体压缩解码/重编码（Go zen-desktop/internal/httprewrite/rawbody.go:112-136）。
+# 版本按 2026-12-09 crates.io 最新稳定：flate2 1.1.11 / brotli 9.1.5 / zstd 0.14.5。
+flate2 = "1.1"
+brotli = "9"
+zstd = "0.14"
+# 兜底正则引擎：只有 `regex` 编译失败的规则（前瞻/后顾/反向引用）才用它，
+# 主路径仍是 `regex`（见 crates/zen-rules/src/rule.rs）。本地路径依赖是因为
+# 2026-12-09 实测本机 crates.io 索引不可用（只有 static.crates.io 可达），
+# 源码取自 static.crates.io 的 .crate 包，离线可复现。
+fancy-regex = { path = "third_party/fancy-regex-0.14.0" }
+
+# 同上：fancy-regex 0.14 依赖 bit-set 0.8 / bit-vec 0.8，二者源码已随仓库落到
+# `third_party/`（本机无 0.8 版缓存）。只影响编进本 workspace 的这份 fancy-regex。
+[patch.crates-io]
+bit-set = { path = "third_party/bit-set-0.8.0" }
+bit-vec = { path = "third_party/bit-vec-0.8.0" }
+# P2（见 docs/H2_EGRESS.md）：帧内伪头/常规头顺序与 HEADERS 优先级无法从 crates.io 版
+# h2 的公开 API 注入（编码顺序写死在 frame/headers.rs 的 Iter 里，优先级从不写出），
+# 故用 vendor 版覆盖。补丁点与升级移植注意事项写在该 crate 各修改处的注释里。
+h2 = { path = "third_party/h2-0.4.21" }
+# 2026-12-15 用户令（T5 / S-B5.2）：hyper 1.13.1 的 h2 服务端私有持有 `SendResponse`，
+# 没有在最终响应前发送 1xx 中间响应的公开 API；vendor 后做最小补丁（`hyper::ext::
+# InformationalResponses` + `proto/h2/server.rs` 在 `send_response` 前逐条
+# `send_informational`）。补丁点见 `third_party/hyper-1.13.1/src/ext/informational_responses.rs`
+# 与该 crate `src/proto/h2/server.rs` 内的日期注释；不改 hyper 其它行为。
+hyper = { path = "third_party/hyper-1.13.1" }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = true
+# 不用 panic = "abort"：2026-12-09 实测（docs/BUGS.md BUG-10）一条带 BOM 的过滤列表
+# 触发 panic 时，abort 直接把整个进程打死（退出码 0xC0000409）；改回 unwind 后，
+# 单个连接/单次装载任务的 panic 只终止该 tokio 任务，GUI 与代理主循环存活。
+
+[profile.dev]
+opt-level = 1
+debug = 1
+
+[profile.test]
+opt-level = 1

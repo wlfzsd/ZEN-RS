@@ -1,0 +1,14 @@
+# theme=rust-port status=active date=2026-12-16
+# cargo 配置：默认把构建产物放到仓库内 `target/`（相对路径，可移植）。
+#
+# Windows 注意：若仓库路径含非 ASCII 字符，MSVC 的 cl.exe 在 /Z7 调试记录里写
+# 非 ASCII 输出路径可能报 D8050（见 docs/ENVIRONMENT.md）。此时把 target 目录
+# 指到纯 ASCII 路径即可绕开，例如：
+#   $env:CARGO_TARGET_DIR = 'D:\zen-target'
+# 环境变量优先于本文件的 target-dir；build.ps1 也会按它加构建锁。
+
+[build]
+target-dir = "target"
+
+[net]
+retry = 3

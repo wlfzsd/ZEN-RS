@@ -1,0 +1,89 @@
+{
+  "filter": {
+    "filterLists": [
+      {
+        "name": "AdGuard Ads",
+        "type": "ads",
+        "url": "https://filters.adtidy.org/windows/filters/2.txt",
+        "enabled": true,
+        "trusted": true,
+        "locales": null
+      },
+      {
+        "name": "EasyList China",
+        "type": "regional",
+        "url": "https://easylist-downloads.adblockplus.org/easylistchina.txt",
+        "enabled": true,
+        "trusted": true,
+        "locales": ["zh-CN"]
+      },
+      {
+        "name": "Peter Lowe's list",
+        "type": "general",
+        "url": "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus\u0026showintro=0\u0026mimetype=plaintext",
+        "enabled": false,
+        "trusted": true,
+        "locales": null
+      },
+      {
+        "name": "Fanboy's Cookiemonster",
+        "type": "privacy",
+        "url": "https://secure.fanboy.co.nz/fanboy-cookiemonster.txt",
+        "enabled": true,
+        "trusted": false,
+        "locales": null
+      },
+      {
+        "name": "Custom Rules",
+        "type": "custom",
+        "url": "https://anti-ad.net/easylist.txt",
+        "enabled": true,
+        "trusted": true,
+        "locales": null
+      },
+      {
+        "name": "AdGuard Malware",
+        "type": "malware",
+        "url": "https://filters.adtidy.org/windows/filters/11.txt",
+        "enabled": false,
+        "trusted": true,
+        "locales": null
+      },
+      {
+        "name": "Digital Wellbeing",
+        "type": "digitalWellbeing",
+        "url": "https://filters.adtidy.org/windows/filters/22.txt",
+        "enabled": true,
+        "trusted": true,
+        "locales": null
+      }
+    ],
+    "myRules": ["||ads.example.com^"],
+    "rules": [
+      "||ad.example.com^",
+      "||tracker.example.net^$third-party",
+      "@@||example.org^"
+    ]
+  },
+  "certmanager": { "caInstalled": true },
+  "proxy": {
+    "port": 4512,
+    "ignoredHosts": ["microsoft.com", "taobao.com"],
+    "pacPort": 4513,
+    "routing": {
+      "mode": "blocklist",
+      "appPaths": [
+        "C:\\Program Files\\WeChat\\WeChat.exe",
+        "C:\\Program Files (x86)\\Steam\\steam.exe"
+      ]
+    },
+    "upstream": {
+      "enabled": true,
+      "type": "http",
+      "host": "127.0.0.1",
+      "port": 20122
+    }
+  },
+  "updatePolicy": "disabled",
+  "locale": "zh-CN"
+}

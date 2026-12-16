@@ -1,0 +1,33 @@
+[package]
+name = "zen-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "zen-plus-rs 基础层：错误、配置、路径、日志、统计、规则前缀树、请求/响应视图"
+
+[lib]
+name = "zen_core"
+path = "src/lib.rs"
+
+[features]
+# 遍历计数探针（只诊断用，**不进 default**）：开启后 `ruletree::probe` 的计数器
+# 在非 test 构建里也参与编译，供下游 crate 的集成测试（`zen-rules/tests/tree_probe.rs`）
+# 统计前缀树遍历成本。默认构建零代码、零原子操作。
+tree-probe = []
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+once_cell.workspace = true
+parking_lot.workspace = true
+dirs.workspace = true
+time.workspace = true
+percent-encoding.workspace = true
+http.workspace = true
+# 日志轮转 gzip 归档（Go lumberjack Compress=true；复用 workspace 已有依赖，不新增压缩库）。
+flate2.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

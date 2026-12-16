@@ -1,0 +1,35 @@
+# 构建产物
+target/
+target-*/
+.cargo/registry/
+# 一次性本地探针与错误输出
+r.exe
+*.err
+
+# 运行与测试产物（体积大、可重建）
+logs/
+backup/
+测试临时/
+
+# 系统与本机私有
+*.pdb
+*.ilk
+.vs/
+*.user
+
+# 说明：测试素材/ 与 third_party/ 属于可追溯的输入与随仓库补丁，保留入库。
+# hyper 1.13.1 整目录来自上游发布包，其自带 Cargo.lock 不是本工作区锁文件，不入库
+/third_party/hyper-1.13.1/Cargo.lock
+
+# 备份目录与临时证据载荷（可重建/一次性，不入库）
+dsh-patch-backup/
+s3_*_payload.json
+scripts/.hash_matrix_selftest/
+
+# 测试/构建日志与 Python 字节码（一次性产物；已跟踪的历史 .log 不追溯）
+*.log
+__pycache__/
+
+# S3/S4 与 closeout 证据载荷（每次验证据可重建，不入库；AUTHORITY.json 属界面批次，保留跟踪）
+*payload*.json
+_*.json

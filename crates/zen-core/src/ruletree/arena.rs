@@ -1,0 +1,1062 @@
+//! 冻结态前缀树的**扁平 arena**：定宽 SoA 节点表 + 边表 + 两个变长池。
+//!
+//! # 为什么（内存口径，2026-12-12）
+//!
+//! 冻结前的 [`Node`] 是"每节点三个 `Box<[T]>`"的递归树：`Node` 48 B（`leaf` 16 B +
+//! `prefix` 16 B + `edges` 16 B），每条边 `LitEdge` 16 B（`Box<Node>` 8 B + `label`
+//! 2 B + 对齐 6 B），且每个节点/前缀/边数组/叶数组各是一次独立分配。
+//! 实测 31 张真实列表（923,143 条规则）：1,325,670 节点 + 1,325,664 边，
+//! 树占 **112.4 MB**（= 48×节点 + 16×边 + 前缀 20.2 MB + 叶值 7.4 MB）。
+//!
+//! arena 化之后：节点 20 B/个、边 6 B/条（SoA 无对齐填充）、前缀与叶值仍按精确长度
+//! 放在两个连续池里，**节点地址不再逐个分配**。同一语料实测 112.4 MB → 61.9 MB。
+//!
+//! # 布局
+//!
+//! `节点 id = 行号`；BFS 编号 ⇒ **同一节点的子节点 id 连续**，因此父节点只需
+//! `(child_start, child_count)` 两个标量就能定位自己的边段，不必存子节点指针。
+//!
+//! | 数组 | 宽度 | 含义 |
+//! |---|---|---|
+//! | `prefix_off` / `prefix_len` | u32 / u16 | 前缀在 `prefix` 池里的偏移与打包字节数 |
+//! | `child_start` / `child_count` | u32 / u16 | 子边在边表里的起点与条数（label 升序） |
+//! | `leaf_off` / `leaf_len` | u32 / u32 | 叶值在 `leaf` 池里的偏移与条数（0＝无叶） |
+//! | `edge_label` / `edge_child` | u16 / u32 | 边标签（字面 0..=255，特殊 256..=259）与子节点 id |
+//!
+//! `prefix_len`/`child_count` 用 u16 有上限（见 [`PREFIX_LEN_MAX`]）：单节点打包前缀
+//! > 65535 字节或单节点边数 > 65535 时冻结期直接 `panic`（前者要单条规则 32 KiB 以上、
+//! 后者要单节点 >255 条字面边，现语料均远未触及；这是**已知失效条件**，写进
+//! `docs/MEM_ARENA.md`）。叶值长度用 u32，不受此限。
+//!
+//! # 语义契约
+//!
+//! 冻结态遍历与旧递归实现**逐位同序同集合**：本文件是 `node.rs` 的遍历代码逐行搬运，
+//! 只把 `&Node<T>` 换成 `id`、把 `e.node.as_ref()` 换成 `edge_child(e)`。
+//! 判定对拍（`parity_engine` 的 `verdict_hash`/`detail_hash`）是硬门。
+
+use super::compact::{token_count, token_width};
+use super::node::{Data, Node};
+use super::tokenize::{is_separator, ByteSet, Token, TOKEN_ANCHOR, TOKEN_SEPARATOR, TOKEN_WILDCARD};
+use super::TreeStats;
+use std::collections::VecDeque;
+
+/// 单节点打包前缀的最大字节数（`prefix_len` 是 u16）。
+pub(crate) const PREFIX_LEN_MAX: usize = u16::MAX as usize;
+/// 单节点边数上限（`child_count` 是 u16；实际结构上限 256 条字面边 + 3 条特殊边）。
+pub(crate) const CHILD_COUNT_MAX: usize = u16::MAX as usize;
+
+/// 冻结态节点的**结构字节数**：`prefix_off` 4 + `prefix_len` 2 + `child_start` 4 +
+/// `child_count` 2 + `leaf_off` 4 + `leaf_len` 4（SoA，无对齐填充）。
+pub const NODE_BYTES: usize = 20;
+/// 冻结态边的结构字节数：`edge_label` 2 + `edge_child` 4（SoA）。
+pub const EDGE_BYTES: usize = 6;
+
+/// 节点不存在（`special_children` 的"该特殊边缺失"哨兵）。
+const NONE: u32 = u32::MAX;
+
+/// 边线性扫描阈值，对齐 Go `node.go:82` 与 `node.rs`。
+const EDGE_LINEAR_SCAN_MAX: usize = 24;
+
+/// `special_children()` 返回数组的下标：特殊标签 256..=259 减去 256。
+const SP_WILDCARD: usize = (TOKEN_WILDCARD - 256) as usize; // `*`
+const SP_SEPARATOR: usize = (TOKEN_SEPARATOR - 256) as usize; // `^`
+const SP_ANCHOR: usize = (TOKEN_ANCHOR - 256) as usize; // `|`
+
+/// 冻结态前缀树的三棵根 + 全部节点/边/前缀/叶值。
+pub(crate) struct Arena<T> {
+    /// 节点行的前缀起点（`prefix` 池下标）。
+    prefix_off: Vec<u32>,
+    /// 节点行的前缀打包字节数。
+    prefix_len: Vec<u16>,
+    /// 节点行的子边段起点（`edge_*` 下标）。
+    child_start: Vec<u32>,
+    /// 节点行的子边条数。
+    child_count: Vec<u16>,
+    /// 节点行的叶值起点（`leaf` 池下标；无叶时无意义）。
+    leaf_off: Vec<u32>,
+    /// 节点行的叶值条数（0＝无叶）。
+    leaf_len: Vec<u32>,
+    /// 边标签（字面 0..=255，特殊 256..=259；每节点内升序）。
+    edge_label: Vec<Token>,
+    /// 边的子节点 id。
+    edge_child: Vec<u32>,
+    /// 打包前缀池（1 字节/token，0xFA-0xFF 转义成 2 字节）。
+    prefix: Vec<u8>,
+    /// 叶值池（三棵树共用；同一节点的值连续）。
+    leaf: Vec<T>,
+}
+
+impl<T: Data> Arena<T> {
+    /// 摊平**前**在盒装树上数精确规模：`(节点数, 边数, 前缀字节, 叶值数)`。
+    ///
+    /// 只读、按引用走，不动原树；用来给 [`Arena::from_roots`] 做一次性预分配。
+    /// 计数口径与 `from_roots` 填池口径逐项相同（`prefix.len()` / `leaf.len()`）。
+    pub(crate) fn measure(roots: &[&Node<T>]) -> (usize, usize, usize, usize) {
+        let mut nodes = 0usize;
+        let mut edges = 0usize;
+        let mut prefix_bytes = 0usize;
+        let mut leaf_values = 0usize;
+        let mut stack: Vec<&Node<T>> = roots.iter().rev().copied().collect();
+        while let Some(node) = stack.pop() {
+            nodes += 1;
+            prefix_bytes += node.prefix.len();
+            if let Some(leaf) = node.leaf.as_ref() {
+                leaf_values += leaf.len();
+            }
+            edges += node.edges.len();
+            for edge in node.edges.iter().rev() {
+                stack.push(edge.node.as_ref());
+            }
+        }
+        (nodes, edges, prefix_bytes, leaf_values)
+    }
+
+    /// 由三棵盒装根**原地摊平**成 arena，并返回 `(arena, 三根 id, 结构统计)`。
+    ///
+    /// 编号用 BFS：出队顺序即 id 顺序 ⇒ 同一节点的子节点 id 连续；边表按出队顺序
+    /// 追加 ⇒ `child_start` 单调。每个出队节点取出字段后立即释放（`VecDeque` 只持有
+    /// 前沿层的 `Box<Node>`），因此转换期峰值 ≈ 原树 + 前沿，不会出现"整棵树复制一份"。
+    ///
+    /// `exact` 是**摊平前**从盒装树数出来的精确规模 `(节点数, 边数, 前缀字节, 叶值数)`，
+    /// 用来一次性 `with_capacity` 预分配。**必须**预分配：不预分配时 8 个 `Vec` 各按倍增
+    /// 扩容，实测多占 39.7 MB（稳态 275.9 MB 而非 236 MB）——`estimated_bytes` 算的是
+    /// `len`，扩容空余不会出现在估算里，属于"拆账对不上"的典型来源（2026-12-12 实测）。
+    pub(crate) fn from_roots(
+        roots: [Node<T>; 3],
+        exact: (usize, usize, usize, usize),
+    ) -> (Self, [u32; 3], TreeStats) {
+        let (exact_nodes, exact_edges, exact_prefix_bytes, exact_leaf_values) = exact;
+        let mut arena = Arena {
+            prefix_off: Vec::with_capacity(exact_nodes),
+            prefix_len: Vec::with_capacity(exact_nodes),
+            child_start: Vec::with_capacity(exact_nodes),
+            child_count: Vec::with_capacity(exact_nodes),
+            leaf_off: Vec::with_capacity(exact_nodes),
+            leaf_len: Vec::with_capacity(exact_nodes),
+            edge_label: Vec::with_capacity(exact_edges),
+            edge_child: Vec::with_capacity(exact_edges),
+            prefix: Vec::with_capacity(exact_prefix_bytes),
+            leaf: Vec::with_capacity(exact_leaf_values),
+        };
+        let mut stats = TreeStats {
+            frozen_arena: true,
+            ..Default::default()
+        };
+        let mut queue: VecDeque<(u32, Node<T>)> = VecDeque::new();
+        let mut next_id: u32 = 0;
+        let mut root_ids = [0u32; 3];
+        for (slot, root) in roots.into_iter().enumerate() {
+            root_ids[slot] = next_id;
+            next_id = next_id
+                .checked_add(1)
+                .expect("规则树节点数超过 u32::MAX，arena 无法编号");
+            queue.push_back((root_ids[slot], root));
+        }
+
+        while let Some((id, node)) = queue.pop_front() {
+            debug_assert_eq!(
+                id as usize,
+                arena.prefix_off.len(),
+                "BFS 出队顺序必须与 id 顺序一致"
+            );
+            let Node {
+                leaf,
+                prefix,
+                edges,
+            } = node;
+
+            arena.prefix_off.push(
+                u32::try_from(arena.prefix.len()).expect("规则树前缀池超过 4 GiB"),
+            );
+            assert!(
+                prefix.len() <= PREFIX_LEN_MAX,
+                "单节点打包前缀 {} 字节 > 上限 {}（arena 前缀长度是 u16）",
+                prefix.len(),
+                PREFIX_LEN_MAX
+            );
+            arena.prefix_len.push(prefix.len() as u16);
+            stats.prefix_tokens += token_count(&prefix);
+            stats.prefix_bytes += prefix.len();
+            arena.prefix.extend_from_slice(&prefix);
+
+            match leaf {
+                Some(values) => {
+                    let values = values.into_vec();
+                    arena.leaf_off.push(
+                        u32::try_from(arena.leaf.len()).expect("规则树叶值池超过 4 GiB"),
+                    );
+                    arena
+                        .leaf_len
+                        .push(u32::try_from(values.len()).expect("单节点叶值数超过 u32::MAX"));
+                    stats.leaf_lists += 1;
+                    stats.leaf_values += values.len();
+                    arena.leaf.extend(values);
+                }
+                None => {
+                    arena.leaf_off.push(0);
+                    arena.leaf_len.push(0);
+                }
+            }
+
+            let child_start =
+                u32::try_from(arena.edge_label.len()).expect("规则树边表超过 4 GiB");
+            assert!(
+                edges.len() <= CHILD_COUNT_MAX,
+                "单节点边数 {} > 上限 {}",
+                edges.len(),
+                CHILD_COUNT_MAX
+            );
+            let child_count = edges.len() as u16;
+            for edge in edges.into_vec() {
+                let child_id = next_id;
+                next_id = next_id
+                    .checked_add(1)
+                    .expect("规则树节点数超过 u32::MAX，arena 无法编号");
+                arena.edge_label.push(edge.label);
+                arena.edge_child.push(child_id);
+                queue.push_back((child_id, *edge.node));
+            }
+            arena.child_start.push(child_start);
+            arena.child_count.push(child_count);
+
+            stats.nodes += 1;
+            stats.edges += child_count as usize;
+        }
+
+        assert_eq!(
+            arena.prefix_off.len(),
+            exact_nodes,
+            "摊平后的节点数与摊平前计数不符（arena 预分配规模算错）"
+        );
+        assert_eq!(
+            arena.edge_label.len(),
+            exact_edges,
+            "摊平后的边数与摊平前计数不符"
+        );
+        assert_eq!(
+            arena.prefix.len(),
+            exact_prefix_bytes,
+            "摊平后的前缀字节数与摊平前计数不符"
+        );
+        assert_eq!(
+            arena.leaf.len(),
+            exact_leaf_values,
+            "摊平后的叶值数与摊平前计数不符"
+        );
+
+        // Box<[T]> 没有独立容量：队列里的叶数组长度即真实占用（与 TreeStats 旧口径一致）。
+        stats.prefix_capacity = stats.prefix_tokens;
+        stats.leaf_capacity = stats.leaf_values;
+        stats.edge_capacity = stats.edges;
+        (arena, root_ids, stats)
+    }
+
+    /// 节点数。
+    #[inline]
+    pub(crate) fn node_count(&self) -> usize {
+        self.prefix_off.len()
+    }
+
+    /// 边数。
+    #[inline]
+    pub(crate) fn edge_count(&self) -> usize {
+        self.edge_label.len()
+    }
+
+    /// 前缀池字节数。
+    #[inline]
+    pub(crate) fn prefix_bytes(&self) -> usize {
+        self.prefix.len()
+    }
+
+    /// 叶值总数。
+    #[inline]
+    pub(crate) fn leaf_value_count(&self) -> usize {
+        self.leaf.len()
+    }
+
+    /// `id` 节点的打包前缀。
+    #[inline]
+    fn prefix(&self, id: u32) -> &[u8] {
+        let off = self.prefix_off[id as usize] as usize;
+        let len = self.prefix_len[id as usize] as usize;
+        &self.prefix[off..off + len]
+    }
+
+    /// `id` 节点的子边条数。
+    #[inline]
+    pub(crate) fn fanout(&self, id: u32) -> usize {
+        self.child_count[id as usize] as usize
+    }
+
+    /// `id` 节点的叶值条数（0＝无叶）。
+    #[inline]
+    pub(crate) fn leaf_len(&self, id: u32) -> usize {
+        self.leaf_len[id as usize] as usize
+    }
+
+    /// `id` 节点的叶值切片。
+    #[inline]
+    fn leaf_values(&self, id: u32) -> &[T] {
+        let off = self.leaf_off[id as usize] as usize;
+        let len = self.leaf_len[id as usize] as usize;
+        &self.leaf[off..off + len]
+    }
+
+    /// `id` 节点的子边段（`(label, child_id)` 按 label 升序）。
+    #[inline]
+    fn children(&self, id: u32) -> impl Iterator<Item = (Token, u32)> + '_ {
+        let start = self.child_start[id as usize] as usize;
+        let count = self.child_count[id as usize] as usize;
+        (start..start + count).map(move |e| (self.edge_label[e], self.edge_child[e]))
+    }
+
+    /// 探针用：`id` 节点的打包前缀字节数。
+    #[inline]
+    pub(crate) fn prefix_packed_len(&self, id: u32) -> usize {
+        self.prefix_len[id as usize] as usize
+    }
+
+    /// 探针用：`id` 节点的子节点 id 迭代器（按 label 升序）。
+    #[inline]
+    pub(crate) fn child_ids(&self, id: u32) -> impl Iterator<Item = u32> + '_ {
+        self.children(id).map(|(_, child)| child)
+    }
+
+    /// 一次反向扫描取回尾部全部特殊子边（`*`/`^`/`|`），下标＝`标签 - 256`。
+    ///
+    /// 与 `Node::special_children` 逐行同义：构建期不变量是边按 label 升序、
+    /// 特殊边（256..=259）排在字面边之后且最多 3 条 ⇒ 反向扫到第一条字面边即停。
+    #[inline]
+    fn special_children(&self, id: u32) -> [u32; 4] {
+        let fanout = self.fanout(id);
+        #[cfg(any(test, feature = "tree-probe"))]
+        if super::probe::on() {
+            super::probe::special_batch_lookup(fanout);
+        }
+        let mut out = [NONE; 4];
+        let start = self.child_start[id as usize] as usize;
+        let mut i = start + fanout;
+        while i > start {
+            i -= 1;
+            #[cfg(any(test, feature = "tree-probe"))]
+            if super::probe::on() {
+                super::probe::special_batch_cmp(fanout);
+            }
+            let label = self.edge_label[i];
+            if label < 256 {
+                break;
+            }
+            out[(label - 256) as usize] = self.edge_child[i];
+        }
+        out
+    }
+
+    /// 子边查找：返回边表全局下标，找不到返回插入点。
+    ///
+    /// 与 `Node::edge_index` 同算法（≤24 条线性扫、大扇出二分），比较次数一并计入探针。
+    fn edge_index(&self, id: u32, label: Token) -> Result<usize, usize> {
+        let start = self.child_start[id as usize] as usize;
+        let count = self.child_count[id as usize] as usize;
+        #[cfg(any(test, feature = "tree-probe"))]
+        if super::probe::on() {
+            super::probe::edge_lookup(label, count);
+        }
+        if count <= EDGE_LINEAR_SCAN_MAX {
+            for i in 0..count {
+                #[cfg(any(test, feature = "tree-probe"))]
+                if super::probe::on() {
+                    super::probe::edge_cmp_at(label, count);
+                }
+                if self.edge_label[start + i] == label {
+                    #[cfg(any(test, feature = "tree-probe"))]
+                    if super::probe::on() {
+                        super::probe::edge_hit(label, count);
+                    }
+                    return Ok(start + i);
+                }
+                if self.edge_label[start + i] > label {
+                    return Err(start + i);
+                }
+            }
+            return Err(start + count);
+        }
+        let mut lo = 0usize;
+        let mut hi = count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            #[cfg(any(test, feature = "tree-probe"))]
+            if super::probe::on() {
+                super::probe::edge_cmp_at(label, count);
+            }
+            if self.edge_label[start + mid] < label {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < count && self.edge_label[start + lo] == label {
+            #[cfg(any(test, feature = "tree-probe"))]
+            if super::probe::on() {
+                super::probe::edge_hit(label, count);
+            }
+            Ok(start + lo)
+        } else {
+            Err(start + lo)
+        }
+    }
+
+    /// 子边查找（取子节点 id）。
+    #[inline]
+    pub(crate) fn get_edge(&self, id: u32, label: Token) -> Option<u32> {
+        self.edge_index(id, label)
+            .ok()
+            .map(|e| self.edge_child[e])
+    }
+
+    // -----------------------------------------------------------------------
+    // 多起点查询（与 `Roots::get_into_by` 同序：|根 → 普通根 → 域边界根）
+    // -----------------------------------------------------------------------
+
+    /// 与 `Roots::get_into_by` 同语义：三棵根按固定顺序遍历、稳定去重。
+    pub(crate) fn get_into_by<K, S, F>(
+        &self,
+        roots: &[u32; 3],
+        url: &str,
+        out: &mut Vec<T>,
+        tmp: &mut Vec<T>,
+        seen: &mut std::collections::HashSet<K, S>,
+        key: F,
+    ) -> usize
+    where
+        K: Eq + std::hash::Hash,
+        S: std::hash::BuildHasher,
+        F: Fn(&T) -> K,
+    {
+        self.get_into_by_cfg(roots, url, out, tmp, seen, key, true)
+    }
+
+    /// [`Arena::get_into_by`] 的实现体；`use_memo=false` 时关闭长 URL 的"重复整段分发跳过"
+    /// （仅供等价性单测把两条路径逐项对比，生产路径恒为 `true`）。
+    fn get_into_by_cfg<K, S, F>(
+        &self,
+        roots: &[u32; 3],
+        url: &str,
+        out: &mut Vec<T>,
+        tmp: &mut Vec<T>,
+        seen: &mut std::collections::HashSet<K, S>,
+        key: F,
+        use_memo: bool,
+    ) -> usize
+    where
+        K: Eq + std::hash::Hash,
+        S: std::hash::BuildHasher,
+        F: Fn(&T) -> K,
+    {
+        let mut skipped = 0usize;
+        seen.clear();
+        out.clear();
+        tmp.clear();
+
+        // 顺序必须与旧实现逐条一致：anchor_root → root → domain_boundary_root。
+        #[cfg(feature = "tree-probe")]
+        let (mut t_full_us, mut t_loop_us, mut t_db_us, mut n_starts, mut n_items) =
+            (0u128, 0u128, 0u128, 0usize, 0usize);
+        #[cfg(feature = "tree-probe")]
+        let probe_on = std::env::var_os("ZEN_TREE_SECTION_PROBE").is_some();
+        #[cfg(feature = "tree-probe")]
+        let t_anchor = std::time::Instant::now();
+        self.traverse_into(roots[2], url, tmp);
+        #[cfg(feature = "tree-probe")]
+        let t_full_start = std::time::Instant::now();
+        skipped += super::push_dedup(seen, out, tmp, &key);
+        tmp.clear();
+        self.traverse_into(roots[0], url, tmp);
+        #[cfg(feature = "tree-probe")]
+        {
+            t_full_us = t_full_start.elapsed().as_micros();
+        }
+        skipped += super::push_dedup(seen, out, tmp, &key);
+
+        let scheme_end = url.find("://");
+        let host_start = match scheme_end {
+            Some(i) => i + 3,
+            None => 0,
+        };
+        let host_end = url[host_start.min(url.len())..]
+            .find(|c| c == '/' || c == '?')
+            .map(|i| i + host_start);
+
+        let bytes = url.as_bytes();
+        // 多起点加速（2026-12-12 长尾攻坚 · O(起点数×URL长度) → O(URL长度)）：
+        //
+        // 上面的 `self.traverse_into(roots[0], url, tmp)` 已从**整条** URL（起点 0）走过一遍根节点。
+        // 根节点的 wildcard 子边（`*`）对**任意**首字节都会展开，且其子树遍历只消费 `url[k..]` 的
+        // 后缀（逐位置分发 / IndexByte 找字面目标 / 找分隔符），因此起点 i>0 在 wildcard 子树里能
+        // 产出的每一项，在起点 0 时都必然已产出过（`url[i..]` 是 `url` 的后缀 ⇒ 位置集合是子集）。
+        // 那些项在起点 0 的那一遍里已经进了 `seen`，后续每次到达都只会被 `push_dedup` 判成重复、
+        // **不写 `out`**。⇒ 跳过起点 i>0 的 wildcard 分发：
+        //   ① `out`（元素与顺序）逐位不变；② 只是不再重复枚举那些注定被去重掉的项。
+        // 前置：根节点 prefix 必须为空（否则起点 i 可能因 prefix 匹配与否而改变 wildcard 是否可达，
+        // 该前提不成立时本优化自动关闭，行为回落到逐起点全量遍历）。
+        let root_id = roots[0];
+        let multistart_skip_wildcard = self.prefix(root_id).is_empty();
+        let multistart_skip_wildcard = multistart_skip_wildcard && use_memo;
+        let mut traverse_next = false;
+        #[cfg(feature = "tree-probe")]
+        let t_loop_start = std::time::Instant::now();
+        #[cfg(feature = "tree-probe")]
+        let mut slowest = (0usize, 0u8, 0u128);
+        for i in 1..bytes.len() {
+            let c = bytes[i];
+            if traverse_next {
+                #[cfg(feature = "tree-probe")]
+                let t_one = std::time::Instant::now();
+                tmp.clear();
+                if multistart_skip_wildcard {
+                    self.traverse_into_cfg(roots[0], &url[i..], tmp, true, true);
+                } else {
+                    self.traverse_into_cfg(roots[0], &url[i..], tmp, false, use_memo);
+                }
+                #[cfg(feature = "tree-probe")]
+                {
+                    n_starts += 1;
+                    n_items += tmp.len();
+                    let el = t_one.elapsed().as_micros();
+                    if el > slowest.2 {
+                        slowest = (i, c, el);
+                    }
+                }
+                skipped += super::push_dedup(seen, out, tmp, &key);
+                traverse_next = super::is_traversal_marker(c);
+            } else if super::is_traversal_marker(c) {
+                #[cfg(feature = "tree-probe")]
+                let t_one = std::time::Instant::now();
+                tmp.clear();
+                if multistart_skip_wildcard {
+                    self.traverse_into_cfg(roots[0], &url[i..], tmp, true, true);
+                } else {
+                    self.traverse_into_cfg(roots[0], &url[i..], tmp, false, use_memo);
+                }
+                #[cfg(feature = "tree-probe")]
+                {
+                    n_starts += 1;
+                    n_items += tmp.len();
+                    let el = t_one.elapsed().as_micros();
+                    if el > slowest.2 {
+                        slowest = (i, c, el);
+                    }
+                }
+                skipped += super::push_dedup(seen, out, tmp, &key);
+                traverse_next = true;
+            }
+
+            if i == host_start {
+                #[cfg(feature = "tree-probe")]
+                let t_db = std::time::Instant::now();
+                tmp.clear();
+                self.traverse_into(roots[1], &url[i..], tmp);
+                #[cfg(feature = "tree-probe")]
+                {
+                    t_db_us += t_db.elapsed().as_micros();
+                    n_items += tmp.len();
+                }
+                skipped += super::push_dedup(seen, out, tmp, &key);
+            }
+            if i > host_start && (host_end.is_none() || Some(i) < host_end) {
+                if c == b'.' {
+                    #[cfg(feature = "tree-probe")]
+                    let t_db = std::time::Instant::now();
+                    tmp.clear();
+                    self.traverse_into(roots[1], &url[i + 1..], tmp);
+                    #[cfg(feature = "tree-probe")]
+                    {
+                        t_db_us += t_db.elapsed().as_micros();
+                        n_items += tmp.len();
+                    }
+                    skipped += super::push_dedup(seen, out, tmp, &key);
+                }
+            }
+        }
+        #[cfg(feature = "tree-probe")]
+        {
+            t_loop_us = t_loop_start.elapsed().as_micros();
+            if probe_on {
+                eprintln!(
+                    "TREE_SECTION_PROBE anchor_us={} full_us={} loop_us={} db_us={} starts={} items={} slowest=(i={},byte={},us={}) url_len={}",
+                    t_anchor.elapsed().as_micros(),
+                    t_full_us,
+                    t_loop_us,
+                    t_db_us,
+                    n_starts,
+                    n_items,
+                    slowest.0,
+                    slowest.1,
+                    slowest.2,
+                    bytes.len()
+                );
+            }
+        }
+        #[cfg(feature = "tree-probe")]
+        if std::env::var_os("ZEN_TREE_START_PROBE").is_some() {
+            eprintln!(
+                "TREE_START_PROBE root_prefix_empty={} multistart_skip_wildcard={} root_fanout={} url_len={}",
+                self.prefix(root_id).is_empty(),
+                multistart_skip_wildcard,
+                self.fanout(root_id),
+                bytes.len()
+            );
+        }
+        skipped
+    }
+
+    /// 从节点 `id` 的整段前缀开始遍历（对应 `Node::traverse_bytes_into`）。
+    pub(crate) fn traverse_into(&self, id: u32, url: &str, out: &mut Vec<T>) {
+        self.traverse_into_cfg(id, url, out, false, true);
+    }
+
+    /// 遍历一次的通用实现：`skip_root_wildcard` 关闭根节点 wildcard 子边展开，
+    /// `use_memo` 关闭/开启长 URL 的"重复整段分发跳过"（后者只在单测里为 `false`）。
+    fn traverse_into_cfg(
+        &self,
+        id: u32,
+        url: &str,
+        out: &mut Vec<T>,
+        skip_root_wildcard: bool,
+        use_memo: bool,
+    ) {
+        let mut t = Traverser {
+            arena: self,
+            data: out,
+            skip_wildcard_at: if skip_root_wildcard { id } else { NONE },
+            // 超长 URL 才开"重复分发跳过"（短 URL 上省掉一次 HashMap 分配）：
+            // 它只删掉注定被去重掉的重复枚举，不改变产出（见 `wild_repeat`）。
+            wild_min_pos: if use_memo && url.len() > 512 {
+                Some(std::collections::HashMap::new())
+            } else {
+                None
+            },
+            base: url.as_ptr(),
+        };
+        let prefix = self.prefix(id);
+        t.traverse_prefix(id, prefix, url.as_bytes());
+    }
+
+    /// 同 [`Arena::traverse_into`]，但**不展开根节点自己的 wildcard 子边**（`*`）。
+    ///
+    /// 仅用于多起点查询的重复起点：调用方保证"该根节点已用**更长**的 URL 遍历过同一棵树"，
+    /// 于是 wildcard 子树的产出全部是已见过的重复项（见 `get_into_by` 的论证）。
+    pub(crate) fn traverse_into_skip_root_wildcard(&self, id: u32, url: &str, out: &mut Vec<T>) {
+        self.traverse_into_cfg(id, url, out, true, true);
+    }
+
+    /// 探针用：节点表各数组的地址跨度 `(最低基址, 最高基址+长度)`。
+    ///
+    /// arena 化后节点行是定宽连续数组，跨度必然 ≤ 节点数 × [`NODE_BYTES`]；
+    /// 旧实现每节点独立 `Box`，跨度远大于该值（`tree_probe` 的判据）。
+    pub(crate) fn node_table_span(&self) -> Option<(usize, usize)> {
+        let mut lo = usize::MAX;
+        let mut hi = 0usize;
+        let mut take = |base: usize, len: usize, stride: usize| {
+            if len == 0 {
+                return;
+            }
+            lo = lo.min(base);
+            hi = hi.max(base + len * stride);
+        };
+        take(self.prefix_off.as_ptr() as usize, self.prefix_off.len(), 4);
+        take(self.prefix_len.as_ptr() as usize, self.prefix_len.len(), 2);
+        take(self.child_start.as_ptr() as usize, self.child_start.len(), 4);
+        take(self.child_count.as_ptr() as usize, self.child_count.len(), 2);
+        take(self.leaf_off.as_ptr() as usize, self.leaf_off.len(), 4);
+        take(self.leaf_len.as_ptr() as usize, self.leaf_len.len(), 4);
+        if lo == usize::MAX {
+            None
+        } else {
+            Some((lo, hi))
+        }
+    }
+
+}
+
+/// 遍历器：与 `node.rs` 的 `Traverser` 逐行同义，只把节点引用换成 arena 下标。
+struct Traverser<'a, T: Data> {
+    arena: &'a Arena<T>,
+    data: &'a mut Vec<T>,
+    /// 若等于某个节点 id，则该节点在 prefix 为空、url 非空的"根分发"位置上**不展开 wildcard 子边**
+    /// （`NONE` = 关闭）。用途与论证见 [`Arena::traverse_into_skip_root_wildcard`]。
+    skip_wildcard_at: u32,
+    /// 本次遍历里"某节点的整段 O(n) 分发"已经展开过的最靠前 URL 位置（`None` = 关闭）。
+    /// 语义见 [`Traverser::wild_repeat`]。
+    wild_min_pos: Option<std::collections::HashMap<u32, u32>>,
+    /// 本次遍历 URL 的基址，用于把任意子切片换算回同一个绝对位置。
+    base: *const u8,
+}
+
+impl<'a, T: Data> Traverser<'a, T> {
+    /// 长 URL 上的"重复整段分发"跳过。
+    ///
+    /// 三类节点（`*` 尾巴 / `*` + `^` / `*` + 字面目标）都要对 `url` 的**每个位置**分发一次，
+    /// 是 O(剩余长度) 的。而这类分发对位置是**单调**的：同一个节点用 `url[p..]` 分发得到的
+    /// 每一项，都必然已经在该节点用更靠前的 `url[p'..]`（p' ≤ p）分发时产出过（位置集合是超集，
+    /// 且分发顺序按绝对位置升序）。⇒ 对同一节点，只要曾经用更靠前的位置展开过，后来这次
+    /// 展开的产出**全是重复项**，会被 `push_dedup` 判重丢弃，**不写入 `out`**；直接跳过不改变
+    /// `out` 的元素与顺序。
+    ///
+    /// 这正是长尾的来源：一个含多个 `*` 的模式在数 KB URL 上会把同一个节点按 O(n) 次位置重复
+    /// 展开（O(n²)），而实际产出的候选只有个位数。
+    fn wild_repeat(&mut self, id: u32, url: &[u8]) -> bool {
+        if url.is_empty() {
+            return false;
+        }
+        let base = self.base;
+        let Some(memo) = self.wild_min_pos.as_mut() else {
+            return false;
+        };
+        let pos = url.as_ptr() as usize - base as usize;
+        let pos = pos as u32;
+        match memo.get_mut(&id) {
+            Some(min) => {
+                if pos >= *min {
+                    true
+                } else {
+                    *min = pos;
+                    false
+                }
+            }
+            None => {
+                memo.insert(id, pos);
+                false
+            }
+        }
+    }
+
+    fn traverse_prefix(&mut self, id: u32, prefix: &[u8], url: &[u8]) {
+        #[cfg(any(test, feature = "tree-probe"))]
+        let _probe_guard = super::probe::enter(self.arena.fanout(id));
+        let mut p = 0usize;
+        let mut u = 0usize;
+        while p < prefix.len() && u < url.len() && prefix[p] < super::compact::PACK_WILDCARD {
+            #[cfg(any(test, feature = "tree-probe"))]
+            if super::probe::on() {
+                super::probe::lit_cmp(1);
+            }
+            if prefix[p] != url[u] {
+                return;
+            }
+            p += 1;
+            u += 1;
+        }
+        let prefix = &prefix[p..];
+        let url = &url[u..];
+
+        if prefix.is_empty() {
+            if self.arena.leaf_len(id) != 0 {
+                let values = self.arena.leaf_values(id);
+                self.data.extend_from_slice(values);
+            }
+            if self.arena.fanout(id) == 0 {
+                return;
+            }
+            let specials = self.arena.special_children(id);
+            if url.is_empty() {
+                // 顺序固定：anchor(`|`) → wildcard(`*`) → separator(`^`)。
+                if specials[SP_ANCHOR] != NONE {
+                    self.traverse_into_special(specials[SP_ANCHOR], &[]);
+                }
+                if specials[SP_WILDCARD] != NONE {
+                    self.traverse_into_special(specials[SP_WILDCARD], &[]);
+                }
+                if specials[SP_SEPARATOR] != NONE {
+                    self.traverse_into_special(specials[SP_SEPARATOR], &[]);
+                }
+            } else {
+                let first = url[0];
+                // 顺序固定：separator(若首字节是分隔符) → wildcard → 字面边。
+                if is_separator(first) {
+                    if specials[SP_SEPARATOR] != NONE {
+                        self.traverse_into_special(specials[SP_SEPARATOR], url);
+                    }
+                }
+                if specials[SP_WILDCARD] != NONE {
+                    if self.skip_wildcard_at != id {
+                        self.traverse_into_special(specials[SP_WILDCARD], url);
+                    }
+                }
+                if let Some(child) = self.arena.get_edge(id, first as Token) {
+                    self.traverse_after_literal(child, url);
+                }
+            }
+            return;
+        }
+
+        if url.is_empty() {
+            // 尾部的特殊 token（`^`/`|`/`*`）可以匹配串尾。
+            if self.arena.leaf_len(id) != 0
+                && prefix.len() == 1
+                && (prefix[0] == super::compact::PACK_ANCHOR
+                    || prefix[0] == super::compact::PACK_SEPARATOR
+                    || prefix[0] == super::compact::PACK_WILDCARD)
+            {
+                let values = self.arena.leaf_values(id);
+                self.data.extend_from_slice(values);
+            }
+            return;
+        }
+
+        match prefix[0] {
+            super::compact::PACK_WILDCARD => {
+                if prefix.len() == 1 {
+                    if !self.wild_repeat(id, url) {
+                        self.traverse_wildcard_tail(id, url);
+                    }
+                } else {
+                    match prefix[1] {
+                        super::compact::PACK_ANCHOR => self.traverse_prefix(id, &prefix[1..], &[]),
+                        super::compact::PACK_SEPARATOR => {
+                            if !self.wild_repeat(id, url) {
+                                for i in 0..url.len() {
+                                    if is_separator(url[i]) {
+                                        self.traverse_prefix(id, &prefix[1..], &url[i..]);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            // 目标字面字节：转义对取第二个字节。
+                            let target = if prefix[1] == super::compact::PACK_ESCAPE {
+                                prefix[2]
+                            } else {
+                                prefix[1]
+                            };
+                            if !self.wild_repeat(id, url) {
+                                let mut off = 0usize;
+                                while off < url.len() {
+                                    match url[off..].iter().position(|&b| b == target) {
+                                        None => break,
+                                        Some(idx) => {
+                                            self.traverse_prefix(id, &prefix[1..], &url[off + idx..]);
+                                            off += idx + 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            super::compact::PACK_SEPARATOR => {
+                if !is_separator(url[0]) {
+                    return;
+                }
+                let mut i = 1usize;
+                while i < url.len() && is_separator(url[i]) {
+                    i += 1;
+                }
+                self.traverse_prefix(id, &prefix[1..], &url[1..]);
+                if i > 1 {
+                    self.traverse_prefix(id, &prefix[1..], &url[i..]);
+                }
+            }
+            super::compact::PACK_ESCAPE => {
+                // 0xFA..=0xFF 的字面字节：整对比。
+                if url[0] == prefix[1] {
+                    self.traverse_prefix(id, &prefix[2..], &url[1..]);
+                }
+            }
+            // PACK_ANCHOR / PACK_DOMAIN：只出现在模式首或串尾，串中不可能匹配。
+            _ => {}
+        }
+    }
+
+    /// 特殊子边（`|`/`*`/`^`）入口：从子节点整段前缀开始（对应 `c.traverse_bytes_into`）。
+    fn traverse_into_special(&mut self, id: u32, url: &[u8]) {
+        let prefix = self.arena.prefix(id);
+        self.traverse_prefix(id, prefix, url);
+    }
+
+    /// 从"父边 label 已与 `url[0]` 比较命中"的位置进入**字面**子节点。
+    ///
+    /// 与 `Node::traverse_into_after_literal` 同义：跳过子节点前缀的首 token
+    /// （该 token 已由边查找证明等于 `url[0]`）。
+    fn traverse_after_literal(&mut self, id: u32, url: &[u8]) {
+        let prefix = self.arena.prefix(id);
+        debug_assert!(!prefix.is_empty(), "子节点 prefix 必以父边 label 开头");
+        debug_assert!(!url.is_empty(), "字面边命中必然吃掉一个 URL 字节");
+        let skip = token_width(prefix, 0);
+        self.traverse_prefix(id, &prefix[skip..], &url[1..]);
+    }
+
+    /// `*` 位于 prefix 末尾：只在实际可能出现子边起点处分发，避免 O(n²)。
+    fn traverse_wildcard_tail(&mut self, id: u32, url: &[u8]) {
+        // 通配吞掉整个剩余串。
+        self.traverse_prefix(id, &[], &[]);
+
+        if self.arena.fanout(id) == 0 {
+            return;
+        }
+        let specials = self.arena.special_children(id);
+        let sep = specials[SP_SEPARATOR];
+        let wild = specials[SP_WILDCARD];
+        let mut literal = ByteSet::new();
+        for (label, _) in self.arena.children(id) {
+            if label < 256 {
+                literal.add(label as u8);
+            }
+        }
+
+        for i in 0..url.len() {
+            let ch = url[i];
+            if sep != NONE && is_separator(ch) {
+                self.traverse_into_special(sep, &url[i..]);
+            }
+            if wild != NONE {
+                self.traverse_into_special(wild, &url[i..]);
+            }
+            if literal.has(ch) {
+                if let Some(child) = self.arena.get_edge(id, ch as Token) {
+                    self.traverse_after_literal(child, &url[i..]);
+                }
+            }
+        }
+    }
+}
+
+/// 供 arena 单元测试：把 `id` 节点的 token 序列解出来（验证摊平不改 token 序列）。
+#[cfg(test)]
+impl<T: Data> Arena<T> {
+    pub(crate) fn prefix_tokens(&self, id: u32) -> Vec<Token> {
+        use super::compact::token_at;
+        let mut out = Vec::new();
+        let packed = self.prefix(id);
+        let mut i = 0usize;
+        while i < packed.len() {
+            out.push(token_at(packed, i));
+            i += token_width(packed, i);
+        }
+        out
+    }
+}
+
+/// 长尾攻坚（2026-12-12）的等价性单测。
+///
+/// 覆盖两项优化的**语义零变化**：①多起点里根节点 wildcard 子边的重复展开（起点 i>0）；
+/// ②长 URL 上同一节点 O(n) 分发的重复展开（`Traverser::wild_repeat`）。判据都是与
+/// `get_into_by_cfg(..., use_memo=false)` 的旧路径**逐项同序**相等，而不是"看起来命中对了"。
+#[cfg(test)]
+mod multistart_long_url_tests {
+    use crate::ruletree::TreeBuilder;
+    use super::*;
+
+    fn tree_of(patterns: &[&str]) -> crate::ruletree::Tree<String> {
+        let mut b = TreeBuilder::new();
+        for p in patterns {
+            b.insert(p, (*p).to_string());
+        }
+        b.freeze()
+    }
+
+    /// `Tree::get`（生产路径）与关闭优化后的旧路径必须同序同集合。
+    fn assert_same_as_legacy(patterns: &[&str], urls: &[String]) {
+        let tree = tree_of(patterns);
+        for url in urls {
+            let got = tree.get(url);
+            let mut legacy: Vec<String> = Vec::new();
+            let mut tmp: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            tree.arena.get_into_by_cfg(
+                &tree.root_ids,
+                url,
+                &mut legacy,
+                &mut tmp,
+                &mut seen,
+                |v: &String| v.clone(),
+                false,
+            );
+            assert_eq!(
+                got, legacy,
+                "开优化与旧路径必须逐项同序（url_len={}）",
+                url.len()
+            );
+        }
+    }
+
+    /// 5.7 KB 级尾 URL（与 `docs/REQUEST_TAIL_20261212.md` 的 tail_top 同形）：
+    /// `%`/`-`/`:` 密集 ⇒ 多起点 1,600+ 个，规则集里含多个 `*`。
+    fn tail_urls() -> Vec<String> {
+        let body = "-b1-desktop-btf-grid-1-visible:".repeat(120);
+        let pct = "%2Frd%2Fuedata%3F".repeat(200);
+        vec![
+            format!("https://fls-na.amazon.com/1/batch/1/OP/ATVPDKIKX0DER:145-5773299-7545922$uedata=s:{pct}"),
+            format!("https://fls-na.amazon.com/1/batch/1/OP/A1X2Y3Z4Q5W6E7F8:{body}"),
+            format!(
+                "https://fls-na.amazon.com{x}{body}{pct}",
+                x = "/1/batch/1/OP/x".repeat(40)
+            ),
+        ]
+    }
+
+    #[test]
+    fn long_url_memo_matches_legacy_path() {
+        // 注意：这里刻意**只用单 `*` 规则**——双 `*` 规则在旧路径上是 O(n²)（本测试要跑旧路径
+        // 做对照），数 KB URL 会把单测本身跑成分钟级。双 `*` 的顺序稳定性见下一条测试。
+        let patterns = [
+            "*uedata*",
+            "/1/batch/*OP",
+            "*desktop*",
+            "%2Frd%2F*",
+            "*:145-",
+            "|https://fls-na.amazon.com/1/batch/1/OP/",
+            "||amazon.com^",
+        ];
+        let urls = tail_urls();
+        assert!(urls.iter().all(|u| u.len() > 2048), "必须都超过长 URL 阈值");
+        assert_same_as_legacy(&patterns, &urls);
+    }
+
+    #[test]
+    fn unreachable_start_positions_yield_nothing() {
+        // 根节点只有 `e`（example）、`o`（only）、`/`（ad…banner）三条字面路径；
+        // URL 里除开头外全是标记字符 ⇒ 这些起点对根节点必然 0 项。跳过它们不得改结果、不得 panic。
+        let patterns = ["||example.com^", "|https://only.test/x|", "/ad*banner"];
+        let urls = vec![
+            format!(
+                "https://example.com/{}{}",
+                "-%3A-".repeat(400),
+                "%2F".repeat(200)
+            ),
+            format!("{}{}", "-._~:/?#[]@!$&'()*+,;%=".repeat(60), "//ad-zz-banner"),
+            String::from("https://only.test/x"),
+            String::from("u"),
+        ];
+        assert_same_as_legacy(&patterns, &urls);
+        let tree = tree_of(&patterns);
+        // 纯标记串：没有 ad…banner 结构 ⇒ 不命中；两次调用必须一致
+        let marker_url = "-._~:/?#[]@!$&'()*+,;%=".repeat(128);
+        assert!(tree.get(&marker_url).is_empty());
+        assert_eq!(tree.get(&marker_url), tree.get(&marker_url));
+    }
+
+    #[test]
+    fn repeat_dispatch_order_is_stable_on_long_url() {
+        // 同一个 `*` 尾巴节点会在长 URL 上被按上千个位置反复展开：跳过重复展开必须保持
+        // 首次出现顺序。双 `*` 规则在旧路径上 O(n²)，故"与旧路径同序"只在短 URL 上对照。
+        let patterns = ["*x*y", "*b", "*a*b*c", "/-a-"];
+        let url = format!(
+            "https://site.test/{}{}",
+            "-a-b-c-x-y-".repeat(300),
+            "%2Fa%2Fb%2Fc".repeat(120)
+        );
+        assert!(url.len() > 2048);
+        let tree = tree_of(&patterns);
+        let first = tree.get(&url);
+        assert_eq!(first, tree.get(&url), "同 URL 两次结果必须逐项一致");
+        let mut dedup = first.clone();
+        dedup.sort();
+        dedup.dedup();
+        assert_eq!(dedup.len(), first.len(), "结果不得含重复项");
+        // 短 URL（< 长 URL 阈值 ⇒ 关 memo）上仍与旧路径逐项同序
+        let short = "https://site.test/-a-b-c-x-y-a-b-c-x-y-ad";
+        assert_same_as_legacy(&patterns, &[String::from(short)]);
+    }
+}

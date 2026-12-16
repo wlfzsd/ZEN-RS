@@ -1,0 +1,83 @@
+[package]
+name = "zen-filter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "zen-plus-rs 过滤器：过滤列表获取/缓存/解析、!include 展开、元素隐藏与脚本注入"
+
+[lib]
+name = "zen_filter"
+path = "src/lib.rs"
+
+[features]
+default = []
+# 接入真实 zen-rules 引擎的适配器（crates/zen-rules 已落地）。
+# 未启用时 zen-filter 只依赖本 crate 定义的 `RulesBackend` trait，可独立编译/测试；
+# 启用后额外编译 `rules_backend::ZenRulesBackend`，生产入口由 lead 用它接线。
+real-rules = ["dep:zen-rules"]
+
+[dependencies]
+zen-core = { path = "../zen-core" }
+# `zen-rules` 是 optional：默认构建只依赖 `RulesBackend` trait（引擎单测用 mock 后端），
+# 真实适配器在 `src/rules_backend.rs` 里用 `#[cfg(feature = "real-rules")]` 隔离，
+# 由 `tests/real_rules_test.rs` 覆盖。
+zen-rules = { path = "../zen-rules", optional = true }
+regex.workspace = true
+once_cell.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+http.workspace = true
+sha2.workspace = true
+# CSP nonce（18 字节安全随机数 + base64），对齐 Go internal/csp/patch.go:50-58。
+base64.workspace = true
+getrandom = "0.2"
+# 压缩响应体（Content-Encoding: gzip/deflate/br/zstd）解码 + 按原编码链重编码。
+# Go 侧来源：zen-desktop/internal/httprewrite/rawbody.go:112-136（gzip/deflate/br/zstd）。
+flate2.workspace = true
+brotli.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+# 库本身不依赖 tokio（异步接口只要求 `Future`）；测试里的 `#[tokio::test]` 需要它。
+tokio.workspace = true
+
+# 真实语料装载示例依赖 zen-rules（`--features real-rules`），否则默认 feature 集合下
+# 根本编译不过（曾导致 `cargo test -p zen-filter` 直接失败）。
+[[example]]
+name = "load_lists"
+required-features = ["real-rules"]
+
+# 清单审计（按失败原因分组计数）：同样需要真实 zen-rules 后端。
+# 用途见 docs/SOAK_REPORT.md「语料覆盖」：证明"哪些语法没实现、各多少条"是可复跑的清单，
+# 而不是从运行时日志的 20 条样本里猜。
+[[example]]
+name = "list_audit"
+required-features = ["real-rules"]
+
+# 规则内存诊断（计数分配器 + 规则树结构统计）：定位内存构成、对比优化前后。
+# 只读本机 filters 缓存，不联网。用法见 examples/rules_mem.rs 文件头。
+[[example]]
+name = "rules_mem"
+required-features = ["real-rules"]
+
+# 同语料双引擎对拍（Rust 侧测量端）：五指标 + 三内存口径，输出单行 PARITY_JSON。
+# 口径与用法见 docs/PARITY_HARNESS.md；Go 侧对应测试在 wt_probe 工作树的
+# internal/networkrules/zz_parity_harness_test.go。
+[[example]]
+name = "parity_engine"
+required-features = ["real-rules"]
+
+# W3 跨列表同文本去重的内存/条数探针（装载期折叠实例数、重建期峰值、来源集合分布）。
+# 只读本机 filters 缓存，不联网。用法见 examples/crosslist_peak.rs 文件头。
+[[example]]
+name = "crosslist_peak"
+required-features = ["real-rules"]
+
+# D 类 block 判定差异归因探针（测量端，只读）：对指定 URL 打印命中主规则/例外/cancels/生产判定。
+# 只读本机 filters 缓存，不联网。用法见 examples/blockdiff_probe.rs 文件头。
+[[example]]
+name = "blockdiff_probe"
+required-features = ["real-rules"]

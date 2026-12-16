@@ -1,0 +1,57 @@
+[package]
+name = "zen-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "zen-plus-rs 桌面程序：单进程（代理 + 界面），界面用 egui，不依赖 WebView2/Edge"
+
+[[bin]]
+name = "zen-plus-rs"
+path = "src/main.rs"
+
+[features]
+# 默认接真实后端（zen-net）：单进程内含代理 + 界面。
+# `--no-default-features` 可用 MockBackend（src/backend.rs）在无 zen-net 时独立跑界面测试。
+# lead 接线时：`cargo build -p zen-gui --features real-backend`（届时会编译 zen-net 全链路）。
+default = ["real-backend"]
+real-backend = ["dep:zen-net", "dep:base64", "dep:zen-filter"]
+
+[dependencies]
+zen-core = { path = "../zen-core" }
+# 2026-12-13（用户令 m00641 ⑦）：必须带 `clipboard`——eframe 的该系统特性才启用
+# `egui-winit/clipboard`（eframe-0.38.0/Cargo.toml:60）。`default-features = false`
+# 但没补这一项 ⇒ 全应用无剪贴板后端，所有输入框 Ctrl+V 静默无效（只能敲字）。
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+egui = "0.38"
+parking_lot.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+# 解码内嵌图标 PNG：托盘 32、页头 64、窗口 256（assets/ 下三个固定资源）。
+# 版本与 eframe→image→png 已锁定的 0.18 一致，不新增传递依赖树。
+png = "0.18"
+
+# 真实后端（zen-net）与 CA PEM 解码（base64）只在 real-backend 特性下编译。
+zen-net = { path = "../zen-net", optional = true }
+# `--dump-rules` 采集通道直接调用生产装载链（`zen-filter` 的 `FilterEngine`）。
+# 依赖边经 lead 授权（越界一次）：避免"字段填 null + NOT_REACHABLE"的半成品交付。
+zen-filter = { path = "../zen-filter", default-features = false, features = ["real-rules"], optional = true }
+base64 = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    # 命名事件的 CreateEventW 需要 SECURITY_ATTRIBUTES（--quit 退出事件，见 src/quit.rs）。
+    "Win32_Security",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Threading",
+    "Win32_System_Console",
+    # 控制台按需挂载：CreateFileW("CONOUT$") / GetFileType / GetConsoleWindow（src/main.rs 的 console 模块）。
+    "Win32_Storage_FileSystem",
+    # 字体内存映射：CreateFileMappingW / MapViewOfFile / UnmapViewOfFile（src/fonts.rs 的 mmap 模块）。
+    "Win32_System_Memory",
+] }
+# 系统托盘：Windows 后端直接走 Shell_NotifyIconW（不拉 WebView/额外事件循环）。
+# default-features=false 关掉 Linux 的 libappindicator（本程序只发 Windows 版，
+# 关掉可少解析 gtk 依赖；Windows 后端不受特性开关影响）。
+tray-icon = { version = "0.24", default-features = false }

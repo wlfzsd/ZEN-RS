@@ -1,0 +1,69 @@
+[package]
+name = "zen-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "zen-plus-rs 网络层：HTTP/HTTPS 代理、MITM 证书、上游代理链、系统代理与 PAC"
+
+[lib]
+name = "zen_net"
+path = "src/lib.rs"
+
+[dependencies]
+zen-core = { path = "../zen-core" }
+zen-rules = { path = "../zen-rules" }
+zen-filter = { path = "../zen-filter" }
+anyhow.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+# `http2`：MITM 内层按 ALPN 分派到 `hyper::server::conn::http2`（见 src/proxy/mitm.rs）。
+# workspace 里只开了 server/client/http1；这里按 crate 追加是 Cargo 的特性并集，
+# 不改变其它 crate 的默认特性。
+hyper = { workspace = true, features = ["http2"] }
+h2.workspace = true
+hyper-util.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rcgen.workspace = true
+regex.workspace = true
+once_cell.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+sha2.workspace = true
+url.workspace = true
+time.workspace = true
+# 镜像 ClientHello（src/proxy/tls_mimic.rs）：自持记录层与 TLS1.2/1.3 握手需要
+# AEAD / HKDF / HMAC / ECDH 原语，统一用 rustls 的密码学后端 `ring`；
+# 证书链与握手签名校验复用 rustls 同一套实现，故直接用它的 `rustls-webpki`
+# 后端与 `rustls-pki-types` 互通类型（版本与 rustls 0.23 的传递依赖一致）；
+# 服务端启用 compress_certificate 时要解压 Certificate 消息（RFC 8879）。
+ring = "0.17"
+webpki = { package = "rustls-webpki", version = "0.103" }
+rustls-pki-types = "1"
+brotli.workspace = true
+zstd.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_LibraryLoader",
+    "Win32_Security",
+    "Win32_Networking_WinSock",
+    # 按应用分流：GetExtendedTcpTable（TCP_TABLE_OWNER_PID_ALL）按连接四元组查归属 PID。
+    # 依据: zen-desktop/internal/process/net_windows.go:12-40 用的是同一张表。
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_System_SystemInformation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Console",
+] }
+
+[dev-dependencies]
+tempfile = "3"

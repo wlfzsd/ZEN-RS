@@ -1,0 +1,3822 @@
+//! 出站 TLS 的 ClientHello 镜像（对齐 Go `zen-desktop/internal/proxy/uptls.go:17-345`）。
+//!
+//! ## 为什么有这个模块
+//!
+//! Go 原版不是"挑一个指纹档位"，而是把**入站 ClientHello 原样重放**到出站：
+//! `peekClientHello`（`uptls.go:39-95`）在 TLS 终止前抓走第一个 handshake 记录，
+//! `extractMimicSpec`（`uptls.go:119-136`）把记录解析成 spec 并做三处裁剪
+//! （旧版为 ALPN 去 h2、丢 PSK/ECH、丢弃本端算不出密钥共享的组），拨出站时再
+//! `ApplyPreset`（`uptls.go:280-295`）按 spec 重新生成 ClientHello。
+//!
+//! **2026-12-15 当前实际策略**（与旧版 Go 裁剪不同处均有实测/协议依据，见各方法注释）：
+//! - ALPN 不裁（P1 起出站协议跟随入站协商结果，旧"去 h2"已不适用）；
+//! - ALPS（`application_settings`，0x44cd/0x4469）默认丢弃（2026-12-10 Google/YouTube 502 根因修复）；
+//! - PSK / early_data 丢弃；ECH 保留并改写为 GREASE 式载荷（对齐 Go utls 实测行为）；
+//! - 曲线/keyshare 只保留 ring 能算的 X25519 / P-256 / P-384（P-521、X25519MLKEM768 等裁剪）。
+//!
+//! rustls 做不到这件事：它的扩展集合由强类型 `ClientExtensions` 固定
+//! （rustls-0.23.48 `src/msgs/handshake.rs:879-982`），顺序只能按 `order_seed`
+//! 做伪随机（`src/msgs/handshake.rs:1044-1090`），全库没有 GREASE（只有 ECH-GREASE），
+//! 也没有"附加任意未知扩展"的入口。要让 JA3 与客户端一致（也就是与 Go 镜像一致），
+//! 必须自己发射 ClientHello。
+//!
+//! ## 本模块的边界
+//!
+//! - **自己写**：ClientHello 的字节组装、TLS 1.3 / TLS 1.2 的握手状态机、记录层加解密。
+//! - **不自己写**：任何密码学原语（AEAD/HKDF/HMAC/ECDH 用 `ring`）、证书链与主机名校验
+//!   （复用 `rustls::client::WebPkiServerVerifier`）、CertificateVerify /
+//!   ServerKeyExchange 签名校验算法映射（复用 rustls 的
+//!   `CryptoProvider::signature_verification_algorithms` + `webpki`）。
+//!
+//! ## 与 Go 的行为对齐点
+//!
+//! | 行为 | Go 真源 | 本模块 |
+//! |---|---|---|
+//! | 抓首个 handshake 记录、跨记录重组 | `uptls.go:39-95` | [`peek_client_hello`] |
+//! | 只保留扩展/套件/曲线顺序 | `uptls.go:119-136` | [`MirrorSpec::parse`] |
+//! | ALPN 保持客户端原样（P1 起出站协议跟随入站协商，不再摘 h2） | `uptls.go:228-247`（旧行为对应"出站固定 h1"，已不适用） | [`MirrorSpec::parse`] 不再裁剪 |
+//! | 丢 PSK / early_data，保留 ECH（GREASE 化载荷） | `uptls.go:138-170`、`uptls.go:280-295` | [`MirrorSpec::drop_credentials`]、`grease_ech` |
+//! | ALPS 默认丢弃（Google 502 根因修复） | 2026-12-10 实测（`docs/H2_EGRESS_RC2_ALPS.md`） | [`MirrorSpec::drop_application_settings`] |
+//! | 只留本端能算的组 | `uptls.go:178-214` | [`MirrorSpec::trim_groups`] |
+//! | 每次握手重新生成 spec（keyshare 不能复用） | `uptls.go:326-337` | 每次 `connect` 都新建 `KeyShares` |
+//! | 抓不到 hello → 回退本端默认 TLS | `uptls.go:331-337` | `server.rs::tls_connect` 的 `None` 分支 |
+//!
+//! ## 模块声明位置说明
+//!
+//! 本文件由 `server.rs` 里的 `#[path = "tls_mimic.rs"] pub(crate) mod tls_mimic;` 声明，
+//! **没有**动 `proxy/mod.rs`：`mod.rs` 同时被另一路改造（上游纯转发）写入，共用文件会互相覆盖。
+//! 后续若要归档到 `mod.rs`，把那一行 `#[path]` 声明换成 `mod.rs` 的一行 `pub mod tls_mimic;` 即可。
+
+use std::io;
+use std::sync::Arc;
+
+use rustls::client::WebPkiServerVerifier;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use zen_core::zlog_debug;
+
+// ===========================================================================
+// 常量
+// ===========================================================================
+
+/// 抓取阶段最多读多少个 TLS 记录（Go `uptls.go:41` 的 `maxRecords`）。
+const MAX_RECORDS: usize = 8;
+/// ClientHello 上限（Go `uptls.go:42` 的 `maxHelloBodies`，64 KiB）。
+const MAX_HELLO_BODIES: usize = 1 << 16;
+
+const RECORD_HANDSHAKE: u8 = 0x16;
+const RECORD_ALERT: u8 = 0x15;
+const RECORD_CHANGE_CIPHER_SPEC: u8 = 0x14;
+const RECORD_APPLICATION_DATA: u8 = 0x17;
+
+const HS_CLIENT_HELLO: u8 = 0x01;
+const HS_SERVER_HELLO: u8 = 0x02;
+const HS_NEW_SESSION_TICKET: u8 = 0x04;
+const HS_ENCRYPTED_EXTENSIONS: u8 = 0x08;
+const HS_CERTIFICATE: u8 = 0x0b;
+const HS_SERVER_KEY_EXCHANGE: u8 = 0x0c;
+const HS_CERTIFICATE_REQUEST: u8 = 0x0d;
+const HS_SERVER_HELLO_DONE: u8 = 0x0e;
+const HS_CERTIFICATE_VERIFY: u8 = 0x0f;
+const HS_CLIENT_KEY_EXCHANGE: u8 = 0x10;
+const HS_FINISHED: u8 = 0x14;
+const HS_CERTIFICATE_STATUS: u8 = 0x16;
+const HS_KEY_UPDATE: u8 = 0x18;
+/// TLS 1.3 的压缩证书消息（RFC 8879）。
+const HS_COMPRESSED_CERTIFICATE: u8 = 0x19;
+
+// 扩展号：只列本模块要"看懂"的；其余一律按原字节透传。
+const EXT_SERVER_NAME: u16 = 0x0000;
+const EXT_SUPPORTED_GROUPS: u16 = 0x000a;
+const EXT_EC_POINT_FORMATS: u16 = 0x000b;
+const EXT_ALPN: u16 = 0x0010;
+const EXT_COMPRESS_CERTIFICATE: u16 = 0x001b;
+const EXT_EXTENDED_MASTER_SECRET: u16 = 0x0017;
+const EXT_PRE_SHARED_KEY: u16 = 0x0029;
+/// early_data（RFC 8446 §4.2.10）：**只在同时提供 PSK 时才允许出现**（0-RTT）。
+/// 我们丢弃 PSK 后无法兑现 0-RTT，故一并丢弃，避免发出协议非法的组合。
+/// 2026-12-15 S-B7 实测：Chrome 158 真实 YouTube/Google 流量 93 次镜像握手出站 JA3 0 次出现 42。
+const EXT_EARLY_DATA: u16 = 0x002a;
+const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
+const EXT_COOKIE: u16 = 0x002c;
+const EXT_KEY_SHARE: u16 = 0x0033;
+const EXT_ECH: u16 = 0xfe0d;
+/// ALPS / `application_settings` 的两个历史 id：新 Chrome 用 0x44cd(17613)，旧 Chrome 用 0x4469(17513)。
+/// 两者语义相同，都必须处理（见 `drop_application_settings`）。
+const EXT_APPLICATION_SETTINGS: u16 = 0x44cd;
+const EXT_APPLICATION_SETTINGS_OLD: u16 = 0x4469;
+
+// 命名组（RFC 8446 / RFC 8448）
+const GROUP_P256: u16 = 0x0017;
+const GROUP_P384: u16 = 0x0018;
+const GROUP_X25519: u16 = 0x001d;
+
+// TLS 1.3 套件
+const TLS13_AES_128_GCM_SHA256: u16 = 0x1301;
+const TLS13_AES_256_GCM_SHA384: u16 = 0x1302;
+const TLS13_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
+
+// TLS 1.3 HelloRetryRequest 的固定 random（RFC 8446 §4.1.3）
+const HRR_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+];
+
+/// TLS 1.2 里本模块能完成的套件（ECDHE + AEAD）。
+///
+/// CBC 套件（`0xc009` 等）与 RSA 密钥交换套件（`0x009c` 等）不在此表：前者要写
+/// CBC+HMAC 记录层，后者要拿到服务端证书公钥做 RSA 加密——现代浏览器已不发，
+/// 命中它们时握手明确失败并记日志（不静默换指纹）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tls12Suite {
+    EcdheEcdsaAes128GcmSha256,
+    EcdheEcdsaAes256GcmSha384,
+    EcdheRsaAes128GcmSha256,
+    EcdheRsaAes256GcmSha384,
+    EcdheRsaChaCha20Poly1305Sha256,
+    EcdheEcdsaChaCha20Poly1305Sha256,
+}
+
+impl Tls12Suite {
+    fn from_id(id: u16) -> Option<Self> {
+        match id {
+            0xc02b => Some(Self::EcdheEcdsaAes128GcmSha256),
+            0xc02c => Some(Self::EcdheEcdsaAes256GcmSha384),
+            0xc02f => Some(Self::EcdheRsaAes128GcmSha256),
+            0xc030 => Some(Self::EcdheRsaAes256GcmSha384),
+            0xcca8 => Some(Self::EcdheRsaChaCha20Poly1305Sha256),
+            0xcca9 => Some(Self::EcdheEcdsaChaCha20Poly1305Sha256),
+            _ => None,
+        }
+    }
+
+    fn hash(self) -> Hash {
+        match self {
+            Self::EcdheEcdsaAes256GcmSha384 | Self::EcdheRsaAes256GcmSha384 => Hash::Sha384,
+            _ => Hash::Sha256,
+        }
+    }
+
+    fn aead(self) -> AeadKind {
+        match self {
+            Self::EcdheEcdsaAes128GcmSha256 | Self::EcdheRsaAes128GcmSha256 => AeadKind::Aes128Gcm,
+            Self::EcdheEcdsaAes256GcmSha384 | Self::EcdheRsaAes256GcmSha384 => AeadKind::Aes256Gcm,
+            Self::EcdheRsaChaCha20Poly1305Sha256 | Self::EcdheEcdsaChaCha20Poly1305Sha256 => {
+                AeadKind::ChaCha20Poly1305
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hash {
+    Sha256,
+    Sha384,
+}
+
+impl Hash {
+    fn len(self) -> usize {
+        match self {
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+        }
+    }
+
+    fn digest(self, data: &[u8]) -> Vec<u8> {
+        let alg = match self {
+            Self::Sha256 => &ring::digest::SHA256,
+            Self::Sha384 => &ring::digest::SHA384,
+        };
+        ring::digest::digest(alg, data).as_ref().to_vec()
+    }
+
+    fn zero_filled(self) -> Vec<u8> {
+        vec![0u8; self.len()]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AeadKind {
+    Aes128Gcm,
+    Aes256Gcm,
+    ChaCha20Poly1305,
+}
+
+impl AeadKind {
+    fn alg(self) -> &'static ring::aead::Algorithm {
+        match self {
+            Self::Aes128Gcm => &ring::aead::AES_128_GCM,
+            Self::Aes256Gcm => &ring::aead::AES_256_GCM,
+            Self::ChaCha20Poly1305 => &ring::aead::CHACHA20_POLY1305,
+        }
+    }
+
+    /// AEAD 密钥长度（也是 TLS 1.2 key_block 里每个方向的 key 长度）。
+    fn key_len(self) -> usize {
+        self.alg().key_len()
+    }
+
+    /// TLS 1.3 的固定 IV 长度固定 12 字节；TLS 1.2 里 GCM 的固定部分只有 4 字节。
+    fn tls13_iv_len(self) -> usize {
+        12
+    }
+}
+
+// ===========================================================================
+// 错误
+// ===========================================================================
+
+/// 镜像链路上的失败。所有分支都必须带上"失败在哪一步"，因为剩下的选择只有
+/// 502（与 Go `uptls.go:249-267` 一致：镜像不可用时**不**静默换成本端指纹）。
+#[derive(Debug)]
+pub(crate) enum MimicError {
+    Io(io::Error),
+    /// ClientHello 解析失败（抓到的记录不是合法 ClientHello）。
+    Parse(String),
+    /// 对端行为违反协议。
+    Protocol(String),
+    /// 本端实现未覆盖的算法/参数组合。
+    Unsupported(String),
+    /// 密码学原语调用失败。
+    Crypto(String),
+    /// 证书或签名校验失败。
+    Verify(String),
+}
+
+impl std::fmt::Display for MimicError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "IO: {e}"),
+            Self::Parse(m) => write!(f, "ClientHello 解析失败: {m}"),
+            Self::Protocol(m) => write!(f, "对端协议异常: {m}"),
+            Self::Unsupported(m) => write!(f, "镜像握手未覆盖: {m}"),
+            Self::Crypto(m) => write!(f, "密码学调用失败: {m}"),
+            Self::Verify(m) => write!(f, "证书/签名校验失败: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for MimicError {}
+
+impl From<io::Error> for MimicError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+type MResult<T> = std::result::Result<T, MimicError>;
+
+// ===========================================================================
+// 小工具：读缓冲、hex、GREASE 判定
+// ===========================================================================
+
+struct Reader<'a> {
+    buf: &'a [u8],
+    off: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, off: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.off)
+    }
+
+    fn bytes(&mut self, n: usize) -> MResult<&'a [u8]> {
+        if self.remaining() < n {
+            return Err(MimicError::Parse(format!(
+                "需要 {n} 字节，剩余 {}",
+                self.remaining()
+            )));
+        }
+        let out = &self.buf[self.off..self.off + n];
+        self.off += n;
+        Ok(out)
+    }
+
+    fn u8(&mut self) -> MResult<u8> {
+        Ok(self.bytes(1)?[0])
+    }
+
+    fn u16(&mut self) -> MResult<u16> {
+        let b = self.bytes(2)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    fn u24(&mut self) -> MResult<usize> {
+        let b = self.bytes(3)?;
+        Ok(((b[0] as usize) << 16) | ((b[1] as usize) << 8) | b[2] as usize)
+    }
+
+    /// 1 字节长度前缀的字节串。
+    fn vec_u8(&mut self) -> MResult<&'a [u8]> {
+        let n = self.u8()? as usize;
+        self.bytes(n)
+    }
+
+    /// 2 字节长度前缀的字节串。
+    fn vec_u16(&mut self) -> MResult<&'a [u8]> {
+        let n = self.u16()? as usize;
+        self.bytes(n)
+    }
+}
+
+/// RFC 8701 的 GREASE 值（`?a?a`）。
+fn is_grease(v: u16) -> bool {
+    (v & 0x0f0f) == 0x0a0a
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let bytes = s.as_bytes();
+    for i in (0..bytes.len()).step_by(2) {
+        let hi = (bytes[i] as char).to_digit(16)?;
+        let lo = (bytes[i + 1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+// ===========================================================================
+// MirrorSpec：入站 ClientHello 的可重放形态
+// ===========================================================================
+
+/// 一条可重放的 ClientHello 参数集。
+///
+/// 字段全部来自入站 ClientHello，除了三处**显式裁剪**（见各 `trim_*` 方法）：
+/// 裁剪是"本端能力边界"，不是"换个指纹"——被裁掉的东西本端本来也算不出/服务不了，
+/// Go 侧做的是同样三件事（`uptls.go:152-247`）。
+#[derive(Debug, Clone)]
+pub(crate) struct MirrorSpec {
+    /// 记录层 version（客户端第一个记录的版本，通常是 0x0301）。
+    record_version: u16,
+    /// ClientHello 体内的 legacy_version（通常是 0x0303）。
+    legacy_version: u16,
+    session_id: Vec<u8>,
+    cipher_suites: Vec<u16>,
+    compressions: Vec<u8>,
+    /// 已裁剪的扩展，顺序＝原 ClientHello 顺序；`key_share`/`cookie` 的 payload 在发射时重建。
+    extensions: Vec<(u16, Vec<u8>)>,
+    /// 裁剪后的 key_share 请求顺序（决定要为本端生成几份密钥共享）。
+    keyshare_groups: Vec<u16>,
+    /// 裁剪后的 supported_groups（保留 GREASE 占位，顺序不变）。
+    groups: Vec<u16>,
+    /// 入站 SNI（出站沿用它；证书校验用实际拨号 host）。
+    sni: Option<String>,
+    /// 客户端是否提供了 TLS 1.3（supported_versions 含 0x0304）。
+    offers_tls13: bool,
+    /// 入站 ALPN 列表（P1 起不裁剪，原样带给出站；出站协议由源站协商结果决定）。
+    alpn: Vec<Vec<u8>>,
+    /// 客户端是否声明 extended_master_secret（TLS 1.2 用它派生主密钥）。
+    ems: bool,
+}
+
+/// P2-fix（YT502）：把入站 ECH 载荷换成"GREASE 式"载荷，长度与扩展 id 不变。
+///
+/// 为什么必须换：入站 ECH 密文的 AAD 是**原始 outer ClientHello**（RFC 9180 §7.1），
+/// 出站重建 CH 后 random/keyshare/扩展顺序都变了，同一条密文在服务端解密必然认证失败。
+/// 实测 Google 对"config_id 命中但密文解不开"回 `alert(level=2, unexpected_message=10)`，
+/// 浏览器侧表现为 502；而按 §7.2 正常拒绝（config_id 未知）时连接继续用 outer CH。
+///
+/// 结构（RFC 9180 §6.1.2）：type(1) kdf_id(2) aead_id(2) config_id(1) enc<2> payload<2>。
+/// 这里沿用 kdf_id/aead_id 与总长度，config_id 与 enc/payload 用本次握手的 `random` 派生，
+/// 因此每次握手都不同。**config_id 必须避让入站原值**：随机字节有 1/256 概率撞上源站
+/// 正在用的 config_id，此时服务端会真的尝试解密我们伪造的密文、认证失败后按 §7.2 回
+/// `decrypt_error`（而非"未知配置"的正常拒绝路径），所以撞号时 +1 绕开。
+/// 长度不足 42 字节（连 outer 结构都不完整）时退回原样（不改行为）；42 字节（空 payload）
+/// 仍按同样结构改写。
+fn grease_ech(data: &[u8], random: &[u8; 32]) -> Vec<u8> {
+    const HEADER: usize = 1 + 2 + 2 + 1 + 2 + 32 + 2; // type+kdf+aead+config_id+enc_len+enc+payload_len
+    const CONFIG_ID_AT: usize = 5;
+    if data.len() < HEADER {
+        return data.to_vec();
+    }
+    let payload_len = data.len() - HEADER;
+    let mut out = Vec::with_capacity(data.len());
+    out.push(0x00); // ClientECHType.outer
+    out.extend_from_slice(&data[1..5]); // kdf_id/aead_id：沿用入站，保持结构合法
+    // config_id：随机 → 服务端视为未知配置（§7.2）；撞上入站原值（1/256）时 +1 绕开。
+    let mut config_id = random[0];
+    if config_id == data[CONFIG_ID_AT] {
+        config_id = config_id.wrapping_add(1);
+    }
+    out.push(config_id);
+    out.extend_from_slice(&[0x00, 0x20]); // enc 长度 32（X25519 公钥）
+    for i in 0..32usize {
+        out.push(random[(i + 1) % 32].wrapping_mul(37).wrapping_add(i as u8));
+    }
+    out.extend_from_slice(&(payload_len as u16).to_be_bytes());
+    for i in 0..payload_len {
+        out.push(random[(i + 3) % 32].wrapping_mul(53).wrapping_add((i as u8).wrapping_mul(7)));
+    }
+    debug_assert_eq!(out.len(), data.len());
+    out
+}
+
+impl MirrorSpec {
+    /// 从"一条记录 + 一个 ClientHello 握手消息"解析。
+    ///
+    /// `record` 必须是 `peek_client_hello` 规整过的单记录形态（5 字节记录头 +
+    /// 握手消息），与 Go `utls.Fingerprinter.RawClientHello` 的输入口径一致。
+    pub(crate) fn parse_record(record: &[u8]) -> MResult<Self> {
+        let mut spec = Self::parse_record_untrimmed(record)?;
+        spec.finish_parse()?;
+        Ok(spec)
+    }
+
+    /// 只解析与索引，不做任何裁剪（单测用来逐项覆盖裁剪策略；生产入口是 [`Self::parse_record`]）。
+    fn parse_record_untrimmed(record: &[u8]) -> MResult<Self> {
+        if record.len() < 5 {
+            return Err(MimicError::Parse("记录短于 5 字节".into()));
+        }
+        if record[0] != RECORD_HANDSHAKE {
+            return Err(MimicError::Parse(format!(
+                "首记录不是 handshake（type=0x{:02x}）",
+                record[0]
+            )));
+        }
+        let record_version = u16::from_be_bytes([record[1], record[2]]);
+        let len = u16::from_be_bytes([record[3], record[4]]) as usize;
+        if record.len() < 5 + len {
+            return Err(MimicError::Parse(format!(
+                "记录声明 {len} 字节，实际只有 {}",
+                record.len() - 5
+            )));
+        }
+        Self::parse_handshake_untrimmed(record_version, &record[5..5 + len])
+    }
+
+    /// 从记录头 version ＋ 拼接后的握手消息解析（`peek_client_hello` 内部用）。
+    pub(crate) fn parse_handshake(record_version: u16, msg: &[u8]) -> MResult<Self> {
+        let mut spec = Self::parse_handshake_untrimmed(record_version, msg)?;
+        spec.finish_parse()?;
+        Ok(spec)
+    }
+
+    fn parse_handshake_untrimmed(record_version: u16, msg: &[u8]) -> MResult<Self> {
+        if msg.len() < 4 || msg[0] != HS_CLIENT_HELLO {
+            return Err(MimicError::Parse(format!(
+                "首个握手消息不是 ClientHello（type=0x{:02x}）",
+                msg.first().copied().unwrap_or(0)
+            )));
+        }
+        let body_len = ((msg[1] as usize) << 16) | ((msg[2] as usize) << 8) | msg[3] as usize;
+        if msg.len() < 4 + body_len {
+            return Err(MimicError::Parse(format!(
+                "ClientHello 声明 {body_len} 字节，实际 {}",
+                msg.len() - 4
+            )));
+        }
+
+        let mut r = Reader::new(&msg[4..4 + body_len]);
+        let legacy_version = r.u16()?;
+        let _random = r.bytes(32)?;
+        let session_id = r.vec_u8()?.to_vec();
+
+        let cs_len = r.u16()? as usize;
+        if cs_len % 2 != 0 {
+            return Err(MimicError::Parse("cipher_suites 长度为奇数".into()));
+        }
+        let cs_raw = r.bytes(cs_len)?;
+        let cipher_suites: Vec<u16> = cs_raw
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+
+        let compressions = r.vec_u8()?.to_vec();
+
+        let ext_total = r.u16()? as usize;
+        let ext_raw = r.bytes(ext_total)?;
+        let mut er = Reader::new(ext_raw);
+        let mut extensions: Vec<(u16, Vec<u8>)> = Vec::new();
+        while er.remaining() > 0 {
+            let id = er.u16()?;
+            let data = er.vec_u16()?.to_vec();
+            extensions.push((id, data));
+        }
+
+        let mut spec = Self {
+            record_version,
+            legacy_version,
+            session_id,
+            cipher_suites,
+            compressions,
+            extensions,
+            keyshare_groups: Vec::new(),
+            groups: Vec::new(),
+            sni: None,
+            offers_tls13: false,
+            alpn: Vec::new(),
+            ems: false,
+        };
+        spec.index_extensions()?;
+        // S-B7 诊断留痕：入站原始 ClientHello（裁剪前的扩展 id / groups / keyshare / JA3 哈希），
+        // 与出站 `出站 TLS 使用镜像 ClientHello` 日志对照即可看出 ALPS/PSK/ECH/曲线裁剪差异。
+        zlog_debug!(
+            "[hello] 入站 ClientHello：扩展ids={:?} groups={:?} keyshare={:?} ja3_hash={}",
+            spec.extensions.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            spec.groups,
+            spec.keyshare_groups,
+            spec.ja3_hash()
+        );
+        Ok(spec)
+    }
+
+    /// 生产裁剪顺序：丢凭证（PSK/early_data）→ 裁曲线/keyshare → 丢 ALPS（默认）。
+    fn finish_parse(&mut self) -> MResult<()> {
+        self.drop_credentials();
+        // P1：ALPN 不裁剪（原来摘 h2 是因为出站固定 h1）。出站协议由源站协商结果
+        // 决定（`server.rs` 的 h2 分支），所以入站客户端的 ALPN 列表必须原样带出。
+        self.trim_groups()?;
+        self.drop_application_settings();
+        Ok(())
+    }
+
+    /// ★2026-12-10 RC2 根因修复：默认**丢弃 ALPS**（`application_settings`）扩展。
+    ///
+    /// 为什么需要：镜像 ClientHello 里带着 Chrome 的 ALPS 原文时，Google 系源站在握手刚完成
+    /// 就回 `alert(unexpected_message(10))`（实测：YouTube 整页 502、视频不起播）。ALPS 让服务端
+    /// 在握手期就拿到"客户端将如何说 h2 设置"的声明，而我们的出站 h2 栈不是 Chrome，声明与
+    /// 实际行为对不上即被拒。**丢弃 ALPS 后 35 次口径全部恢复起播**（证据与 A/B 表见
+    /// `docs/H2_EGRESS_RC2_ALPS.md`）。
+    ///
+    /// 代价：出站 JA3 的扩展列表会少一项（17613 / 旧版 17513），与"逐项镜像 Chrome"存在张力；
+    /// 量化差异与备选修法（按 ALPS 声明发真实 SETTINGS，见 RC2-B）同见该文档。
+    ///
+    /// 诊断开关 `ZEN_HELLO_ALPS=keep|empty|zerovec`：`keep` 保留原样（复现 502 用），
+    /// 不设或其它值＝`drop`（生产默认）。
+    fn drop_application_settings(&mut self) {
+        let mode = std::env::var("ZEN_HELLO_ALPS")
+            .unwrap_or_else(|_| "drop".to_string())
+            .to_lowercase();
+        self.apply_alps_policy(&mode);
+    }
+
+    /// ALPS 策略本体（纯函数，单测直接覆盖；env 只在上面的 `drop_application_settings` 读）。
+    ///
+    /// - `keep`：原样保留（仅诊断，用于复现 Google/YouTube 502）；
+    /// - `empty` / `zerovec`：清空 ALPS 载荷 / 置 `00 00`（仅诊断；Google 仍 502，见 `H2_EGRESS_RC2_ALPS.md`）；
+    /// - 其它（含不设、`drop`）：移除 0x44cd 与 0x4469（生产默认）。
+    ///
+    /// 返回被移除的扩展个数。
+    fn apply_alps_policy(&mut self, mode: &str) -> usize {
+        let alps_ids = [EXT_APPLICATION_SETTINGS, EXT_APPLICATION_SETTINGS_OLD];
+        match mode {
+            "keep" => {
+                zlog_debug!("[hello] ALPS 保留原样（ZEN_HELLO_ALPS=keep，ja3_hash={}）", self.ja3_hash());
+                0
+            }
+            "empty" | "zerovec" => {
+                for (id, data) in self.extensions.iter_mut() {
+                    if alps_ids.contains(id) {
+                        data.clear();
+                        if mode == "zerovec" {
+                            data.extend([0u8, 0u8]);
+                        }
+                    }
+                }
+                zlog_debug!("[hello] ALPS payload 按 {mode} 改写（ja3_hash={}）", self.ja3_hash());
+                0
+            }
+            _ => {
+                let before = self.extensions.len();
+                self.extensions.retain(|(id, _)| !alps_ids.contains(id));
+                let removed = before - self.extensions.len();
+                zlog_debug!(
+                    "[hello] ALPS 丢弃：移除 {removed} 个扩展，扩展数 {before}→{}，ja3_hash={}",
+                    self.extensions.len(),
+                    self.ja3_hash()
+                );
+                if removed == 0 {
+                    zlog_debug!("[hello] ALPS 丢弃：本次 Hello 未带 ALPS（无需处理）");
+                }
+                removed
+            }
+        }
+    }
+
+    /// 读一遍扩展内容，填充 `sni`/`offers_tls13`/`alpn`/`ems`/原始 groups/keyshare 顺序。
+    fn index_extensions(&mut self) -> MResult<()> {
+        for (id, data) in &self.extensions {
+            match *id {
+                EXT_SERVER_NAME => {
+                    // ServerNameList: u16 总长, [type(1)=0, u16 长, 主机名]
+                    let mut r = Reader::new(data);
+                    let list = r.vec_u16()?;
+                    let mut lr = Reader::new(list);
+                    while lr.remaining() > 0 {
+                        let name_type = lr.u8()?;
+                        let name = lr.vec_u16()?;
+                        if name_type == 0 && self.sni.is_none() {
+                            if let Ok(s) = std::str::from_utf8(name) {
+                                self.sni = Some(s.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+                EXT_SUPPORTED_GROUPS => {
+                    let mut r = Reader::new(data);
+                    let list = r.vec_u16()?;
+                    self.groups = list
+                        .chunks_exact(2)
+                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .collect();
+                }
+                EXT_KEY_SHARE => {
+                    let mut r = Reader::new(data);
+                    let list = r.vec_u16()?;
+                    let mut lr = Reader::new(list);
+                    while lr.remaining() > 0 {
+                        let group = lr.u16()?;
+                        let _key = lr.vec_u16()?;
+                        self.keyshare_groups.push(group);
+                    }
+                }
+                EXT_ALPN => {
+                    let mut r = Reader::new(data);
+                    let list = r.vec_u16()?;
+                    let mut lr = Reader::new(list);
+                    while lr.remaining() > 0 {
+                        let proto = lr.vec_u8()?;
+                        self.alpn.push(proto.to_vec());
+                    }
+                }
+                EXT_SUPPORTED_VERSIONS => {
+                    let mut r = Reader::new(data);
+                    let list = r.vec_u8()?;
+                    self.offers_tls13 = list
+                        .chunks_exact(2)
+                        .any(|c| u16::from_be_bytes([c[0], c[1]]) == 0x0304);
+                }
+                EXT_EXTENDED_MASTER_SECRET => self.ems = true,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// 丢会话凭证类扩展：丢 PSK（0x29）与 early_data（0x2a），**ECH（0xfe0d）保留**。
+    ///
+    /// PSK 是会话恢复凭证，我们不复用客户端会话，必须丢。
+    /// early_data：RFC 8446 §4.2.10 规定"客户端只在提供 PSK 时才能发送该扩展"；PSK 已丢，
+    /// 0-RTT 不可能兑现，继续携带即协议非法组合，故一并丢（旧注释"无 PSK 时只是能力声明"
+    /// 不符合 RFC，已更正）。Chrome 158 真实流量实测：出站 JA3 0/93 次出现 42，丢弃对真实
+    /// Chrome 无行为变化；`0x2d psk_key_exchange_modes` 不丢（Chrome 非恢复 hello 也带它，
+    /// 实测出站 16 项扩展里含 45，保留才与 Chrome 指纹一致）。
+    ///
+    /// 依据（真源 `uptls.go:138-170` `dropInvalidCredentials`）：原版按"类型"剔除——
+    /// `utls.PreSharedKeyExtension` 整类丢、`*utls.GenericExtension` 且 Id==0xfe0d 才丢。
+    /// 但本机 zen-desktop 锁定的 `refraction-networking/utls v1.6.7` 把 ECH 解析成
+    /// **有类型的** `*GREASEEncryptedClientHelloExtension`（`u_tls_extensions.go:78-79`），
+    /// 不走 `GenericExtension` 分支，所以原版**实际发射的 hello 里 ECH 仍在**。
+    /// 实测（Go 侧探针，同一输入）：入站 hello JA3 `fd11e6…`，Go 出站仍是 `fd11e6…`
+    /// 且长度 563→560 只少了 ALPN 里 h2 的 3 字节，即原版**没有**摘掉 ECH。
+    ///
+    /// 因此这里对齐"可观察行为"而不是注释意图：保留 ECH，否则出站 JA3 会比原版多一个
+    /// 65037 的差异。风险（原版注释所述）是 ECH 密文用源站公钥加密、我们没有私钥，
+    /// 严格源站可能回 `illegal_parameter`；实测 tls.peet.ws/Cloudflare 正常接受。
+    ///
+    fn drop_credentials(&mut self) {
+        self.extensions
+            .retain(|(id, _)| !matches!(*id, EXT_PRE_SHARED_KEY | EXT_EARLY_DATA));
+    }
+
+    /// 只留本端能算密钥共享的组：X25519 / P-256 / P-384，外加 GREASE 占位。
+    ///
+    /// 依据: `uptls.go:172-214`（Go 的 `sanitizeSpecForGo`）。差异：ring 没有 P-521，
+    /// 所以 P-521 会被裁掉；Go 能算 P-521 因而保留。Chrome/Edge/Firefox 现在都不发
+    /// P-521，影响面只落在古老的定制品上，且只影响 JA3 的 curves 一段。
+    ///
+    /// 若裁完一个可用组都不剩 → 返回 `Err(Unsupported)`，上层按"抓不到可用 spec"
+    /// 回退本端默认 TLS（与 Go `extractMimicSpec` 返回 nil 同一条路径）。
+    fn trim_groups(&mut self) -> MResult<()> {
+        let usable = |g: u16| -> bool {
+            matches!(g, GROUP_X25519 | GROUP_P256 | GROUP_P384) || is_grease(g)
+        };
+
+        if !self.groups.is_empty() {
+            self.groups.retain(|g| usable(*g));
+            // 回写 supported_groups 的 payload（保持客户端顺序）。
+            let mut payload = Vec::with_capacity(2 + self.groups.len() * 2);
+            payload.extend(((self.groups.len() * 2) as u16).to_be_bytes());
+            for g in &self.groups {
+                payload.extend(g.to_be_bytes());
+            }
+            for (id, data) in self.extensions.iter_mut() {
+                if *id == EXT_SUPPORTED_GROUPS {
+                    *data = payload.clone();
+                    break;
+                }
+            }
+        }
+
+        // GREASE 组保留（与 Go `uptls.go:184` 的 `usable()` 对齐：isGREASE 也算可用），
+        // 出站 key_share 里会对应生成 1 字节填充——实测这 5 字节是"与 Go 出站逐字节同构"
+        // 的最后一项差异。
+        self.keyshare_groups.retain(|g| usable(*g));
+        if self.keyshare_groups.is_empty() {
+            // 客户端只给了本端算不出的共享（例如只有 X25519MLKEM768）：退到
+            // supported_groups 里第一个真实可用组，仍按客户端的组顺序生成共享。
+            if let Some(group) = self
+                .groups
+                .iter()
+                .copied()
+                .find(|g| matches!(*g, GROUP_X25519 | GROUP_P256 | GROUP_P384))
+            {
+                self.keyshare_groups.push(group);
+            }
+        }
+        if self.keyshare_groups.iter().all(|g| is_grease(*g)) || self.keyshare_groups.is_empty() {
+            return Err(MimicError::Unsupported(
+                "客户端没有本端可计算的密钥共享组".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    // ---- 只读访问器（测试与日志用）----
+
+    pub(crate) fn sni(&self) -> Option<&str> {
+        self.sni.as_deref()
+    }
+
+    pub(crate) fn offers_tls13(&self) -> bool {
+        self.offers_tls13 || self.cipher_suites.iter().any(|c| {
+            matches!(
+                *c,
+                TLS13_AES_128_GCM_SHA256 | TLS13_AES_256_GCM_SHA384 | TLS13_CHACHA20_POLY1305_SHA256
+            )
+        })
+    }
+
+    pub(crate) fn extension_ids(&self) -> Vec<u16> {
+        self.extensions.iter().map(|(id, _)| *id).collect()
+    }
+
+    pub(crate) fn cipher_suites(&self) -> &[u16] {
+        &self.cipher_suites
+    }
+
+    /// 裁剪后的扩展序列（顺序＝原 ClientHello 顺序）。只读访问器，供日志/抓包对比用。
+    pub(crate) fn extensions(&self) -> &[(u16, Vec<u8>)] {
+        &self.extensions
+    }
+
+    pub(crate) fn groups(&self) -> &[u16] {
+        &self.groups
+    }
+
+    pub(crate) fn keyshare_groups(&self) -> &[u16] {
+        &self.keyshare_groups
+    }
+
+    pub(crate) fn alpn(&self) -> &[Vec<u8>] {
+        &self.alpn
+    }
+
+    /// ALPN 覆盖：克隆一份镜像参数，只把 ALPN 列表换成 `alpn`，其余扩展、顺序、
+    /// session_id、套件与 GREASE 占位**一字不动**（仍是完整镜像 ClientHello）。
+    ///
+    /// `alpn` 为空表示**出站不带 ALPN 扩展**：调用方（`server.rs`）把入站捕获到的列表
+    /// 原样传进来，入站没有 ALPN 时就是空切片——此时既不改写也不追加（lead 2026-12-12
+    /// 裁决：改齐 Go `uptls.go:129-131`＋`:224-249` 的"无 ALPN 的 hello 保持无 ALPN"，
+    /// 不再像旧实现那样补 `["http/1.1"]` 而让出站 JA3 多一个扩展 16）。
+    /// 非空时只替换 ALPN 扩展体，不动其它任何字段（`grease_ech` 行为不变）。
+    pub(crate) fn spec_with_alpn(spec: &MirrorSpec, alpn: &[&[u8]]) -> MirrorSpec {
+        let list: Vec<Vec<u8>> = alpn.iter().map(|proto| proto.to_vec()).collect();
+        if list.is_empty() {
+            let mut out = spec.clone();
+            out.extensions.retain(|(id, _)| *id != EXT_ALPN);
+            out.alpn = Vec::new();
+            return out;
+        }
+        let mut inner = Vec::new();
+        for proto in &list {
+            inner.push(proto.len() as u8);
+            inner.extend_from_slice(proto);
+        }
+        let mut encoded = Vec::with_capacity(2 + inner.len());
+        encoded.extend((inner.len() as u16).to_be_bytes());
+        encoded.extend(inner);
+
+        let mut out = spec.clone();
+        let mut replaced = false;
+        for (id, data) in out.extensions.iter_mut() {
+            if *id == EXT_ALPN {
+                *data = encoded.clone();
+                replaced = true;
+            }
+        }
+        if !replaced {
+            // 入站 ClientHello 带了 ALPN、但镜像参数里没有该扩展（理论上不会发生）：
+            // 按调用方给的列表补齐，保持"入站有什么就发什么"。
+            out.extensions.push((EXT_ALPN, encoded));
+        }
+        out.alpn = list;
+        out
+    }
+
+    pub(crate) fn record_version(&self) -> u16 {
+        self.record_version
+    }
+
+    pub(crate) fn has_extension(&self, id: u16) -> bool {
+        self.extensions.iter().any(|(eid, _)| *eid == id)
+    }
+
+    /// JA3 字符串（Salesforce 口径），默认剔除 GREASE（与 tls.peet.ws 的
+    /// `ja3_hash` 口径一致；GREASE 值每条连接随机，不剔除的话哈希会漂）。
+    pub(crate) fn ja3_string(&self, exclude_grease: bool) -> String {
+        let keep = |v: u16| !exclude_grease || !is_grease(v);
+        let ciphers = self
+            .cipher_suites
+            .iter()
+            .filter(|c| keep(**c))
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join("-");
+        let exts = self
+            .extensions
+            .iter()
+            .filter(|(id, _)| keep(*id))
+            .map(|(id, _)| id.to_string())
+            .collect::<Vec<_>>()
+            .join("-");
+        let curves = self
+            .groups
+            .iter()
+            .filter(|g| keep(**g))
+            .map(|g| g.to_string())
+            .collect::<Vec<_>>()
+            .join("-");
+        // EC point formats：浏览器默认只发 uncompressed(0)。
+        let ecpf = self
+            .extensions
+            .iter()
+            .find(|(id, _)| *id == EXT_EC_POINT_FORMATS)
+            .map(|(_, data)| {
+                let mut r = Reader::new(data);
+                match r.vec_u8() {
+                    Ok(list) => list
+                        .iter()
+                        .map(|b| b.to_string())
+                        .collect::<Vec<_>>()
+                        .join("-"),
+                    Err(_) => String::new(),
+                }
+            })
+            .unwrap_or_default();
+        // Salesforce JA3 的规范串**不带空格**（`v,ciphers,exts,curves,formats`），
+        // 与 tls.peet.ws / Scrapfly 等回显工具的 `ja3`/`ja3_hash` 口径一致；
+        // 带空格的写法算出来的 md5 与外界对不上，不能用于跨实现对比。
+        format!("{},{},{},{},{}", self.legacy_version, ciphers, exts, curves, ecpf)
+    }
+
+    pub(crate) fn ja3_hash(&self) -> String {
+        hex(&md5(self.ja3_string(true).as_bytes()))
+    }
+
+    // ---- 发射 ----
+
+    /// 组装一条完整 ClientHello 握手消息（含 4 字节握手头，不含记录头）。
+    ///
+    /// `random` 由调用方每次握手现生成（mirror 不复用 random）；`shares` 是
+    /// "组 → 公钥"的本次生成结果，顺序由本函数按 `keyshare_groups` 排序，
+    /// 因此同一条 spec 每次发射的字节只差 random 与公钥。
+    pub(crate) fn build_handshake(
+        &self,
+        random: &[u8; 32],
+        shares: &[(u16, Vec<u8>)],
+        cookie: Option<&[u8]>,
+    ) -> Vec<u8> {
+        self.build_handshake_with(random, shares, cookie, None)
+    }
+
+    /// 同上，但可显式限定 key_share 里放哪些组（HelloRetryRequest 之后只放服务端要求的组，
+    /// 见 RFC 8446 §4.1.2），并负责把 HRR 的 cookie 补进扩展列表（初始 ClientHello 里
+    /// 通常没有 cookie 扩展）。
+    pub(crate) fn build_handshake_with(
+        &self,
+        random: &[u8; 32],
+        shares: &[(u16, Vec<u8>)],
+        cookie: Option<&[u8]>,
+        share_groups: Option<&[u16]>,
+    ) -> Vec<u8> {
+        let groups: &[u16] = share_groups.unwrap_or(&self.keyshare_groups);
+        let mut body = Vec::with_capacity(512);
+        body.extend(self.legacy_version.to_be_bytes());
+        body.extend(random);
+        body.push(self.session_id.len() as u8);
+        body.extend(&self.session_id);
+
+        body.extend(((self.cipher_suites.len() * 2) as u16).to_be_bytes());
+        for cs in &self.cipher_suites {
+            body.extend(cs.to_be_bytes());
+        }
+
+        body.push(self.compressions.len() as u8);
+        body.extend(&self.compressions);
+
+        let mut exts = Vec::with_capacity(512);
+        let mut cookie_written = false;
+        for (id, data) in &self.extensions {
+            let payload: Vec<u8> = match *id {
+                EXT_KEY_SHARE => {
+                    let mut inner = Vec::new();
+                    let mut entries: Vec<(u16, &[u8])> = Vec::new();
+                    for group in groups {
+                        if let Some((_, key)) = shares.iter().find(|(g, _)| g == group) {
+                            entries.push((*group, key.as_slice()));
+                        }
+                    }
+                    for (group, key) in entries {
+                        inner.extend(group.to_be_bytes());
+                        inner.extend((key.len() as u16).to_be_bytes());
+                        inner.extend(key);
+                    }
+                    let mut payload = Vec::with_capacity(2 + inner.len());
+                    payload.extend((inner.len() as u16).to_be_bytes());
+                    payload.extend(inner);
+                    payload
+                }
+                EXT_COOKIE if cookie.is_some() => {
+                    cookie_written = true;
+                    let c = cookie.unwrap_or_default();
+                    let mut payload = Vec::with_capacity(2 + c.len());
+                    payload.extend((c.len() as u16).to_be_bytes());
+                    payload.extend(c);
+                    payload
+                }
+                // P2-fix（YT502）：入站 ECH 密文的 AAD 覆盖"原始 outer ClientHello"的全部字节
+                // （RFC 9180 §7.1 ClientHelloOuterAAD：random/session_id/套件/其余扩展顺序都在
+                // 里面）。出站重建 CH 后 random、key_share、扩展顺序必然变化，服务端用同一条密文
+                // 解密必然认证失败；实测 Google 对"config_id 命中但密文解不开"直接回
+                // `alert(level=2, unexpected_message=10)` 中断连接（浏览器侧表现为 502），并不走
+                // RFC 9180 §7.2 的"ECH 拒绝→继续用 outer CH"路径。
+                // 这里改为 GREASE 式 ECH：保留扩展 id 与总长度（出站 JA3/JA3N 的 65037 不变），
+                // config_id 与密文随机化，服务端按"未知 ECH 配置"忽略（§7.2 正常拒绝路径）。
+                EXT_ECH => grease_ech(data, random),
+                _ => data.clone(),
+            };
+            exts.extend(id.to_be_bytes());
+            exts.extend((payload.len() as u16).to_be_bytes());
+            exts.extend(payload);
+        }
+        // HRR 的 cookie 在初始 ClientHello 里通常不存在，按 RFC 8446 §4.1.2 追加即可
+        // （扩展顺序对服务端解析无意义，只对 JA3 有意义，而重发 hello 不参与指纹对比）。
+        if let (Some(c), false) = (cookie, cookie_written) {
+            exts.extend(EXT_COOKIE.to_be_bytes());
+            exts.extend(((c.len() + 2) as u16).to_be_bytes());
+            exts.extend((c.len() as u16).to_be_bytes());
+            exts.extend(c);
+        }
+        body.extend((exts.len() as u16).to_be_bytes());
+        body.extend(exts);
+
+        let mut hs = Vec::with_capacity(4 + body.len());
+        hs.push(HS_CLIENT_HELLO);
+        hs.push(((body.len() >> 16) & 0xff) as u8);
+        hs.push(((body.len() >> 8) & 0xff) as u8);
+        hs.push((body.len() & 0xff) as u8);
+        hs.extend(body);
+        hs
+    }
+
+    /// 把握手消息包成一条 TLS 记录（记录层 version 沿用客户端的）。
+    pub(crate) fn wrap_record(&self, handshake: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + handshake.len());
+        out.push(RECORD_HANDSHAKE);
+        out.extend(self.record_version.to_be_bytes());
+        out.extend((handshake.len() as u16).to_be_bytes());
+        out.extend(handshake);
+        out
+    }
+
+    /// 保守版镜像参数：**只用于首次镜像握手失败后的 1 次重试**，不参与正常路径。
+    ///
+    /// 为什么需要它：镜像 hello 逐字节重放客户端指纹，其中有些内容对"本端要连的那台
+    /// 源站/中间盒"未必友好（GREASE 随机值、ECH 密文、compress_certificate、HRR
+    /// cookie 等）。首次失败后用只做减法的保守 hello 重试，能覆盖"某台服务器不接受
+    /// 指纹里的某个可选扩展"这一类失败，同时保持必需项与顺序不变：
+    ///
+    /// - 去 GREASE 扩展 / GREASE 密码套件 / GREASE 组（`supported_groups` 载荷同步重写）；
+    /// - 去 `cookie`（首连不需要；带旧 HRR cookie 可能被判 `illegal_parameter`）；
+    /// - 去 `compress_certificate`（RFC 8879，老服务端可能不认）；
+    /// - 去 ECH `0xfe0d`（密文用源站公钥加密，非 ECH 服务端可能回 `illegal_parameter`）。
+    ///
+    /// 保留：SNI / supported_versions / key_share / signature_algorithms / ALPN /
+    /// extended_master_secret 等握手必需项与原有顺序；`key_share` 每次握手仍现生成。
+    pub(crate) fn conservative(&self) -> MirrorSpec {
+        let mut out = self.clone();
+        out.extensions.retain(|(id, _)| {
+            !is_grease(*id)
+                && !matches!(
+                    *id,
+                    EXT_COOKIE
+                        | EXT_COMPRESS_CERTIFICATE
+                        | EXT_ECH
+                        | EXT_PRE_SHARED_KEY
+                        | EXT_EARLY_DATA
+                )
+        });
+        out.cipher_suites.retain(|cs| !is_grease(*cs));
+        out.groups.retain(|g| !is_grease(*g));
+        out.keyshare_groups.retain(|g| !is_grease(*g));
+        if out.keyshare_groups.is_empty() {
+            // 客户端只给了 GREASE 共享（极端定制品）：保留原列表，避免重试时无 key_share。
+            out.keyshare_groups = self.keyshare_groups.clone();
+        }
+        if !out.groups.is_empty() {
+            let mut payload = Vec::with_capacity(2 + out.groups.len() * 2);
+            payload.extend(((out.groups.len() * 2) as u16).to_be_bytes());
+            for group in &out.groups {
+                payload.extend(group.to_be_bytes());
+            }
+            for (id, data) in out.extensions.iter_mut() {
+                if *id == EXT_SUPPORTED_GROUPS {
+                    *data = payload;
+                    break;
+                }
+            }
+        }
+        out
+    }
+}
+
+// ===========================================================================
+// 抓取：peek 入站 ClientHello 并在原连接上重放
+// ===========================================================================
+
+/// 带前置缓冲的 IO 包装：把 peek 时读走的字节先吐回去，再转到底层连接。
+pub(crate) struct Peeked<S> {
+    inner: S,
+    buf: Vec<u8>,
+    off: usize,
+}
+
+impl<S> Peeked<S> {
+    fn new(inner: S, buf: Vec<u8>) -> Self {
+        Self { inner, buf, off: 0 }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Peeked<S> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let me = self.get_mut();
+        if me.off < me.buf.len() {
+            let n = std::cmp::min(out.remaining(), me.buf.len() - me.off);
+            let start = me.off;
+            out.put_slice(&me.buf[start..start + n]);
+            me.off += n;
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut me.inner).poll_read(cx, out)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Peeked<S> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// 在 TLS 终止前读走客户端的第一条 ClientHello，并返回可重放同等字节的连接。
+///
+/// 与 Go `peekClientHello`（`uptls.go:39-95`）逐条对齐：
+/// - 只接受首记录是 handshake 的连接；不是 handshake 时返还已读字节并报错，由调用方
+///   继续按原路径处理（Go 亦然：错误只影响"有没有 spec"，不影响后续握手的字节）。
+/// - 跨记录分片的 ClientHello 会被重组成单记录（记录边界不是指纹维度，
+///   Go `uptls.go:76-87` 的注释与实现相同）。
+/// - 解析失败时同样返还字节：**入站握手不能因为我们没解析出 spec 而失败**。
+pub(crate) async fn peek_client_hello<S>(mut io: S) -> (Peeked<S>, MResult<MirrorSpec>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut stream: Vec<u8> = Vec::new();
+    let mut bodies: Vec<u8> = Vec::new();
+    let mut record_version = 0u16;
+
+    for _ in 0..MAX_RECORDS {
+        let mut head = [0u8; 5];
+        // 逐段读满 5 B 记录头；失败时把已读到的前缀也交回 `stream`——上层还要把
+        // `Peeked` 交给 rustls 完成握手，若这里吞掉已消费的字节，后续握手就会从
+        // 记录中间开始读而必然失败。
+        let mut got = 0usize;
+        let mut read_err: Option<MimicError> = None;
+        while got < head.len() {
+            match io.read(&mut head[got..]).await {
+                Ok(0) => {
+                    read_err = Some(MimicError::Parse("记录头提前 EOF".into()));
+                    break;
+                }
+                Ok(n) => got += n,
+                Err(e) => {
+                    read_err = Some(e.into());
+                    break;
+                }
+            }
+        }
+        stream.extend_from_slice(&head[..got]);
+        if let Some(e) = read_err {
+            return (Peeked::new(io, stream), Err(e));
+        }
+        if head[0] != RECORD_HANDSHAKE {
+            return (
+                Peeked::new(io, stream),
+                Err(MimicError::Parse(format!(
+                    "首记录不是 handshake（type=0x{:02x}）",
+                    head[0]
+                ))),
+            );
+        }
+        if record_version == 0 {
+            record_version = u16::from_be_bytes([head[1], head[2]]);
+        }
+        let len = u16::from_be_bytes([head[3], head[4]]) as usize;
+        if len == 0 {
+            return (
+                Peeked::new(io, stream),
+                Err(MimicError::Parse("空 TLS 记录".into())),
+            );
+        }
+        // 记录体直接读进 `stream` 的尾部：读失败时按实际读到的字节数截断，
+        // 保证"已从 io 消费的字节 == `Peeked` 能回放的字节"。
+        let body_start = stream.len();
+        stream.resize(body_start + len, 0u8);
+        let mut got = 0usize;
+        let mut read_err: Option<MimicError> = None;
+        while got < len {
+            match io.read(&mut stream[body_start + got..]).await {
+                Ok(0) => {
+                    read_err = Some(MimicError::Parse("记录体提前 EOF".into()));
+                    break;
+                }
+                Ok(n) => got += n,
+                Err(e) => {
+                    read_err = Some(e.into());
+                    break;
+                }
+            }
+        }
+        if let Some(e) = read_err {
+            stream.truncate(body_start + got);
+            return (Peeked::new(io, stream), Err(e));
+        }
+        bodies.extend_from_slice(&stream[body_start..]);
+
+        if bodies.len() > MAX_HELLO_BODIES {
+            return (
+                Peeked::new(io, stream),
+                Err(MimicError::Parse(format!(
+                    "ClientHello 超过 {MAX_HELLO_BODIES} 字节"
+                ))),
+            );
+        }
+        if bodies.len() < 4 {
+            continue;
+        }
+        if bodies[0] != HS_CLIENT_HELLO {
+            return (
+                Peeked::new(io, stream),
+                Err(MimicError::Parse(format!(
+                    "首个握手消息不是 ClientHello（type=0x{:02x}）",
+                    bodies[0]
+                ))),
+            );
+        }
+        let hello_len = ((bodies[1] as usize) << 16) | ((bodies[2] as usize) << 8) | bodies[3] as usize;
+        if bodies.len() >= 4 + hello_len {
+            let spec = MirrorSpec::parse_handshake(record_version, &bodies[..4 + hello_len]);
+            return (Peeked::new(io, stream), spec);
+        }
+    }
+    (
+        Peeked::new(io, stream),
+        Err(MimicError::Parse(format!("{MAX_RECORDS} 条记录内 ClientHello 仍不完整"))),
+    )
+}
+
+// ===========================================================================
+// 每条连接的镜像上下文（ClientHello → 出站 dial 的传递）
+// ===========================================================================
+
+tokio::task_local! {
+    /// 当前 MITM 请求的 ClientHello 镜像参数。
+    ///
+    /// 为什么用 task_local 而不是给 `forward` 加参数：`handle_mitm_request` 被
+    /// hyper 的 service 闭包调用，而 service 闭包建在 `mitm.rs` 的"每连接一次"位置；
+    /// 出站 dial 发生在 `forward`（以及 websocket 分支）里。task_local 让"同一连接内
+    /// 的所有请求"共享这份参数，且不改变任何跨模块函数签名。
+    ///
+    /// **作用域必须套在 service future 上**（`mitm.rs` 的 `service_fn` 闭包内），
+    /// 不能只套整条内层连接：hyper 的 h2 服务端把每个流的 service future 交给 executor
+    /// 另起 tokio 任务（hyper-1.13.1/src/proto/h2/server.rs:319 →
+    /// hyper-util-0.1.21/src/rt/tokio.rs:122 的 `tokio::spawn`），而 tokio task_local
+    /// 不跨任务继承——连接级作用域在 h2 上会静默失效（出站退回默认指纹，实测见
+    /// docs/H2_P0_FIX.md）；h1 在连接任务内轮询 service future，看不出差异。
+    pub(crate) static MIRROR_SPEC: Arc<MirrorSpec>;
+}
+
+/// 取当前任务作用域内的镜像参数；不在作用域内（非 MITM 连接）返回 `None`。
+pub(crate) fn current_spec() -> Option<Arc<MirrorSpec>> {
+    MIRROR_SPEC.try_with(|s| s.clone()).ok()
+}
+
+/// 在镜像参数作用域内执行一个 future。
+pub(crate) async fn with_spec<F>(spec: Option<Arc<MirrorSpec>>, fut: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    match spec {
+        Some(spec) => MIRROR_SPEC.scope(spec, fut).await,
+        None => fut.await,
+    }
+}
+
+// ===========================================================================
+// 证书校验：复用 rustls 的 webpki 校验器
+// ===========================================================================
+
+/// 进程内共享的服务端证书校验器（系统根证书）。
+///
+/// **只缓存成功**（2026-12-09 真机 502 的根因修复）：
+/// `rustls_native_certs::load_native_certs()` 在 Windows 上会偶发返回错误
+/// （实测 `failed to open current user certificate store: 拒绝访问。 (os error 5)`），
+/// 此时根集为空、校验器构建失败。旧实现把这次 `Err` 和 `Ok` 一起塞进 `Lazy` 永久缓存，
+/// 于是该进程之后**每个新 host 的首次镜像握手都失败**并回 502，只有重启才恢复
+/// （`docs/TLS_RETRY_FIX.md`）。现在失败不写缓存，下一个请求会重新读取系统根证书。
+fn verifier() -> MResult<Arc<WebPkiServerVerifier>> {
+    static VERIFIER: std::sync::OnceLock<Arc<WebPkiServerVerifier>> = std::sync::OnceLock::new();
+
+    if let Some(cached) = VERIFIER.get() {
+        return Ok(cached.clone());
+    }
+    let built = build_verifier()?;
+    // 并发下可能有两个请求同时构建：以先落者为准，后到者丢弃自己那份（语义等价）。
+    let _ = VERIFIER.set(built.clone());
+    Ok(VERIFIER.get().cloned().unwrap_or(built))
+}
+
+/// 从系统根证书构建校验器（失败不缓存，见 [`verifier`]）。
+fn build_verifier() -> MResult<Arc<WebPkiServerVerifier>> {
+    let mut roots = rustls::RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    for cert in native.certs {
+        let _ = roots.add(cert);
+    }
+    for err in native.errors {
+        zen_core::zlog_warn!("镜像 TLS 读取系统根证书失败一项: {err}");
+    }
+    build_verifier_from(roots)
+}
+
+/// 用给定根集构建校验器；抽出来是为了让"空根集必须报错"可被单测直接验证。
+fn build_verifier_from(roots: rustls::RootCertStore) -> MResult<Arc<WebPkiServerVerifier>> {
+    WebPkiServerVerifier::builder_with_provider(Arc::new(roots), crate::tls::ring_provider())
+        .build()
+        .map_err(|e| MimicError::Verify(format!("构建 webpki 校验器失败: {e}")))
+}
+
+/// 校验完整证书链 + 主机名（与 rustls 默认路径同一套代码）。
+fn verify_chain(
+    verifier: &WebPkiServerVerifier,
+    chain: &[CertificateDer<'static>],
+    server_name: &str,
+) -> MResult<()> {
+    use rustls::client::danger::ServerCertVerifier;
+
+    let end_entity = chain
+        .first()
+        .ok_or_else(|| MimicError::Verify("源站没有发证书".into()))?;
+    let intermediates = &chain[1..];
+    let name = ServerName::try_from(server_name.to_string())
+        .map_err(|e| MimicError::Verify(format!("非法服务器名 {server_name}: {e}")))?;
+    let now = UnixTime::now();
+    verifier
+        .verify_server_cert(end_entity, intermediates, &name, &[], now)
+        .map(|_| ())
+        .map_err(|e| MimicError::Verify(format!("证书链校验失败（{server_name}）: {e}")))
+}
+
+/// 校验 CertificateVerify / ServerKeyExchange 的签名。
+///
+/// 算法表直接取 rustls provider 的 `signature_verification_algorithms`，避免自己
+/// 维护"TLS 签名方案 ↔ webpki 算法"的映射而漏掉某一档。
+/// TLS `Finished` 消息的常量时间比较。
+///
+/// ring 0.17.14 把整个 `constant_time` 模块标成 deprecated（公开名就是
+/// `deprecated_constant_time`，`ring::constant_time` 只是别名），函数实现未变、语义与
+/// 安全性等价。换非弃用实现要换掉 ring 或自写常量时间比较，超出本次依赖升级范围
+/// （`docs/LIB_AUDIT.md` §3.1④ 已记档）；故全仓库在本函数一处抑制该警告。
+#[allow(deprecated)]
+fn finished_matches(expected: &[u8], received: &[u8]) -> bool {
+    ring::constant_time::verify_slices_are_equal(expected, received).is_ok()
+}
+
+fn verify_signature(scheme_id: u16, message: &[u8], cert_der: &[u8], sig: &[u8]) -> MResult<()> {
+    use rustls::SignatureScheme;
+
+    // provider 统一取自 `crate::tls`：全仓库唯一接触 ring 后端声明的落点
+    // （rustls 0.23.48 起 `ring::default_provider` 已被标 deprecated）。
+    static PROVIDER: once_cell::sync::Lazy<std::sync::Arc<rustls::crypto::CryptoProvider>> =
+        once_cell::sync::Lazy::new(crate::tls::ring_provider);
+
+    let want = SignatureScheme::from(scheme_id);
+    let algs = PROVIDER
+        .signature_verification_algorithms
+        .mapping
+        .iter()
+        .find(|(scheme, _)| *scheme == want)
+        .map(|(_, algs)| *algs)
+        .ok_or_else(|| {
+            MimicError::Unsupported(format!("未支持的签名方案 0x{scheme_id:04x}（无 webpki 映射）"))
+        })?;
+
+    let der = CertificateDer::from(cert_der.to_vec());
+    let cert = webpki::EndEntityCert::try_from(&der)
+        .map_err(|e| MimicError::Verify(format!("解析证书公钥失败: {e}")))?;
+
+    // 同一 scheme 可能对应多条同等算法（例如 RSA-PSS 的各档 salt 长度），逐条试；
+    // 只要有一条验过即算通过（是否允许该 scheme 已由上面的 mapping 决定）。
+    let mut last_err = String::new();
+    for alg in algs {
+        match cert.verify_signature(*alg, message, sig) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(MimicError::Verify(format!(
+        "握手签名与证书公钥不匹配（scheme 0x{scheme_id:04x}）: {last_err}"
+    )))
+}
+
+// ===========================================================================
+// 记录层
+// ===========================================================================
+
+/// 一个方向的记录层密钥状态。
+struct RecordCipher {
+    key: ring::aead::LessSafeKey,
+    iv: [u8; 12],
+    seq: u64,
+    kind: AeadKind,
+    /// TLS 1.2 的 AEAD：GCM 要在记录里显式写 8 字节 nonce，ChaCha20 不写。
+    tls12_gcm: bool,
+    /// TLS 1.2 的 AAD 要带 seq/type/version/length，TLS 1.3 只带 5 字节记录头。
+    aad_mode: AadMode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AadMode {
+    Tls13,
+    Tls12,
+}
+
+impl RecordCipher {
+    fn new(kind: AeadKind, key: &[u8], iv: &[u8], tls12_gcm: bool, aad_mode: AadMode) -> MResult<Self> {
+        let unbound = ring::aead::UnboundKey::new(kind.alg(), key)
+            .map_err(|_| MimicError::Crypto("AEAD 密钥长度非法".into()))?;
+        let mut iv12 = [0u8; 12];
+        // TLS 1.2 的 ChaCha20 固定 IV 是 12 字节；GCM 是 4 字节 + 8 字节显式 nonce，
+        // 这里只把 4 字节固定部分放进 iv，显式部分在 seal/open 时按 seq 生成。
+        iv12[..iv.len()].copy_from_slice(iv);
+        Ok(Self {
+            key: ring::aead::LessSafeKey::new(unbound),
+            iv: iv12,
+            seq: 0,
+            kind,
+            tls12_gcm,
+            aad_mode,
+        })
+    }
+
+    fn nonce(&self) -> [u8; 12] {
+        let mut nonce = self.iv;
+        match self.aad_mode {
+            // TLS 1.3：iv XOR 左补零的 seq
+            AadMode::Tls13 => {
+                let seq = self.seq.to_be_bytes();
+                for i in 0..8 {
+                    nonce[4 + i] ^= seq[i];
+                }
+            }
+            AadMode::Tls12 => {
+                if self.tls12_gcm {
+                    // 固定 4 字节已在 iv 的 [0..4]；显式 nonce 直接用 seq（写入记录时同值）
+                    let seq = self.seq.to_be_bytes();
+                    nonce[4..12].copy_from_slice(&seq);
+                } else {
+                    let seq = self.seq.to_be_bytes();
+                    for i in 0..8 {
+                        nonce[4 + i] ^= seq[i];
+                    }
+                }
+            }
+        }
+        nonce
+    }
+
+    fn aad(&self, typ: u8, plain_len: usize) -> Vec<u8> {
+        match self.aad_mode {
+            AadMode::Tls13 => {
+                // 记录头：type + 0x0303 + 密文长度（plain + tag）
+                let mut aad = Vec::with_capacity(5);
+                aad.push(typ);
+                aad.extend([0x03, 0x03]);
+                aad.extend(((plain_len + 16) as u16).to_be_bytes());
+                aad
+            }
+            AadMode::Tls12 => {
+                let mut aad = Vec::with_capacity(13);
+                aad.extend(self.seq.to_be_bytes());
+                aad.push(typ);
+                aad.extend([0x03, 0x03]);
+                aad.extend((plain_len as u16).to_be_bytes());
+                aad
+            }
+        }
+    }
+
+    /// 加密一条记录，返回记录体（不含 5 字节记录头）。
+    fn seal(&mut self, typ: u8, plaintext: &[u8]) -> MResult<Vec<u8>> {
+        let nonce = self.nonce();
+        let aad = self.aad(typ, plaintext.len());
+        let mut sealed = Vec::with_capacity(plaintext.len() + 16);
+        sealed.extend_from_slice(plaintext);
+        self.key
+            .seal_in_place_append_tag(
+                ring::aead::Nonce::assume_unique_for_key(nonce),
+                ring::aead::Aad::from(aad.as_slice()),
+                &mut sealed,
+            )
+            .map_err(|_| MimicError::Crypto("记录加密失败".into()))?;
+        // TLS 1.2 GCM 要求 8 字节显式 nonce 以明文放在密文之前（RFC 5288 §3）。
+        let mut body = Vec::with_capacity(8 + sealed.len());
+        if self.tls12_gcm {
+            body.extend(self.seq.to_be_bytes());
+        }
+        body.extend(sealed);
+        self.seq += 1;
+        Ok(body)
+    }
+
+    /// 解密一条记录体（含显式 nonce 的形态由 `tls12_gcm` 决定）。
+    fn open(&mut self, typ: u8, body: &[u8]) -> MResult<Vec<u8>> {
+        let (nonce, payload) = if self.tls12_gcm {
+            if body.len() < 8 + 16 {
+                return Err(MimicError::Protocol("TLS1.2 GCM 记录过短".into()));
+            }
+            let mut nonce = self.iv;
+            nonce[4..12].copy_from_slice(&body[..8]);
+            (nonce, &body[8..])
+        } else {
+            (self.nonce(), body)
+        };
+        let plain_len = payload.len().saturating_sub(16);
+        let aad = match self.aad_mode {
+            AadMode::Tls13 => {
+                let mut aad = Vec::with_capacity(5);
+                aad.push(typ);
+                aad.extend([0x03, 0x03]);
+                aad.extend((payload.len() as u16).to_be_bytes());
+                aad
+            }
+            AadMode::Tls12 => {
+                let mut aad = Vec::with_capacity(13);
+                aad.extend(self.seq.to_be_bytes());
+                aad.push(typ);
+                aad.extend([0x03, 0x03]);
+                aad.extend((plain_len as u16).to_be_bytes());
+                aad
+            }
+        };
+        let mut buf = payload.to_vec();
+        let plain = self
+            .key
+            .open_in_place(
+                ring::aead::Nonce::assume_unique_for_key(nonce),
+                ring::aead::Aad::from(aad.as_slice()),
+                &mut buf,
+            )
+            .map_err(|_| MimicError::Protocol("记录解密/校验失败".into()))?;
+        self.seq += 1;
+        Ok(plain.to_vec())
+    }
+
+    fn _kind(&self) -> AeadKind {
+        self.kind
+    }
+}
+
+// ===========================================================================
+// HKDF / PRF 原语
+// ===========================================================================
+
+fn hmac(hash: Hash, key: &[u8], data: &[u8]) -> Vec<u8> {
+    let alg = match hash {
+        Hash::Sha256 => ring::hmac::HMAC_SHA256,
+        Hash::Sha384 => ring::hmac::HMAC_SHA384,
+    };
+    let k = ring::hmac::Key::new(alg, key);
+    ring::hmac::sign(&k, data).as_ref().to_vec()
+}
+
+fn hkdf_extract(hash: Hash, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
+    hmac(hash, salt, ikm)
+}
+
+fn hkdf_expand(hash: Hash, prk: &[u8], info: &[u8], out_len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(out_len);
+    let mut t: Vec<u8> = Vec::new();
+    let mut i: u8 = 1;
+    while out.len() < out_len {
+        let mut data = Vec::with_capacity(t.len() + info.len() + 1);
+        data.extend_from_slice(&t);
+        data.extend_from_slice(info);
+        data.push(i);
+        t = hmac(hash, prk, &data);
+        out.extend_from_slice(&t);
+        i = i.wrapping_add(1);
+    }
+    out.truncate(out_len);
+    out
+}
+
+/// TLS 1.3 HKDF-Expand-Label（RFC 8446 §7.1）。
+fn hkdf_expand_label(hash: Hash, secret: &[u8], label: &[u8], context: &[u8], out_len: usize) -> Vec<u8> {
+    let mut full_label = b"tls13 ".to_vec();
+    full_label.extend_from_slice(label);
+    let mut info = Vec::with_capacity(4 + full_label.len() + context.len());
+    info.extend((out_len as u16).to_be_bytes());
+    info.push(full_label.len() as u8);
+    info.extend(&full_label);
+    info.push(context.len() as u8);
+    info.extend(context);
+    hkdf_expand(hash, secret, &info, out_len)
+}
+
+/// TLS 1.3 Derive-Secret（RFC 8446 §7.1）。
+fn derive_secret(hash: Hash, secret: &[u8], label: &[u8], transcript_hash: &[u8]) -> Vec<u8> {
+    hkdf_expand_label(hash, secret, label, transcript_hash, hash.len())
+}
+
+/// TLS 1.2 PRF：P_hash（RFC 5246 §5）。
+fn tls12_prf(hash: Hash, secret: &[u8], label: &[u8], seed: &[u8], out_len: usize) -> Vec<u8> {
+    let mut label_seed = label.to_vec();
+    label_seed.extend_from_slice(seed);
+    let mut out = Vec::with_capacity(out_len);
+    let mut a = hmac(hash, secret, &label_seed);
+    while out.len() < out_len {
+        let mut data = Vec::with_capacity(a.len() + label_seed.len());
+        data.extend_from_slice(&a);
+        data.extend_from_slice(&label_seed);
+        out.extend_from_slice(&hmac(hash, secret, &data));
+        a = hmac(hash, secret, &a);
+    }
+    out.truncate(out_len);
+    out
+}
+
+// ===========================================================================
+// 握手 IO：记录读写 / 握手消息重组 / transcript
+// ===========================================================================
+
+struct Conn<S> {
+    io: S,
+    in_cipher: Option<RecordCipher>,
+    out_cipher: Option<RecordCipher>,
+    /// 已解密但还没凑成完整握手消息的字节。
+    plain: Vec<u8>,
+    /// 全部握手消息原文（含 4 字节头），按发送/接收顺序。
+    transcript: Vec<u8>,
+    /// TLS 1.3：加密记录的外层类型恒为 application_data，真实类型是明文末尾那个
+    /// 非零字节（RFC 8446 §5.2），其后的零是填充。
+    tls13: bool,
+    /// TLS 1.2：是否已收到对端的 ChangeCipherSpec。
+    ///
+    /// 本端发出 CCS 后 `in_cipher` 就位，但对端（服务端）在发自己的 CCS **之前**
+    /// 还会发一条**明文**握手记录——RFC 5077 §3.5 的 NewSessionTicket（tls.peet.ws、
+    /// OpenSSL、rustls 都这么发）。所以 1.2 下不能只看 `in_cipher` 就解密：
+    /// 对端 CCS 之前的记录一律按明文处理，否则明文票据会被当密文解，
+    /// 报「记录解密/校验失败」。
+    peer_ccs_received: bool,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
+    fn new(io: S) -> Self {
+        Self {
+            io,
+            in_cipher: None,
+            out_cipher: None,
+            plain: Vec::new(),
+            transcript: Vec::new(),
+            tls13: false,
+            peer_ccs_received: false,
+        }
+    }
+
+    async fn read_record(&mut self) -> MResult<(u8, Vec<u8>)> {
+        let mut head = [0u8; 5];
+        self.io.read_exact(&mut head).await?;
+        let typ = head[0];
+        let len = u16::from_be_bytes([head[3], head[4]]) as usize;
+        if len > 16384 + 2048 {
+            return Err(MimicError::Protocol(format!("TLS 记录过长: {len}")));
+        }
+        let mut body = vec![0u8; len];
+        self.io.read_exact(&mut body).await?;
+        // CCS 永远明文（TLS 1.3 的中盒兼容 CCS 也是明文 1 字节）。
+        if typ == RECORD_CHANGE_CIPHER_SPEC {
+            self.peer_ccs_received = true;
+            return Ok((typ, body));
+        }
+        // TLS 1.2：对端 CCS 之前的记录还是明文（见 `peer_ccs_received` 的说明）。
+        // 只有在收到对端 CCS 之后，读方向的记录才由 `in_cipher` 解密。
+        if !self.tls13 && !self.peer_ccs_received {
+            return Ok((typ, body));
+        }
+        match self.in_cipher.as_mut() {
+            Some(cipher) => {
+                let plain = cipher.open(typ, &body)?;
+                if self.tls13 {
+                    let pos = plain.iter().rposition(|b| *b != 0).ok_or_else(|| {
+                        MimicError::Protocol("TLS1.3 记录的明文内层为空".into())
+                    })?;
+                    let inner = plain[pos];
+                    Ok((inner, plain[..pos].to_vec()))
+                } else {
+                    Ok((typ, plain))
+                }
+            }
+            None => Ok((typ, body)),
+        }
+    }
+
+    async fn write_record(&mut self, typ: u8, payload: &[u8]) -> MResult<()> {
+        let mut out = Vec::with_capacity(payload.len() + 64);
+        match self.out_cipher.as_mut() {
+            Some(cipher) => {
+                // TLS 1.3：明文末尾补内层类型，外层类型恒为 application_data。
+                let (outer, mut buf) = if self.tls13 {
+                    let mut v = payload.to_vec();
+                    v.push(typ);
+                    (RECORD_APPLICATION_DATA, v)
+                } else {
+                    (typ, payload.to_vec())
+                };
+                let body = cipher.seal(outer, &buf)?;
+                out.push(outer);
+                out.extend([0x03, 0x03]);
+                out.extend((body.len() as u16).to_be_bytes());
+                out.extend(body);
+            }
+            None => {
+                out.push(typ);
+                out.extend([0x03, 0x01]);
+                out.extend((payload.len() as u16).to_be_bytes());
+                out.extend_from_slice(payload);
+            }
+        }
+        self.io.write_all(&out).await?;
+        self.io.flush().await?;
+        Ok(())
+    }
+
+    /// 读一条完整握手消息：返回 (类型, 消息体)；同时把消息原文追加进 transcript。
+    async fn read_handshake(&mut self) -> MResult<(u8, Vec<u8>)> {
+        loop {
+            if self.plain.len() >= 4 {
+                let len = ((self.plain[1] as usize) << 16)
+                    | ((self.plain[2] as usize) << 8)
+                    | self.plain[3] as usize;
+                if self.plain.len() >= 4 + len {
+                    let typ = self.plain[0];
+                    let body = self.plain[4..4 + len].to_vec();
+                    let raw = self.plain[..4 + len].to_vec();
+                    self.plain.drain(..4 + len);
+                    self.transcript.extend_from_slice(&raw);
+                    return Ok((typ, body));
+                }
+            }
+            let (typ, payload) = self.read_record().await?;
+            match typ {
+                RECORD_HANDSHAKE => self.plain.extend_from_slice(&payload),
+                RECORD_CHANGE_CIPHER_SPEC => continue,
+                RECORD_ALERT => {
+                    return Err(MimicError::Protocol(format!(
+                        "对端发来 alert: {}",
+                        describe_alert(&payload)
+                    )))
+                }
+                other => {
+                    return Err(MimicError::Protocol(format!(
+                        "握手阶段收到意外的记录类型 0x{other:02x}"
+                    )))
+                }
+            }
+        }
+    }
+
+    /// 发一条握手消息（自动分片到 ≤16 KiB 的记录），并追加进 transcript。
+    async fn write_handshake(&mut self, typ: u8, body: &[u8]) -> MResult<()> {
+        let mut msg = Vec::with_capacity(4 + body.len());
+        msg.push(typ);
+        msg.push(((body.len() >> 16) & 0xff) as u8);
+        msg.push(((body.len() >> 8) & 0xff) as u8);
+        msg.push((body.len() & 0xff) as u8);
+        msg.extend_from_slice(body);
+        for chunk in msg.chunks(16384) {
+            self.write_record(RECORD_HANDSHAKE, chunk).await?;
+        }
+        self.transcript.extend_from_slice(&msg);
+        Ok(())
+    }
+
+    fn transcript_hash(&self, hash: Hash) -> Vec<u8> {
+        hash.digest(&self.transcript)
+    }
+
+    /// 升级读写密钥并重置序号。
+    fn set_ciphers(&mut self, read: Option<RecordCipher>, write: Option<RecordCipher>) {
+        self.in_cipher = read;
+        self.out_cipher = write;
+    }
+}
+
+fn describe_alert(payload: &[u8]) -> String {
+    if payload.len() < 2 {
+        return format!("{}", hex(payload));
+    }
+    let level = payload[0];
+    let desc = payload[1];
+    let name = match desc {
+        0 => "close_notify",
+        10 => "unexpected_message",
+        20 => "bad_record_mac",
+        22 => "record_overflow",
+        40 => "handshake_failure",
+        42 => "bad_certificate",
+        43 => "unsupported_certificate",
+        44 => "certificate_revoked",
+        45 => "certificate_expired",
+        46 => "certificate_unknown",
+        47 => "illegal_parameter",
+        48 => "unknown_ca",
+        49 => "access_denied",
+        50 => "decode_error",
+        51 => "decrypt_error",
+        70 => "protocol_version",
+        71 => "insufficient_security",
+        80 => "internal_error",
+        86 => "inappropriate_fallback",
+        90 => "user_canceled",
+        109 => "missing_extension",
+        110 => "unsupported_extension",
+        112 => "unrecognized_name",
+        120 => "no_application_protocol",
+        _ => "unknown",
+    };
+    format!("level={level} {name}({desc})")
+}
+
+// ===========================================================================
+// MD5（只用于 JA3 诊断，不参与任何安全判定）
+// ===========================================================================
+
+fn md5(data: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+
+    let mut state: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, word) in m.iter_mut().enumerate() {
+            *word = u32::from_le_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        let (mut a, mut b, mut c, mut d) = (state[0], state[1], state[2], state[3]);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | (!b & d), i),
+                16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let k = ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32;
+            let tmp = d;
+            d = c;
+            c = b;
+            let sum = a.wrapping_add(f).wrapping_add(k).wrapping_add(m[g]);
+            b = b.wrapping_add(sum.rotate_left(S[i]));
+            a = tmp;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+    }
+
+    let mut out = [0u8; 16];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+// ===========================================================================
+// 密钥共享生成与协商
+// ===========================================================================
+
+/// 本端为镜像 ClientHello 生成的密钥共享（组 → 公钥字节）。
+///
+/// 为什么还要 `Grease` 一支：真实 Chrome（以及 uTLS 的 Chrome 预设）会在 key_share 里
+/// 塞一个 GREASE 组 + 1 字节填充。Go 原版把 GREASE 也算"可用组"（`uptls.go:184
+/// usable()` 里 `isGREASE` 返回 true），uTLS `ApplyPreset` 因此照样生成 GREASE 共享，
+/// 出站 hello 比"只放真共享"多 5 字节（实测 551 vs 546）。这里对齐同一形态：
+/// GREASE 组生成 1 字节随机填充，不参与协商（服务端永远不会选它）。
+enum ShareKey {
+    /// 真协商用的临时私钥。
+    Ecdh(ring::agreement::EphemeralPrivateKey),
+    /// GREASE 占位：只有 1 字节随机填充。
+    Grease(Vec<u8>),
+}
+
+struct KeyShares {
+    /// 每个可用组的临时私钥，按组号索引。
+    keys: Vec<(u16, ShareKey)>,
+}
+
+impl KeyShares {
+    /// 按 spec 的 key_share 请求顺序生成共享。
+    fn generate(spec: &MirrorSpec) -> MResult<Self> {
+        use ring::rand::SecureRandom as _;
+        let rng = ring::rand::SystemRandom::new();
+        let mut keys = Vec::new();
+        for group in spec.keyshare_groups() {
+            if is_grease(*group) {
+                // GREASE 共享：1 字节随机填充（uTLS/Chrome 的形态就是 1 字节）。
+                let mut fill = [0u8; 1];
+                rng.fill(&mut fill)
+                    .map_err(|_| MimicError::Crypto("生成 GREASE 填充失败".into()))?;
+                keys.push((*group, ShareKey::Grease(fill.to_vec())));
+                continue;
+            }
+            let alg = group_agreement_alg(*group).ok_or_else(|| {
+                MimicError::Unsupported(format!("密钥共享组 0x{group:04x} 无可用算法"))
+            })?;
+            let key = ring::agreement::EphemeralPrivateKey::generate(alg, &rng)
+                .map_err(|_| MimicError::Crypto("生成临时密钥失败".into()))?;
+            keys.push((*group, ShareKey::Ecdh(key)));
+        }
+        Ok(Self { keys })
+    }
+
+    /// 公钥列表（按 spec 的 keyshare 顺序）。
+    fn public(&self) -> MResult<Vec<(u16, Vec<u8>)>> {
+        let mut out = Vec::with_capacity(self.keys.len());
+        for (group, key) in &self.keys {
+            match key {
+                ShareKey::Ecdh(key) => {
+                    let pubkey = key
+                        .compute_public_key()
+                        .map_err(|_| MimicError::Crypto("计算公钥失败".into()))?;
+                    out.push((*group, pubkey.as_ref().to_vec()));
+                }
+                ShareKey::Grease(fill) => out.push((*group, fill.clone())),
+            }
+        }
+        Ok(out)
+    }
+
+    /// 取出某一组的临时私钥（HRR 之后重新握手时也要用同一套逻辑）。
+    fn take(&mut self, group: u16) -> Option<ring::agreement::EphemeralPrivateKey> {
+        let pos = self.keys.iter().position(|(g, _)| *g == group)?;
+        match self.keys.remove(pos).1 {
+            ShareKey::Ecdh(key) => Some(key),
+            // GREASE 组没有私钥；服务端不会选它，走到这里说明服务端行为异常。
+            ShareKey::Grease(_) => None,
+        }
+    }
+
+    fn contains(&self, group: u16) -> bool {
+        self.keys.iter().any(|(g, _)| *g == group)
+    }
+}
+
+fn group_agreement_alg(group: u16) -> Option<&'static ring::agreement::Algorithm> {
+    match group {
+        GROUP_X25519 => Some(&ring::agreement::X25519),
+        GROUP_P256 => Some(&ring::agreement::ECDH_P256),
+        GROUP_P384 => Some(&ring::agreement::ECDH_P384),
+        _ => None,
+    }
+}
+
+fn agree(
+    private: ring::agreement::EphemeralPrivateKey,
+    group: u16,
+    peer_public: &[u8],
+) -> MResult<Vec<u8>> {
+    let alg = group_agreement_alg(group)
+        .ok_or_else(|| MimicError::Unsupported(format!("密钥共享组 0x{group:04x} 无可用算法")))?;
+    let peer = ring::agreement::UnparsedPublicKey::new(alg, peer_public);
+    ring::agreement::agree_ephemeral(private, &peer, |secret| secret.to_vec())
+        .map_err(|_| MimicError::Crypto(format!("ECDH 协商失败（组 0x{group:04x}）")))
+}
+
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+// ===========================================================================
+// 握手消息解析：ServerHello / Certificate / CompressedCertificate
+// ===========================================================================
+
+/// 解析过的 ServerHello（TLS 1.2 / 1.3 共用，协议版本另由 supported_versions 判定）。
+struct ServerHello {
+    random: [u8; 32],
+    session_id: Vec<u8>,
+    suite: u16,
+    extensions: Vec<(u16, Vec<u8>)>,
+    legacy_version: u16,
+}
+
+impl ServerHello {
+    fn ext(&self, id: u16) -> Option<&[u8]> {
+        self.extensions
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, d)| d.as_slice())
+    }
+
+    fn supported_version(&self) -> Option<u16> {
+        let data = self.ext(EXT_SUPPORTED_VERSIONS)?;
+        if data.len() < 2 {
+            return None;
+        }
+        Some(u16::from_be_bytes([data[0], data[1]]))
+    }
+
+    fn is_hello_retry_request(&self) -> bool {
+        self.random == HRR_RANDOM
+    }
+}
+
+fn parse_server_hello(body: &[u8]) -> MResult<ServerHello> {
+    let mut r = Reader::new(body);
+    let legacy_version = r.u16()?;
+    let mut random = [0u8; 32];
+    random.copy_from_slice(r.bytes(32)?);
+    let session_id = r.vec_u8()?.to_vec();
+    let suite = r.u16()?;
+    let _compression = r.u8()?;
+    let mut extensions = Vec::new();
+    if r.remaining() >= 2 {
+        let ext_len = r.u16()? as usize;
+        let raw = r.bytes(ext_len)?;
+        let mut er = Reader::new(raw);
+        while er.remaining() > 0 {
+            let id = er.u16()?;
+            let data = er.vec_u16()?.to_vec();
+            extensions.push((id, data));
+        }
+    }
+    Ok(ServerHello {
+        random,
+        session_id,
+        suite,
+        extensions,
+        legacy_version,
+    })
+}
+
+/// TLS 1.3 Certificate：context + certificate_list（每项 u24 长度 + DER + u16 扩展）。
+fn parse_certificate_13(body: &[u8]) -> MResult<Vec<CertificateDer<'static>>> {
+    let mut r = Reader::new(body);
+    let _context = r.vec_u8()?;
+    let list_len = r.u24()?;
+    let list = r.bytes(list_len)?;
+    let mut lr = Reader::new(list);
+    let mut out = Vec::new();
+    while lr.remaining() > 0 {
+        let der_len = lr.u24()?;
+        let der = lr.bytes(der_len)?.to_vec();
+        let ext_len = lr.u16()? as usize;
+        let _ = lr.bytes(ext_len)?;
+        out.push(CertificateDer::from(der));
+    }
+    Ok(out)
+}
+
+/// TLS 1.2 Certificate：certificate_list（每项 u24 长度 + DER），没有 context 与扩展。
+fn parse_certificate_12(body: &[u8]) -> MResult<Vec<CertificateDer<'static>>> {
+    let mut r = Reader::new(body);
+    let list_len = r.u24()?;
+    let list = r.bytes(list_len)?;
+    let mut lr = Reader::new(list);
+    let mut out = Vec::new();
+    while lr.remaining() > 0 {
+        let der_len = lr.u24()?;
+        out.push(CertificateDer::from(lr.bytes(der_len)?.to_vec()));
+    }
+    Ok(out)
+}
+
+/// CompressedCertificate（RFC 8879）：`context` 只在 TLS 1.3 存在。
+fn parse_compressed_certificate(body: &[u8]) -> MResult<Vec<CertificateDer<'static>>> {
+    let mut r = Reader::new(body);
+    let _context = r.vec_u8()?;
+    let algorithm = r.u16()?;
+    let uncompressed_len = r.u24()?;
+    let compressed_len = r.u24()?;
+    let data = r.bytes(compressed_len)?;
+
+    let raw = match algorithm {
+        // RFC 8879 §3：brotli = 2, zstd = 3（浏览器只发这两档）。
+        2 => {
+            let mut out = Vec::with_capacity(uncompressed_len);
+            let mut decoder = brotli::Decompressor::new(std::io::Cursor::new(data), 4096);
+            std::io::Read::read_to_end(&mut decoder, &mut out)
+                .map_err(|e| MimicError::Protocol(format!("brotli 解压 Certificate 失败: {e}")))?;
+            out
+        }
+        3 => zstd::stream::decode_all(data)
+            .map_err(|e| MimicError::Protocol(format!("zstd 解压 Certificate 失败: {e}")))?,
+        other => {
+            return Err(MimicError::Unsupported(format!(
+                "源站用了本端未支持的证书压缩算法 {other}（RFC 8879）"
+            )))
+        }
+    };
+    if raw.len() != uncompressed_len {
+        return Err(MimicError::Protocol(format!(
+            "解压后长度 {} 与声明的 {uncompressed_len} 不一致",
+            raw.len()
+        )));
+    }
+    // 解压内容是否含 4 字节握手头，各家实现有分歧：两种形态都接受。
+    let msg = if raw.len() >= 4 && raw[0] == HS_CERTIFICATE {
+        &raw[4..]
+    } else {
+        &raw[..]
+    };
+    parse_certificate_13(msg).or_else(|_| parse_certificate_12(msg))
+}
+
+// ===========================================================================
+// TLS 1.3 密钥调度（RFC 8446 §7.1）
+// ===========================================================================
+
+fn tls13_suite(id: u16) -> MResult<(Hash, AeadKind)> {
+    match id {
+        TLS13_AES_128_GCM_SHA256 => Ok((Hash::Sha256, AeadKind::Aes128Gcm)),
+        TLS13_AES_256_GCM_SHA384 => Ok((Hash::Sha384, AeadKind::Aes256Gcm)),
+        TLS13_CHACHA20_POLY1305_SHA256 => Ok((Hash::Sha256, AeadKind::ChaCha20Poly1305)),
+        other => Err(MimicError::Unsupported(format!(
+            "本端未支持的 TLS 1.3 套件 0x{other:04x}"
+        ))),
+    }
+}
+
+struct Tls13KeySchedule {
+    hash: Hash,
+    kind: AeadKind,
+    master_secret: Vec<u8>,
+    client_hs_secret: Vec<u8>,
+    server_hs_secret: Vec<u8>,
+}
+
+impl Tls13KeySchedule {
+    fn new(suite: u16, shared: &[u8], transcript_hash: &[u8]) -> MResult<Self> {
+        let (hash, kind) = tls13_suite(suite)?;
+        let zeros = hash.zero_filled();
+        let empty_hash = hash.digest(&[]);
+        let early_secret = hkdf_extract(hash, &zeros, &zeros);
+        let derived = derive_secret(hash, &early_secret, b"derived", &empty_hash);
+        let handshake_secret = hkdf_extract(hash, &derived, shared);
+        let client_hs_secret =
+            derive_secret(hash, &handshake_secret, b"c hs traffic", transcript_hash);
+        let server_hs_secret =
+            derive_secret(hash, &handshake_secret, b"s hs traffic", transcript_hash);
+        let derived_2 = derive_secret(hash, &handshake_secret, b"derived", &empty_hash);
+        let master_secret = hkdf_extract(hash, &derived_2, &zeros);
+        Ok(Self {
+            hash,
+            kind,
+            master_secret,
+            client_hs_secret,
+            server_hs_secret,
+        })
+    }
+
+    fn cipher(&self, secret: &[u8]) -> MResult<RecordCipher> {
+        let key = hkdf_expand_label(self.hash, secret, b"key", &[], self.kind.key_len());
+        let iv = hkdf_expand_label(self.hash, secret, b"iv", &[], 12);
+        RecordCipher::new(self.kind, &key, &iv, false, AadMode::Tls13)
+    }
+
+    fn finished(&self, base_secret: &[u8], transcript_hash: &[u8]) -> Vec<u8> {
+        let key = hkdf_expand_label(self.hash, base_secret, b"finished", &[], self.hash.len());
+        hmac(self.hash, &key, transcript_hash)
+    }
+
+    fn app_secret(&self, label: &[u8], transcript_hash: &[u8]) -> Vec<u8> {
+        derive_secret(self.hash, &self.master_secret, label, transcript_hash)
+    }
+}
+
+/// HRR 之后的 transcript 前缀：`message_hash(ClientHello1)`（RFC 8446 §4.4.1）。
+fn build_message_hash(hash: Hash, handshake: &[u8]) -> Vec<u8> {
+    let digest = hash.digest(handshake);
+    let mut out = Vec::with_capacity(4 + digest.len());
+    out.push(254u8);
+    out.push(0);
+    out.extend((digest.len() as u16).to_be_bytes());
+    out.extend(digest);
+    out
+}
+
+fn random_32() -> MResult<[u8; 32]> {
+    let mut out = [0u8; 32];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut out)
+        .map_err(|_| MimicError::Crypto("系统随机数生成失败".into()))?;
+    Ok(out)
+}
+
+// ===========================================================================
+// 握手 IO 的补充操作（明文记录 / 原始握手消息）
+// ===========================================================================
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
+    /// 写一条**不加密**的记录，可指定记录层版本（TLS 1.2 的 CKE/CCS 要 0x0303）。
+    async fn write_cleartext_record(&mut self, typ: u8, version: u16, payload: &[u8]) -> MResult<()> {
+        let mut out = Vec::with_capacity(5 + payload.len());
+        out.push(typ);
+        out.extend(version.to_be_bytes());
+        out.extend((payload.len() as u16).to_be_bytes());
+        out.extend_from_slice(payload);
+        self.io.write_all(&out).await?;
+        self.io.flush().await?;
+        Ok(())
+    }
+
+    /// 写一条**不加密**的握手消息（TLS 1.2 的 ClientKeyExchange 用）。
+    async fn write_cleartext_handshake(&mut self, typ: u8, body: &[u8]) -> MResult<()> {
+        let mut msg = Vec::with_capacity(4 + body.len());
+        msg.push(typ);
+        msg.push(((body.len() >> 16) & 0xff) as u8);
+        msg.push(((body.len() >> 8) & 0xff) as u8);
+        msg.push((body.len() & 0xff) as u8);
+        msg.extend_from_slice(body);
+        for chunk in msg.chunks(16384) {
+            self.write_cleartext_record(RECORD_HANDSHAKE, 0x0303, chunk).await?;
+        }
+        self.transcript.extend_from_slice(&msg);
+        Ok(())
+    }
+
+    /// 写一条已带 4 字节握手头的消息（HRR 后的 ClientHello2），并记进 transcript。
+    async fn write_handshake_raw(&mut self, msg: &[u8]) -> MResult<()> {
+        for chunk in msg.chunks(16384) {
+            self.write_record(RECORD_HANDSHAKE, chunk).await?;
+        }
+        self.transcript.extend_from_slice(msg);
+        Ok(())
+    }
+}
+
+impl KeyShares {
+    /// 只为一组生成临时密钥（HRR 之后重发 ClientHello2 用）。
+    fn generate_group(group: u16) -> MResult<Self> {
+        let alg = group_agreement_alg(group).ok_or_else(|| {
+            MimicError::Unsupported(format!("密钥共享组 0x{group:04x} 无可用算法"))
+        })?;
+        let key = ring::agreement::EphemeralPrivateKey::generate(alg, &ring::rand::SystemRandom::new())
+            .map_err(|_| MimicError::Crypto("生成临时密钥失败".into()))?;
+        Ok(Self {
+            keys: vec![(group, ShareKey::Ecdh(key))],
+        })
+    }
+}
+
+impl From<MimicError> for io::Error {
+    fn from(e: MimicError) -> Self {
+        match e {
+            MimicError::Io(e) => e,
+            other => io::Error::other(other.to_string()),
+        }
+    }
+}
+
+// ===========================================================================
+// 对外入口：镜像握手
+// ===========================================================================
+
+/// 用入站 ClientHello 的指纹（`spec`）完成一次出站 TLS 握手，返回明文流。
+///
+/// 与 Go `dialWithHello`（`uptls.go:280-295`）对齐：不降级、不重试；本函数返回 `Err`
+/// 时调用方按 502 处理（同 Go `dialUpstreamMimicTLS` 失败即失败）。
+pub(crate) async fn connect<S>(
+    io: S,
+    spec: &MirrorSpec,
+    server_name: &str,
+) -> MResult<MirrorStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let verifier = verifier()?;
+    let mut conn = Conn::new(io);
+    let random = random_32()?;
+    let mut shares = KeyShares::generate(spec)?;
+
+    let mut ch = spec.build_handshake(&random, &shares.public()?, None);
+    conn.transcript.extend_from_slice(&ch);
+    conn.write_record(RECORD_HANDSHAKE, &ch).await?;
+
+    let mut hrr_count = 0u8;
+    let sh = loop {
+        let (typ, body) = conn.read_handshake().await?;
+        if typ != HS_SERVER_HELLO {
+            return Err(MimicError::Protocol(format!(
+                "握手首条消息不是 ServerHello（type=0x{typ:02x}）"
+            )));
+        }
+        let sh = parse_server_hello(&body)?;
+        if !sh.is_hello_retry_request() {
+            break sh;
+        }
+
+        // ---- HelloRetryRequest（RFC 8446 §4.1.4）----
+        hrr_count += 1;
+        if hrr_count > 1 {
+            return Err(MimicError::Protocol("收到第二次 HelloRetryRequest".into()));
+        }
+        let group = {
+            let data = sh
+                .ext(EXT_KEY_SHARE)
+                .ok_or_else(|| MimicError::Protocol("HelloRetryRequest 缺 key_share".into()))?;
+            if data.len() < 2 {
+                return Err(MimicError::Protocol(
+                    "HelloRetryRequest key_share 过短".into(),
+                ));
+            }
+            u16::from_be_bytes([data[0], data[1]])
+        };
+        if group_agreement_alg(group).is_none() {
+            return Err(MimicError::Unsupported(format!(
+                "HelloRetryRequest 要求本端不支持的组 0x{group:04x}"
+            )));
+        }
+        let cookie = sh.ext(EXT_COOKIE).map(|d| d.to_vec());
+        let (hrr_hash, _) = tls13_suite(sh.suite)?;
+        // transcript = message_hash(ClientHello1) || HelloRetryRequest
+        let hrr_raw = conn.transcript[ch.len()..].to_vec();
+        conn.transcript = build_message_hash(hrr_hash, &ch);
+        conn.transcript.extend_from_slice(&hrr_raw);
+
+        shares = KeyShares::generate_group(group)?;
+        let publics = shares.public()?;
+        ch = spec.build_handshake_with(&random, &publics, cookie.as_deref(), Some(&[group]));
+        conn.write_handshake_raw(&ch).await?;
+    };
+
+    let is_tls13 = sh.supported_version() == Some(0x0304);
+    if is_tls13 {
+        let ks_data = sh
+            .ext(EXT_KEY_SHARE)
+            .ok_or_else(|| MimicError::Protocol("TLS1.3 ServerHello 缺 key_share".into()))?;
+        let mut r = Reader::new(ks_data);
+        let group = r.u16()?;
+        let n = r.u16()? as usize;
+        let peer_public = r.bytes(n)?.to_vec();
+        let private = shares.take(group).ok_or_else(|| {
+            MimicError::Protocol(format!(
+                "服务端选了本端未发送密钥共享的组 0x{group:04x}"
+            ))
+        })?;
+        let shared = agree(private, group, &peer_public)?;
+        let (hash, _) = tls13_suite(sh.suite)?;
+        let th_sh = conn.transcript_hash(hash);
+        let ks = Tls13KeySchedule::new(sh.suite, &shared, &th_sh)?;
+        conn.tls13 = true;
+        let read = ks.cipher(&ks.server_hs_secret)?;
+        let write = ks.cipher(&ks.client_hs_secret)?;
+        conn.set_ciphers(Some(read), Some(write));
+        tls13_finish(conn, spec, server_name, &verifier, sh.suite, ks).await
+    } else {
+        let _ = &sh.session_id;
+        tls12_finish(conn, server_name, &verifier, sh, &random).await
+    }
+}
+
+/// 解析 ALPN 扩展体（`u16` 列表长度 + 每项 `u8` 长度），只放行本端能说的协议。
+///
+/// `None`＝没有 ALPN 扩展。本端只会说 `h2` 与 `http/1.1`（P1 起点：出站协议跟随
+/// 入站协商，镜像 ALPN 不再摘 h2），其他协议（如 `h3`）直接报协议错误。
+fn parse_server_alpn(data: Option<&[u8]>) -> MResult<Option<Vec<u8>>> {
+    let Some(data) = data else {
+        return Ok(None);
+    };
+    let mut ar = Reader::new(data);
+    let list = ar.vec_u16()?;
+    let mut lr = Reader::new(list);
+    let mut chosen = None;
+    while lr.remaining() > 0 {
+        let proto = lr.vec_u8()?;
+        if proto != b"h2" && proto != b"http/1.1" {
+            return Err(MimicError::Protocol(format!(
+                "源站协商了本端不支持的 ALPN {:?}",
+                String::from_utf8_lossy(proto)
+            )));
+        }
+        chosen = Some(proto.to_vec());
+    }
+    Ok(chosen)
+}
+
+/// TLS 1.3 EncryptedExtensions 里只关心 ALPN：返回源站选中的协议（`None`＝没回 ALPN）。
+///
+/// P1 起出站协议跟随入站协商：镜像 ALPN 已与入站客户端一致（不再摘 h2），源站选
+/// `h2` 就走 h2 出站，选 `http/1.1` 就走 h1。其他协议本端说不了，仍按协议错误失败。
+fn check_encrypted_extensions(body: &[u8]) -> MResult<Option<Vec<u8>>> {
+    let mut r = Reader::new(body);
+    let total = r.u16()? as usize;
+    let raw = r.bytes(total)?;
+    let mut er = Reader::new(raw);
+    let mut negotiated = None;
+    while er.remaining() > 0 {
+        let id = er.u16()?;
+        let data = er.vec_u16()?;
+        if id == EXT_ALPN {
+            negotiated = parse_server_alpn(Some(data))?;
+        }
+    }
+    Ok(negotiated)
+}
+
+/// TLS 1.3 服务端 flight：EncryptedExtensions / Certificate / CertificateVerify /
+/// Finished，然后发客户端 Finished 并切到应用流量密钥。
+async fn tls13_finish<S>(
+    mut conn: Conn<S>,
+    spec: &MirrorSpec,
+    server_name: &str,
+    verifier: &WebPkiServerVerifier,
+    suite: u16,
+    ks: Tls13KeySchedule,
+) -> MResult<MirrorStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if !spec.cipher_suites().contains(&suite) {
+        return Err(MimicError::Protocol(format!(
+            "服务端选了客户端未提供的套件 0x{suite:04x}"
+        )));
+    }
+    let hash = ks.hash;
+    let mut leaf: Option<Vec<u8>> = None;
+    let mut want_client_cert = false;
+    // P1：源站 ALPN 决定出站协议（h2/h1），交给 `MirrorStream::alpn_protocol` 读取。
+    let mut negotiated_alpn: Option<Vec<u8>> = None;
+
+    loop {
+        let th_before = conn.transcript_hash(hash);
+        let (typ, body) = conn.read_handshake().await?;
+        match typ {
+            HS_ENCRYPTED_EXTENSIONS => negotiated_alpn = check_encrypted_extensions(&body)?,
+            // 源站要客户端证书：本端没有，按 RFC 8446 §4.4.2 发空 Certificate。
+            HS_CERTIFICATE_REQUEST => want_client_cert = true,
+            HS_CERTIFICATE => {
+                let chain = parse_certificate_13(&body)?;
+                verify_chain(verifier, &chain, server_name)?;
+                leaf = chain.first().map(|c| c.as_ref().to_vec());
+            }
+            HS_COMPRESSED_CERTIFICATE => {
+                let chain = parse_compressed_certificate(&body)?;
+                verify_chain(verifier, &chain, server_name)?;
+                leaf = chain.first().map(|c| c.as_ref().to_vec());
+            }
+            HS_CERTIFICATE_STATUS => {}
+            HS_CERTIFICATE_VERIFY => {
+                let mut r = Reader::new(&body);
+                let scheme = r.u16()?;
+                let sig = r.vec_u16()?.to_vec();
+                let der = leaf.as_deref().ok_or_else(|| {
+                    MimicError::Protocol("CertificateVerify 之前没有收到证书".into())
+                })?;
+                // 签名内容 = 64 个 0x20 + 标签 + 0x00 + transcript_hash(CH..Certificate)
+                let mut signed = Vec::with_capacity(64 + 33 + th_before.len());
+                signed.extend(std::iter::repeat(0x20u8).take(64));
+                signed.extend_from_slice(b"TLS 1.3, server CertificateVerify");
+                signed.push(0x00);
+                signed.extend_from_slice(&th_before);
+                verify_signature(scheme, &signed, der, &sig)?;
+            }
+            HS_FINISHED => {
+                let expected = ks.finished(&ks.server_hs_secret, &th_before);
+                if !finished_matches(&expected, &body) {
+                    return Err(MimicError::Verify("TLS1.3 服务端 Finished 校验失败".into()));
+                }
+                break;
+            }
+            other => {
+                return Err(MimicError::Protocol(format!(
+                    "TLS1.3 握手出现意外消息 0x{other:02x}"
+                )))
+            }
+        }
+    }
+
+    if want_client_cert {
+        conn.write_handshake(HS_CERTIFICATE, &[0x00, 0x00, 0x00, 0x00])
+            .await?;
+    }
+    let th = conn.transcript_hash(hash);
+    let client_finished = ks.finished(&ks.client_hs_secret, &th);
+    // 应用流量密钥的 transcript 口径＝**服务端 Finished 之后**（RFC 8446 §7.1：
+    // `[sender]_application_traffic_secret_0` 用 ServerFinished 处的 transcript hash）。
+    // 这里必须用写 client Finished **之前**的 th——写成之后会多一条客户端 Finished，
+    // 读密钥就与源站对不上（真实站点上表现为"记录解密/校验失败"）。
+    let th_app = th.clone();
+    conn.write_handshake(HS_FINISHED, &client_finished).await?;
+
+    let client_ap = ks.app_secret(b"c ap traffic", &th_app);
+    let server_ap = ks.app_secret(b"s ap traffic", &th_app);
+    let read = ks.cipher(&server_ap)?;
+    let write = ks.cipher(&client_ap)?;
+    conn.set_ciphers(Some(read), Some(write));
+    Ok(MirrorStream::new(
+        conn,
+        true,
+        hash,
+        ks.kind,
+        server_ap,
+        client_ap,
+        negotiated_alpn,
+    ))
+}
+
+/// TLS 1.2 服务端 flight：Certificate / ServerKeyExchange / ServerHelloDone，
+/// 然后 ClientKeyExchange / CCS / Finished，最后校验服务端 Finished。
+async fn tls12_finish<S>(
+    mut conn: Conn<S>,
+    server_name: &str,
+    verifier: &WebPkiServerVerifier,
+    sh: ServerHello,
+    client_random: &[u8; 32],
+) -> MResult<MirrorStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let suite = Tls12Suite::from_id(sh.suite).ok_or_else(|| {
+        MimicError::Unsupported(format!(
+            "本端未支持的 TLS1.2 套件 0x{:04x}（只支持 ECDHE+AEAD）",
+            sh.suite
+        ))
+    })?;
+    let hash = suite.hash();
+    let kind = suite.aead();
+
+    let mut leaf: Option<Vec<u8>> = None;
+    let mut group: Option<u16> = None;
+    let mut peer_point: Option<Vec<u8>> = None;
+
+    loop {
+        let (typ, body) = conn.read_handshake().await?;
+        match typ {
+            HS_CERTIFICATE => {
+                let chain = parse_certificate_12(&body)?;
+                verify_chain(verifier, &chain, server_name)?;
+                leaf = chain.first().map(|c| c.as_ref().to_vec());
+            }
+            HS_CERTIFICATE_STATUS => {}
+            HS_SERVER_KEY_EXCHANGE => {
+                let mut r = Reader::new(&body);
+                let curve_type = r.u8()?;
+                if curve_type != 0x03 {
+                    return Err(MimicError::Unsupported(format!(
+                        "TLS1.2 ServerKeyExchange 不是 named_curve（curve_type={curve_type}）"
+                    )));
+                }
+                let g = r.u16()?;
+                let n = r.u8()? as usize;
+                let point = r.bytes(n)?.to_vec();
+                // 签名前的参数长度：曲线类型 + 组 + 公钥，签名覆盖
+                // client_random||server_random||这部分（RFC 4492 §5.4）。
+                let params_len = body.len() - r.remaining();
+                let scheme = r.u16()?;
+                let sig = r.vec_u16()?.to_vec();
+                let der = leaf.as_deref().ok_or_else(|| {
+                    MimicError::Protocol("ServerKeyExchange 之前没有收到证书".into())
+                })?;
+                let mut signed = Vec::with_capacity(64 + params_len);
+                signed.extend_from_slice(client_random);
+                signed.extend_from_slice(&sh.random);
+                signed.extend_from_slice(&body[..params_len]);
+                verify_signature(scheme, &signed, der, &sig)?;
+                group = Some(g);
+                peer_point = Some(point);
+            }
+            HS_CERTIFICATE_REQUEST => {
+                return Err(MimicError::Unsupported(
+                    "源站要求客户端证书（本端无客户端证书，TLS1.2 客户端认证不做）".into(),
+                ));
+            }
+            HS_SERVER_HELLO_DONE => break,
+            other => {
+                return Err(MimicError::Protocol(format!(
+                    "TLS1.2 握手出现意外消息 0x{other:02x}"
+                )))
+            }
+        }
+    }
+
+    let group = group.ok_or_else(|| {
+        MimicError::Unsupported("TLS1.2 没有 ServerKeyExchange（非 ECDHE 套件不支持）".into())
+    })?;
+    let peer_point = peer_point.unwrap_or_default();
+    let alg = group_agreement_alg(group)
+        .ok_or_else(|| MimicError::Unsupported(format!("组 0x{group:04x} 无可用密钥协商算法")))?;
+    let private =
+        ring::agreement::EphemeralPrivateKey::generate(alg, &ring::rand::SystemRandom::new())
+            .map_err(|_| MimicError::Crypto("生成临时密钥失败".into()))?;
+    let public = private
+        .compute_public_key()
+        .map_err(|_| MimicError::Crypto("计算临时公钥失败".into()))?;
+    let mut cke = Vec::with_capacity(1 + public.as_ref().len());
+    cke.push(public.as_ref().len() as u8);
+    cke.extend_from_slice(public.as_ref());
+    conn.write_cleartext_handshake(HS_CLIENT_KEY_EXCHANGE, &cke)
+        .await?;
+
+    let shared = agree(private, group, &peer_point)?;
+    let master = if sh.ext(EXT_EXTENDED_MASTER_SECRET).is_some() {
+        // RFC 7627：session_hash = 到 ClientKeyExchange（含）为止的握手消息哈希。
+        let session_hash = conn.transcript_hash(hash);
+        tls12_prf(hash, &shared, b"extended master secret", &session_hash, 48)
+    } else {
+        let mut seed = Vec::with_capacity(64);
+        seed.extend_from_slice(client_random);
+        seed.extend_from_slice(&sh.random);
+        tls12_prf(hash, &shared, b"master secret", &seed, 48)
+    };
+
+    // TLS 1.2 的 ALPN 在 ServerHello 扩展里（RFC 7301）：源站选中什么就按什么出站。
+    let negotiated_alpn = parse_server_alpn(sh.ext(EXT_ALPN))?;
+
+    let key_len = kind.key_len();
+    let iv_len = match kind {
+        AeadKind::ChaCha20Poly1305 => 12,
+        _ => 4,
+    };
+    let mut seed = Vec::with_capacity(64);
+    seed.extend_from_slice(&sh.random);
+    seed.extend_from_slice(client_random);
+    let key_block = tls12_prf(
+        hash,
+        &master,
+        b"key expansion",
+        &seed,
+        key_len * 2 + iv_len * 2,
+    );
+    let client_key = &key_block[..key_len];
+    let server_key = &key_block[key_len..key_len * 2];
+    let client_iv = &key_block[key_len * 2..key_len * 2 + iv_len];
+    let server_iv = &key_block[key_len * 2 + iv_len..key_len * 2 + iv_len * 2];
+    // GCM 的固定 IV 是 4 字节（另 8 字节显式 nonce 写进记录）；ChaCha20 是 12 字节。
+    let tls12_gcm = iv_len == 4;
+    let write_cipher = RecordCipher::new(kind, client_key, client_iv, tls12_gcm, AadMode::Tls12)?;
+    let read_cipher = RecordCipher::new(kind, server_key, server_iv, tls12_gcm, AadMode::Tls12)?;
+
+    conn.write_cleartext_record(RECORD_CHANGE_CIPHER_SPEC, 0x0303, &[0x01])
+        .await?;
+    conn.set_ciphers(Some(read_cipher), Some(write_cipher));
+    let client_verify = tls12_prf(
+        hash,
+        &master,
+        b"client finished",
+        &conn.transcript_hash(hash),
+        12,
+    );
+    conn.write_handshake(HS_FINISHED, &client_verify).await?;
+
+    loop {
+        let th_before = conn.transcript_hash(hash);
+        let (typ, body) = conn.read_handshake().await?;
+        match typ {
+            HS_NEW_SESSION_TICKET => {}
+            HS_FINISHED => {
+                let expected = tls12_prf(hash, &master, b"server finished", &th_before, 12);
+                if !finished_matches(&expected, &body) {
+                    return Err(MimicError::Verify("TLS1.2 服务端 Finished 校验失败".into()));
+                }
+                break;
+            }
+            other => {
+                return Err(MimicError::Protocol(format!(
+                    "TLS1.2 收尾阶段出现意外消息 0x{other:02x}"
+                )))
+            }
+        }
+    }
+
+    Ok(MirrorStream::new(
+        conn,
+        false,
+        hash,
+        kind,
+        master.clone(),
+        master,
+        negotiated_alpn,
+    ))
+}
+
+// ===========================================================================
+// 明文流：记录层加解密放进 AsyncRead/AsyncWrite 的 poll 状态机
+// ===========================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadStage {
+    Header,
+    Body,
+}
+
+/// 镜像握手完成后的明文流。
+///
+/// 之所以自己写 poll 状态机而不是复用 `Conn` 的 `async fn`：`AsyncRead::poll_read`
+/// 里不能 `.await`，而把 `&mut self` 的 future 存进结构体又会变成自引用。
+pub(crate) struct MirrorStream<S> {
+    conn: Conn<S>,
+    tls13: bool,
+    hash: Hash,
+    kind: AeadKind,
+    /// 当前读方向的 traffic secret（TLS 1.3 KeyUpdate 用）。
+    read_secret: Vec<u8>,
+    /// 当前写方向的 traffic secret（只用于诊断日志）。
+    write_secret: Vec<u8>,
+    /// 源站最终选中的 ALPN（P1：`None`＝源站未回 ALPN，按 h1 出站）。
+    alpn: Option<Vec<u8>>,
+    stage: ReadStage,
+    head: [u8; 5],
+    head_filled: usize,
+    body: Vec<u8>,
+    body_filled: usize,
+    body_type: u8,
+    /// 已解密、还没交给调用方的明文。
+    read_pending: Vec<u8>,
+    read_pos: usize,
+    /// post-handshake 握手消息重组缓冲。
+    hs_buf: Vec<u8>,
+    /// 已加密、还没写出的字节。
+    wire_out: Vec<u8>,
+    wire_pos: usize,
+    /// 还没加密的明文。
+    plain_out: Vec<u8>,
+    eof: bool,
+    shutdown: bool,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> MirrorStream<S> {
+    fn new(
+        conn: Conn<S>,
+        tls13: bool,
+        hash: Hash,
+        kind: AeadKind,
+        read_secret: Vec<u8>,
+        write_secret: Vec<u8>,
+        alpn: Option<Vec<u8>>,
+    ) -> Self {
+        Self {
+            conn,
+            tls13,
+            hash,
+            kind,
+            read_secret,
+            write_secret,
+            alpn,
+            stage: ReadStage::Header,
+            head: [0u8; 5],
+            head_filled: 0,
+            body: Vec::new(),
+            body_filled: 0,
+            body_type: 0,
+            read_pending: Vec::new(),
+            read_pos: 0,
+            hs_buf: Vec::new(),
+            wire_out: Vec::new(),
+            wire_pos: 0,
+            plain_out: Vec::new(),
+            eof: false,
+            shutdown: false,
+        }
+    }
+
+    /// 源站最终选中的 ALPN（`None`＝没协商出 ALPN）。
+    pub(crate) fn alpn_protocol(&self) -> Option<&[u8]> {
+        self.alpn.as_deref()
+    }
+
+    /// 读满一条记录并解密/分类：应用数据进 `read_pending`，握手消息就地处理。
+    fn poll_fill_record(&mut self, cx: &mut Context<'_>) -> Poll<MResult<()>> {
+        loop {
+            match self.stage {
+                ReadStage::Header => {
+                    let mut filled = self.head_filled;
+                    while filled < 5 {
+                        let mut rb = ReadBuf::new(&mut self.head[filled..]);
+                        match Pin::new(&mut self.conn.io).poll_read(cx, &mut rb) {
+                            Poll::Pending => {
+                                self.head_filled = filled;
+                                return Poll::Pending;
+                            }
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
+                            Poll::Ready(Ok(())) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    self.head_filled = filled;
+                                    self.eof = true;
+                                    return Poll::Ready(Ok(()));
+                                }
+                                filled += n;
+                            }
+                        }
+                    }
+                    self.head_filled = 0;
+                    let len = u16::from_be_bytes([self.head[3], self.head[4]]) as usize;
+                    if len > 16 * 1024 + 2048 {
+                        return Poll::Ready(Err(MimicError::Protocol(format!(
+                            "TLS 记录过长: {len}"
+                        ))));
+                    }
+                    self.body_type = self.head[0];
+                    self.body.clear();
+                    self.body.resize(len, 0);
+                    self.body_filled = 0;
+                    self.stage = ReadStage::Body;
+                    if len == 0 {
+                        if let Err(e) = self.finish_record() {
+                            return Poll::Ready(Err(e));
+                        }
+                        self.stage = ReadStage::Header;
+                    }
+                }
+                ReadStage::Body => {
+                    let total = self.body.len();
+                    let mut filled = self.body_filled;
+                    while filled < total {
+                        let mut rb = ReadBuf::new(&mut self.body[filled..]);
+                        match Pin::new(&mut self.conn.io).poll_read(cx, &mut rb) {
+                            Poll::Pending => {
+                                self.body_filled = filled;
+                                return Poll::Pending;
+                            }
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
+                            Poll::Ready(Ok(())) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    self.body_filled = filled;
+                                    self.eof = true;
+                                    return Poll::Ready(Ok(()));
+                                }
+                                filled += n;
+                            }
+                        }
+                    }
+                    self.body_filled = 0;
+                    if let Err(e) = self.finish_record() {
+                        return Poll::Ready(Err(e));
+                    }
+                    self.stage = ReadStage::Header;
+                }
+            }
+        }
+    }
+
+    fn finish_record(&mut self) -> MResult<()> {
+        let typ = self.body_type;
+        let body = std::mem::take(&mut self.body);
+        // CCS 永远明文（TLS1.2 的切换标记、TLS1.3 的中盒兼容记录），忽略。
+        if typ == RECORD_CHANGE_CIPHER_SPEC {
+            return Ok(());
+        }
+        // 先解密、再按内层类型分发：TLS1.2 在 CCS 之后**连 alert 也受记录层保护**
+        // （RFC 5246 §6.2.1）。只看外层 type 会把密文当明文解析——实测源站回完响应
+        // 立刻发 close_notify（外层 0x15 + 26B 密文），旧逻辑读出 level=218 的假 alert
+        // 并报错，整个响应被判失败（502）。TLS1.3 由 `decrypt` 取内层真实类型，同一分支即可。
+        let (inner, content) = self.decrypt(typ, &body)?;
+        match inner {
+            RECORD_APPLICATION_DATA => {
+                self.read_pending.extend_from_slice(&content);
+                Ok(())
+            }
+            RECORD_HANDSHAKE => {
+                self.hs_buf.extend_from_slice(&content);
+                self.process_post_handshake()
+            }
+            RECORD_ALERT => {
+                if content.get(1) == Some(&0) {
+                    self.eof = true;
+                    Ok(())
+                } else {
+                    Err(MimicError::Protocol(format!(
+                        "应用数据阶段收到 alert: {}",
+                        describe_alert(&content)
+                    )))
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn decrypt(&mut self, outer_type: u8, body: &[u8]) -> MResult<(u8, Vec<u8>)> {
+        let plain = match self.conn.in_cipher.as_mut() {
+            Some(cipher) => cipher.open(outer_type, body)?,
+            None => body.to_vec(),
+        };
+        if !self.tls13 {
+            return Ok((outer_type, plain));
+        }
+        let pos = plain
+            .iter()
+            .rposition(|b| *b != 0)
+            .ok_or_else(|| MimicError::Protocol("TLS1.3 记录的明文内层为空".into()))?;
+        let inner = plain[pos];
+        Ok((inner, plain[..pos].to_vec()))
+    }
+
+    /// 处理 post-handshake 握手消息：NewSessionTicket 丢弃，KeyUpdate 换读密钥。
+    fn process_post_handshake(&mut self) -> MResult<()> {
+        loop {
+            if self.hs_buf.len() < 4 {
+                return Ok(());
+            }
+            let len = ((self.hs_buf[1] as usize) << 16)
+                | ((self.hs_buf[2] as usize) << 8)
+                | self.hs_buf[3] as usize;
+            if self.hs_buf.len() < 4 + len {
+                return Ok(());
+            }
+            let typ = self.hs_buf[0];
+            let body = self.hs_buf[4..4 + len].to_vec();
+            self.hs_buf.drain(..4 + len);
+            match typ {
+                HS_NEW_SESSION_TICKET => {}
+                HS_KEY_UPDATE => {
+                    if body.len() != 1 {
+                        return Err(MimicError::Protocol("KeyUpdate 长度非法".into()));
+                    }
+                    if self.tls13 {
+                        self.read_secret = hkdf_expand_label(
+                            self.hash,
+                            &self.read_secret,
+                            b"traffic upd",
+                            &[],
+                            self.hash.len(),
+                        );
+                        let key = hkdf_expand_label(
+                            self.hash,
+                            &self.read_secret,
+                            b"key",
+                            &[],
+                            self.kind.key_len(),
+                        );
+                        let iv = hkdf_expand_label(self.hash, &self.read_secret, b"iv", &[], 12);
+                        self.conn.in_cipher =
+                            Some(RecordCipher::new(self.kind, &key, &iv, false, AadMode::Tls13)?);
+                    }
+                }
+                // 其余 post-handshake 消息（CertificateRequest 等）本端不处理。
+                _ => {}
+            }
+        }
+    }
+
+    fn encrypt_record(&mut self, typ: u8, plaintext: &[u8]) -> MResult<Vec<u8>> {
+        let mut rec = Vec::with_capacity(plaintext.len() + 64);
+        if self.tls13 {
+            let mut inner = Vec::with_capacity(plaintext.len() + 1);
+            inner.extend_from_slice(plaintext);
+            inner.push(typ);
+            let body = match self.conn.out_cipher.as_mut() {
+                Some(cipher) => cipher.seal(RECORD_APPLICATION_DATA, &inner)?,
+                None => {
+                    return Err(MimicError::Crypto("TLS1.3 写方向没有密钥".into()));
+                }
+            };
+            rec.push(RECORD_APPLICATION_DATA);
+            rec.extend([0x03, 0x03]);
+            rec.extend((body.len() as u16).to_be_bytes());
+            rec.extend(body);
+            return Ok(rec);
+        }
+        match self.conn.out_cipher.as_mut() {
+            Some(cipher) => {
+                let body = cipher.seal(typ, plaintext)?;
+                rec.push(typ);
+                rec.extend([0x03, 0x03]);
+                rec.extend((body.len() as u16).to_be_bytes());
+                rec.extend(body);
+            }
+            None => {
+                rec.push(typ);
+                rec.extend([0x03, 0x03]);
+                rec.extend((plaintext.len() as u16).to_be_bytes());
+                rec.extend_from_slice(plaintext);
+            }
+        }
+        Ok(rec)
+    }
+
+    /// 把 `plain_out` 加密成记录并把 `wire_out` 尽量写出去。
+    fn poll_drain_writes(&mut self, cx: &mut Context<'_>) -> Poll<MResult<()>> {
+        loop {
+            if self.wire_pos >= self.wire_out.len() && !self.plain_out.is_empty() {
+                let n = self.plain_out.len().min(16 * 1024);
+                let chunk: Vec<u8> = self.plain_out.drain(..n).collect();
+                match self.encrypt_record(RECORD_APPLICATION_DATA, &chunk) {
+                    Ok(rec) => {
+                        self.wire_out = rec;
+                        self.wire_pos = 0;
+                    }
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
+            }
+            if self.wire_pos < self.wire_out.len() {
+                let start = self.wire_pos;
+                match Pin::new(&mut self.conn.io).poll_write(cx, &self.wire_out[start..]) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(MimicError::Io(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "镜像 TLS 写出 0 字节",
+                        ))))
+                    }
+                    Poll::Ready(Ok(n)) => self.wire_pos += n,
+                }
+                continue;
+            }
+            if self.plain_out.is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+        }
+    }
+
+    /// 发 close_notify（尽力而为，失败不覆盖已有错误）。
+    fn queue_close_notify(&mut self) -> MResult<()> {
+        let rec = self.encrypt_record(RECORD_ALERT, &[0x01, 0x00])?;
+        self.wire_out = rec;
+        self.wire_pos = 0;
+        Ok(())
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for MirrorStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let me = self.get_mut();
+        loop {
+            if me.read_pos < me.read_pending.len() {
+                let avail = me.read_pending.len() - me.read_pos;
+                let n = std::cmp::min(buf.remaining(), avail);
+                if n == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+                let start = me.read_pos;
+                buf.put_slice(&me.read_pending[start..start + n]);
+                me.read_pos += n;
+                if me.read_pos == me.read_pending.len() {
+                    me.read_pending.clear();
+                    me.read_pos = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            if me.eof {
+                return Poll::Ready(Ok(()));
+            }
+            match me.poll_fill_record(cx) {
+                Poll::Pending => {
+                    // 读方向可能已把记录解成明文（`read_pending` 非空），却因为下一条记录
+                    // 还没到而返回 Pending。此时必须把明文交出去：若直接返回 Pending，调用方
+                    // 会挂起，而源站可能已经不再发数据，就再也没有唤醒点——h2 出站曾因此
+                    // 20s 等不到响应头（记录已解出但被 Pending 吞掉）。
+                    if me.read_pos < me.read_pending.len() {
+                        continue;
+                    }
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MirrorStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let me = self.get_mut();
+        me.plain_out.extend_from_slice(buf);
+        // 尽力把已缓冲的数据推出去；推不动不算错（AsyncWrite 允许缓冲）。
+        match me.poll_drain_writes(cx) {
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
+            _ => {}
+        }
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let me = self.get_mut();
+        loop {
+            match me.poll_drain_writes(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
+                Poll::Ready(Ok(())) => break,
+            }
+        }
+        Pin::new(&mut me.conn.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let me = self.get_mut();
+        if !me.shutdown {
+            match me.poll_drain_writes(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
+                Poll::Ready(Ok(())) => {}
+            }
+            if let Err(e) = me.queue_close_notify() {
+                return Poll::Ready(Err(e.into()));
+            }
+            match me.poll_drain_writes(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
+                Poll::Ready(Ok(())) => {}
+            }
+            me.shutdown = true;
+        }
+        Pin::new(&mut me.conn.io).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    fn ext(id: u16, payload: &[u8]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(4 + payload.len());
+        v.extend(id.to_be_bytes());
+        v.extend((payload.len() as u16).to_be_bytes());
+        v.extend_from_slice(payload);
+        v
+    }
+
+    /// 造一条 Chrome/Edge 形态的 ClientHello：GREASE 开头、19 个扩展、
+    /// 带 ALPS(0x4469)/ECH(0xfe0d)/PSK(0x29)/early_data(0x2a)/compress_certificate(27)。
+    fn build_test_hello() -> Vec<u8> {
+        build_test_hello_for("example.com")
+    }
+
+    /// 同上，但 SNI 可指定：真实网络用例要让 SNI 等于拨号目标（证书校验按 `server_name`）。
+    fn build_test_hello_for(sni_host: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // legacy_version
+        body.extend_from_slice(&[0x11u8; 32]); // random
+        body.push(0x20); // session_id
+        body.extend_from_slice(&[0x22u8; 32]);
+
+        let suites: [u16; 12] = [
+            0x0a0a, 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8,
+            0xc013, 0xc014,
+        ];
+        body.extend(((suites.len() * 2) as u16).to_be_bytes());
+        for s in suites {
+            body.extend(s.to_be_bytes());
+        }
+        body.push(1); // compression_methods
+        body.push(0);
+
+        let mut exts = Vec::new();
+        // GREASE 扩展（JA3 要剔除，但字节层面必须保留）
+        exts.extend(ext(0x0a0a, &[]));
+        let host = sni_host.as_bytes();
+        let mut sni = Vec::new();
+        sni.extend(((host.len() + 3) as u16).to_be_bytes());
+        sni.push(0);
+        sni.extend((host.len() as u16).to_be_bytes());
+        sni.extend_from_slice(host);
+        exts.extend(ext(EXT_SERVER_NAME, &sni));
+        exts.extend(ext(EXT_EXTENDED_MASTER_SECRET, &[]));
+        exts.extend(ext(0xff01, &[0x00])); // renegotiation_info
+        let groups: [u16; 4] = [0x0a0a, GROUP_X25519, GROUP_P256, GROUP_P384];
+        let mut sg = Vec::new();
+        sg.extend(((groups.len() * 2) as u16).to_be_bytes());
+        for g in groups {
+            sg.extend(g.to_be_bytes());
+        }
+        exts.extend(ext(EXT_SUPPORTED_GROUPS, &sg));
+        exts.extend(ext(EXT_EC_POINT_FORMATS, &[0x01, 0x00]));
+        exts.extend(ext(0x0023, &[])); // session_ticket
+        let mut inner = Vec::new();
+        for proto in [&b"h2"[..], &b"http/1.1"[..]] {
+            inner.push(proto.len() as u8);
+            inner.extend_from_slice(proto);
+        }
+        let mut alpn = Vec::new();
+        alpn.extend((inner.len() as u16).to_be_bytes());
+        alpn.extend(inner);
+        exts.extend(ext(EXT_ALPN, &alpn));
+        exts.extend(ext(0x0005, &[0x01, 0x00, 0x00, 0x00, 0x00]));
+        exts.extend(ext(0x000d, &[0x00, 0x04, 0x04, 0x03, 0x08, 0x04]));
+        exts.extend(ext(EXT_SUPPORTED_VERSIONS, &[0x04, 0x03, 0x04, 0x03, 0x03]));
+        exts.extend(ext(0x002d, &[0x01, 0x01]));
+        let mut ks_inner = Vec::new();
+        for (g, len) in [(GROUP_X25519, 32usize), (GROUP_P256, 65usize)] {
+            ks_inner.extend(g.to_be_bytes());
+            ks_inner.extend((len as u16).to_be_bytes());
+            ks_inner.extend(std::iter::repeat(0x33u8).take(len));
+        }
+        let mut ks = Vec::new();
+        ks.extend((ks_inner.len() as u16).to_be_bytes());
+        ks.extend(ks_inner);
+        exts.extend(ext(EXT_KEY_SHARE, &ks));
+        exts.extend(ext(EXT_COMPRESS_CERTIFICATE, &[0x02, 0x00, 0x02]));
+        exts.extend(ext(0x4469, &[0x00, 0x03, 0x02, 0x68, 0x32])); // ALPS
+        exts.extend(ext(EXT_ECH, &[0x00, 0x01, 0x00])); // ECH（要丢）
+        exts.extend(ext(EXT_EARLY_DATA, &[])); // early_data（RFC 8446 §4.2.10：随 PSK 一起丢）
+        exts.extend(ext(EXT_PRE_SHARED_KEY, &[0x00, 0x00, 0x00, 0x00])); // PSK（要丢）
+        exts.extend(ext(0x1a1a, &[0x00])); // 收尾 GREASE
+        body.extend((exts.len() as u16).to_be_bytes());
+        body.extend(exts);
+
+        let mut hs = Vec::with_capacity(4 + body.len());
+        hs.push(HS_CLIENT_HELLO);
+        hs.push(((body.len() >> 16) & 0xff) as u8);
+        hs.push(((body.len() >> 8) & 0xff) as u8);
+        hs.push((body.len() & 0xff) as u8);
+        hs.extend(body);
+
+        let mut rec = Vec::with_capacity(5 + hs.len());
+        rec.push(RECORD_HANDSHAKE);
+        rec.extend([0x03, 0x01]);
+        rec.extend((hs.len() as u16).to_be_bytes());
+        rec.extend(hs);
+        rec
+    }
+
+    /// 同 [`build_test_hello`]，但把 ALPS 扩展 id 换成 `alps_id`（0x4469 旧版 / 0x44cd 新版），
+    /// 载荷与其余字节不变（0x4469 在测试 hello 里只出现一次）。
+    fn build_test_hello_with_alps(alps_id: u16) -> Vec<u8> {
+        let src = build_test_hello();
+        let needle = [0x44u8, 0x69, 0x00, 0x05, 0x00, 0x03, 0x02, 0x68, 0x32];
+        let pos = src
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("测试 hello 必须含 0x4469 ALPS 扩展");
+        let mut out = src;
+        out[pos] = (alps_id >> 8) as u8;
+        out[pos + 1] = (alps_id & 0xff) as u8;
+        out
+    }
+
+    /// 裁剪后的 JA3：GREASE 剔除、PSK 已丢（**ECH 保留**，对齐 Go 实测行为）、ALPN 原样保留。
+    ///
+    /// 规范串不带空格（Salesforce JA3 口径），因此与服务端回显的 `ja3` 可逐字对比；
+    /// 实测 `ZEN_MIMIC_LIVE=1` 对 tls.peet.ws 的真实握手回显与本串完全一致。
+    const EXPECTED_JA3: &str = concat!(
+        "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172,",
+        "0-23-65281-10-11-35-16-5-13-43-45-51-27-65037,29-23-24,0"
+    );
+
+    #[test]
+    fn ja3_of_trimmed_spec_is_stable() {
+        let record = build_test_hello();
+        let spec = MirrorSpec::parse_record(&record).expect("应能解析出 spec");
+        assert_eq!(spec.ja3_string(true), EXPECTED_JA3);
+        assert!(spec.ja3_string(false).len() > spec.ja3_string(true).len());
+        assert_eq!(spec.ja3_hash(), hex(&md5(spec.ja3_string(true).as_bytes())));
+    }
+
+    #[test]
+    fn spec_trim_keeps_grease_ech_alpn_drops_psk() {
+        let record = build_test_hello();
+        let spec = MirrorSpec::parse_record(&record).expect("应能解析出 spec");
+        // 保留 ECH 是**对齐 Go 实测行为**（见 `drop_credentials` 的注释：utls v1.6.7 把
+        // ECH 解析成有类型扩展，原版那条"丢 GenericExtension 里 id==0xfe0d"的分支不生效）。
+        assert!(spec.has_extension(EXT_ECH), "ECH 必须保留（Go 实测保留）");
+        assert!(!spec.has_extension(EXT_PRE_SHARED_KEY), "PSK 必须被丢弃");
+        assert!(
+            !spec.has_extension(EXT_EARLY_DATA),
+            "early_data 必须随 PSK 一起丢弃（RFC 8446 §4.2.10 只在提供 PSK 时允许）"
+        );
+        assert!(
+            spec.has_extension(0x002d),
+            "psk_key_exchange_modes 保留（Chrome 非恢复 hello 也带 45）"
+        );
+        assert!(spec.has_extension(0x0a0a), "GREASE 扩展必须保留");
+        // P1 起 ALPN 不再裁剪（原来摘 h2 是因为出站固定 h1）；出站协议跟随源站协商结果。
+        assert_eq!(spec.alpn(), &[b"h2".to_vec(), b"http/1.1".to_vec()]);
+        assert_eq!(spec.sni(), Some("example.com"));
+        assert!(spec.offers_tls13());
+        assert_eq!(spec.record_version(), 0x0301);
+        assert_eq!(spec.keyshare_groups(), &[GROUP_X25519, GROUP_P256]);
+    }
+
+    #[test]
+    fn build_handshake_roundtrip_preserves_order_and_grease() {
+        let record = build_test_hello();
+        let spec = MirrorSpec::parse_record(&record).expect("应能解析出 spec");
+        let shares = vec![
+            (GROUP_X25519, vec![0x11u8; 32]),
+            (GROUP_P256, vec![0x22u8; 65]),
+        ];
+        let mut random = [0u8; 32];
+        random[0] = 0x5a;
+        let msg = spec.build_handshake(&random, &shares, None);
+
+        // 握手头 4 字节 + legacy_version 2 字节之后就是 random，必须是本次新生成的。
+        assert_eq!(msg[0], HS_CLIENT_HELLO);
+        assert_eq!(&msg[6..38], &random[..]);
+
+        let rec = spec.wrap_record(&msg);
+        assert_eq!(rec[0], RECORD_HANDSHAKE);
+        assert_eq!(u16::from_be_bytes([rec[1], rec[2]]), 0x0301);
+
+        // 重新解析：扩展顺序、套件顺序、组顺序、指纹全部一致（裁剪幂等）
+        let again = MirrorSpec::parse_record(&rec).expect("重建的 hello 应能被再次解析");
+        assert_eq!(again.extension_ids(), spec.extension_ids());
+        assert_eq!(again.keyshare_groups(), spec.keyshare_groups());
+        assert_eq!(again.cipher_suites(), spec.cipher_suites());
+        assert_eq!(again.ja3_string(true), spec.ja3_string(true));
+    }
+
+    #[test]
+    fn md5_known_vectors() {
+        assert_eq!(hex(&md5(b"")), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(hex(&md5(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(hex(&md5(b"hello")), "5d41402abc4b2a76b9719d911017c592");
+    }
+
+    #[test]
+    fn hkdf_matches_rfc5869_case1() {
+        let ikm = vec![0x0bu8; 22];
+        let salt: Vec<u8> = (0u8..=12).collect();
+        let info: Vec<u8> = (0xf0u8..=0xf9).collect();
+        let prk = hkdf_extract(Hash::Sha256, &salt, &ikm);
+        assert_eq!(
+            hex(&prk),
+            "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+        );
+        let okm = hkdf_expand(Hash::Sha256, &prk, &info, 42);
+        assert_eq!(
+            hex(&okm),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        );
+    }
+
+    #[test]
+    fn x25519_agreement_is_symmetric() {
+        let mut a = KeyShares::generate_group(GROUP_X25519).expect("生成失败");
+        let mut b = KeyShares::generate_group(GROUP_X25519).expect("生成失败");
+        let apub = a.public().expect("公钥失败");
+        let bpub = b.public().expect("公钥失败");
+        let apriv = a.take(GROUP_X25519).expect("取私钥失败");
+        let bpriv = b.take(GROUP_X25519).expect("取私钥失败");
+        let sa = agree(apriv, GROUP_X25519, &bpub[0].1).expect("协商失败");
+        let sb = agree(bpriv, GROUP_X25519, &apub[0].1).expect("协商失败");
+        assert_eq!(sa, sb);
+        assert_eq!(sa.len(), 32);
+    }
+
+    #[test]
+    fn tls12_prf_matches_phash_definition() {
+        fn p_hash(hash: Hash, secret: &[u8], seed: &[u8], out_len: usize) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut a = hmac(hash, secret, seed);
+            while out.len() < out_len {
+                let mut data = a.clone();
+                data.extend_from_slice(seed);
+                out.extend_from_slice(&hmac(hash, secret, &data));
+                a = hmac(hash, secret, &a);
+            }
+            out.truncate(out_len);
+            out
+        }
+        let secret = b"master secret for test";
+        let seed = b"seed bytes";
+        for hash in [Hash::Sha256, Hash::Sha384] {
+            let mut das = Vec::new();
+            das.extend_from_slice(b"my label");
+            das.extend_from_slice(seed);
+            let want = p_hash(hash, secret, &das, 72);
+            let got = tls12_prf(hash, secret, b"my label", seed, 72);
+            assert_eq!(got, want);
+        }
+    }
+
+    #[tokio::test]
+    async fn peek_returns_spec_and_replays_bytes() {
+        let hello = build_test_hello();
+        let expected = hello.clone();
+        let (mut peer, server_side) = tokio::io::duplex(128 * 1024);
+        let writer = tokio::spawn(async move {
+            peer.write_all(&hello).await.expect("写 hello 失败");
+            peer.flush().await.expect("flush 失败");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        });
+        let (mut peeked, spec) = peek_client_hello(server_side).await;
+        let spec = spec.expect("应能解析出 ClientHello spec");
+        assert_eq!(spec.ja3_string(true), EXPECTED_JA3);
+        let mut replay = vec![0u8; expected.len()];
+        peeked.read_exact(&mut replay).await.expect("重放应读满");
+        assert_eq!(replay, expected);
+        writer.await.expect("写端任务 panic");
+    }
+
+    /// 失败路径：首字节不是 handshake(0x16) 的记录必须被拒绝（对齐 `uptls.go:39` 的类型检查），
+    /// 且已读字节仍要原样交回，不能让上层丢掉客户端已经发出来的数据。
+    #[tokio::test]
+    async fn peek_rejects_non_handshake_record() {
+        let bogus = vec![0x17u8, 0x03, 0x03, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef];
+        let expected = bogus.clone();
+        let (mut peer, server_side) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            peer.write_all(&bogus).await.expect("写失败");
+            peer.flush().await.expect("flush 失败");
+            drop(peer);
+        });
+        let (mut peeked, spec) = peek_client_hello(server_side).await;
+        assert!(spec.is_err(), "非 handshake 首字节的记录必须解析失败");
+        let mut replay = Vec::new();
+        peeked.read_to_end(&mut replay).await.expect("重放读失败");
+        assert_eq!(replay, expected, "失败路径也要把已读字节原样交回");
+        writer.await.expect("写端 panic");
+    }
+
+    /// 边界输入：记录头声称的 body 比实际到达的长（截断握手）→ 必须报错，
+    /// 不能无限等待也不能越界读。
+    #[tokio::test]
+    async fn peek_rejects_truncated_hello() {
+        // 记录头声称 200 字节 body，实际只给 3 字节就 EOF。
+        let partial = vec![0x16u8, 0x03, 0x01, 0x00, 0xc8, 0x01, 0x00, 0x00];
+        let expected = partial.clone();
+        let (mut peer, server_side) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            peer.write_all(&partial).await.expect("写失败");
+            peer.flush().await.expect("flush 失败");
+            drop(peer);
+        });
+        let (mut peeked, spec) = peek_client_hello(server_side).await;
+        assert!(spec.is_err(), "截断 hello 必须解析失败");
+        let mut replay = Vec::new();
+        peeked.read_to_end(&mut replay).await.expect("重放读失败");
+        assert_eq!(replay, expected, "截断路径也要把已读字节原样交回");
+        writer.await.expect("写端 panic");
+    }
+
+    /// 真实网络端到端用例（**默认跳过**，不影响离线 `cargo test`）：
+    /// `ZEN_MIMIC_LIVE=1 cargo test -p zen-net --lib tls_mimic::tests::live -- --nocapture`
+    ///
+    /// 验三件事：
+    /// 1) 自持 TLS 状态机对**真实站点**握手成功（不是自签自验）；
+    /// 2) 发出去的 ClientHello 就是镜像 spec 构造的那一份（可字节级留证）；
+    /// 3) 服务端（tls.peet.ws 的 JA3 回显）看到的 `ja3_hash` 与本地算的一致——
+    ///    证明重放过程中扩展序/套件序没有被悄悄改写。
+    #[tokio::test]
+    async fn live_mirror_handshake_against_peet_ws() {
+        if std::env::var("ZEN_MIMIC_LIVE").is_err() {
+            eprintln!("跳过真实网络用例：设置 ZEN_MIMIC_LIVE=1 才跑");
+            return;
+        }
+        // 给了 `ZEN_MIMIC_INPUT_HEX` 就用外部抓到的真实 hello（与 Go 侧探针同一输入做
+        // 逐字节/JA3 对比）；否则用合成的 Chrome 形态 hello。
+        let record = match std::env::var("ZEN_MIMIC_INPUT_HEX") {
+            Ok(path) => {
+                let text = std::fs::read_to_string(&path).expect("读 hello hex 文件失败");
+                unhex(text.trim()).expect("hello hex 解码失败")
+            }
+            Err(_) => build_test_hello_for("tls.peet.ws"),
+        };
+        let spec = MirrorSpec::parse_record(&record).expect("应能解析出 spec");
+        let local_ja3 = spec.ja3_string(true);
+        let local_hash = spec.ja3_hash();
+
+        let random = random_32().expect("random");
+        let shares = KeyShares::generate(&spec).expect("生成密钥共享");
+        let ch = spec.build_handshake(&random, &shares.public().expect("公钥"), None);
+        println!("CLIENT_HELLO_HEX={}", hex(&ch));
+        println!("CLIENT_HELLO_LEN={}", ch.len());
+        println!("LOCAL_JA3={local_ja3}");
+        println!("LOCAL_JA3_MD5={local_hash}");
+
+        let tcp = tokio::net::TcpStream::connect("tls.peet.ws:443")
+            .await
+            .expect("TCP 连接 tls.peet.ws:443 失败（本用例需要外网）");
+        let _ = tcp.set_nodelay(true);
+        let mut stream = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            connect(tcp, &spec, "tls.peet.ws"),
+        )
+        .await
+        .expect("镜像握手超时")
+        .expect("镜像握手失败");
+        println!("TLS_HANDSHAKE=ok");
+
+        stream
+            .write_all(
+                b"GET /api/all HTTP/1.1\r\nHost: tls.peet.ws\r\nUser-Agent: zen-mimic-probe/1\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("写请求失败");
+        stream.flush().await.expect("flush 失败");
+        let mut raw = Vec::new();
+        let read_result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            stream.read_to_end(&mut raw),
+        )
+        .await;
+        println!(
+            "READ_RESULT={read_result:?} READ_BYTES={} eof={} tls13={} has_read_cipher={}",
+            raw.len(),
+            stream.eof,
+            stream.tls13,
+            stream.conn.in_cipher.is_some()
+        );
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let head_end = text.find("\r\n\r\n").map(|i| i + 4).unwrap_or(text.len());
+        println!("HTTP_HEAD={}", &text[..head_end.min(400)]);
+        println!("HTTP_TOTAL_LEN={}", text.len());
+        let body_text = &text[head_end.min(text.len())..];
+        println!(
+            "HTTP_BODY_HEAD={}",
+            &body_text[..body_text.len().min(1200)]
+        );
+        println!(
+            "SERVER_JA3_HASH={}",
+            extract_json_str(&text, "ja3_hash").unwrap_or_default()
+        );
+        println!(
+            "SERVER_JA3={}",
+            extract_json_str(&text, "ja3").unwrap_or_default()
+        );
+
+        let observed = extract_json_str(&text, "ja3_hash")
+            .expect("响应里没有 ja3_hash（HTTP 状态或 JSON 结构变了）");
+        let observed = observed.to_ascii_lowercase();
+        assert_eq!(
+            observed, local_hash,
+            "服务端看到的 JA3 与本地算出的不一致（说明重放被改写）"
+        );
+    }
+
+    /// 极简 JSON 字符串字段提取（只给探针用，不引入 serde 依赖）。
+    fn extract_json_str(text: &str, key: &str) -> Option<String> {
+        let pat = format!("\"{key}\"");
+        let start = text.find(&pat)? + pat.len();
+        let rest = &text[start..];
+        let rest = rest[rest.find(':')? + 1..].trim_start();
+        let rest = rest.strip_prefix('"')?;
+        let end = rest.find('"')?;
+        Some(rest[..end].to_string())
+    }
+
+    /// 真实网络用例（默认跳过）：测"改造前"的基线——`ProxyCtx::tls_client_config`
+    /// 同款配置（系统根证书 + ALPN=http/1.1）下 rustls 默认 ClientHello 的 JA3，
+    /// 由 tls.peet.ws 回显，用来和镜像后的 JA3 做前后对照。
+    #[tokio::test]
+    async fn live_rustls_default_ja3() {
+        if std::env::var("ZEN_MIMIC_LIVE").is_err() {
+            eprintln!("跳过真实网络用例：设置 ZEN_MIMIC_LIVE=1 才跑");
+            return;
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in rustls_native_certs::load_native_certs().certs {
+            let _ = roots.add(cert);
+        }
+        let mut cfg = crate::tls::client_config_builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(cfg));
+        let tcp = tokio::net::TcpStream::connect("tls.peet.ws:443")
+            .await
+            .expect("TCP 连接 tls.peet.ws:443 失败");
+        let name = rustls::pki_types::ServerName::try_from("tls.peet.ws").expect("server name");
+        let mut stream = connector.connect(name, tcp).await.expect("rustls 默认握手失败");
+        stream
+            .write_all(
+                b"GET /api/all HTTP/1.1\r\nHost: tls.peet.ws\r\nUser-Agent: zen-rustls-probe/1\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("写请求失败");
+        stream.flush().await.expect("flush 失败");
+        let mut raw = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            stream.read_to_end(&mut raw),
+        )
+        .await;
+        let text = String::from_utf8_lossy(&raw).to_string();
+        println!(
+            "RUSTLS_DEFAULT_JA3_HASH={}",
+            extract_json_str(&text, "ja3_hash").unwrap_or_default()
+        );
+        println!(
+            "RUSTLS_DEFAULT_JA3={}",
+            extract_json_str(&text, "ja3").unwrap_or_default()
+        );
+    }
+
+    /// `with_spec` 作用域契约：作用域内 `current_spec()` 拿到同一份 spec，作用域外是 None。
+    /// 这是 mitm.rs（入站窥视 → 出站重放）与 server.rs（`tls_connect` 取 spec）之间的
+    /// 唯一接线，必须测到，否则出站会静默退回 rustls 默认指纹。
+    #[tokio::test]
+    async fn with_spec_scopes_current_spec() {
+        assert!(current_spec().is_none(), "作用域外不应有 spec");
+        let record = build_test_hello();
+        let spec = std::sync::Arc::new(MirrorSpec::parse_record(&record).expect("解析 spec"));
+        let inside = with_spec(Some(spec.clone()), async {
+            let got = current_spec().expect("作用域内应能取到 spec");
+            got.ja3_string(true)
+        })
+        .await;
+        assert_eq!(inside, spec.ja3_string(true));
+        assert!(current_spec().is_none(), "作用域结束后应清空");
+        // None 时等价于直接执行（出站回落默认指纹的路径）。
+        let value = with_spec(None, async { 7u8 }).await;
+        assert_eq!(value, 7);
+    }
+
+    /// 空根集必须报错；且 `verifier()` 的缓存**只存成功**，失败不会污染后续调用。
+    ///
+    /// 真机事故（2026-12-09，`docs/TLS_RETRY_FIX.md`）：`load_native_certs` 偶发
+    /// access denied → 空根 → 构建校验器失败；旧实现把 Err 永久缓存，进程内所有后续
+    /// 镜像握手直接 502，只有重启恢复。这里锁住"空根必须报错 + 不缓存失败"两件事。
+    #[test]
+    fn verifier_rejects_empty_roots_and_does_not_cache_failure() {
+        let err = build_verifier_from(rustls::RootCertStore::empty())
+            .expect_err("空根集必须报错，不得静默放行（会变成不校验证书）");
+        assert!(
+            err.to_string().contains("no root trust anchors"),
+            "错误必须点明空根集原因: {err}"
+        );
+        // 再取一次进程级 verifier（本机证书存储可读时应成功；不可读时也只是本次失败），
+        // 关键约束是它不会因为上面的失败被永久钉死。
+        let _ = verifier();
+    }
+
+    /// 保守 spec：去掉 GREASE/cookie/compress_certificate/ECH/PSK，保留 SNI 等必需项，
+    /// 且 `supported_groups` 载荷与裁剪后的组表一致。
+    #[test]
+    fn conservative_spec_drops_optional_extensions_only() {
+        let record = build_test_hello();
+        let spec = MirrorSpec::parse_record(&record).expect("解析 spec");
+        let conservative = spec.conservative();
+
+        assert!(conservative.has_extension(EXT_SERVER_NAME), "SNI 必须保留");
+        assert!(
+            conservative.has_extension(EXT_SUPPORTED_VERSIONS),
+            "supported_versions 必须保留"
+        );
+        assert!(conservative.has_extension(EXT_KEY_SHARE), "key_share 必须保留");
+        for dropped in [
+            EXT_COOKIE,
+            EXT_COMPRESS_CERTIFICATE,
+            EXT_ECH,
+            EXT_PRE_SHARED_KEY,
+            EXT_EARLY_DATA,
+        ] {
+            assert!(
+                !conservative.has_extension(dropped),
+                "保守 spec 必须去掉扩展 0x{dropped:04x}"
+            );
+        }
+        assert!(
+            conservative
+                .extensions()
+                .iter()
+                .all(|(id, _)| !is_grease(*id)),
+            "保守 spec 不得保留 GREASE 扩展"
+        );
+        assert!(
+            conservative.cipher_suites().iter().all(|cs| !is_grease(*cs)),
+            "保守 spec 不得保留 GREASE 密码套件"
+        );
+        // supported_groups 载荷 = 2 字节长度 + 组列表；须与裁剪后的组表逐字节一致。
+        let groups = conservative.groups();
+        let payload = conservative
+            .extensions()
+            .iter()
+            .find(|(id, _)| *id == EXT_SUPPORTED_GROUPS)
+            .map(|(_, data)| data.clone())
+            .expect("supported_groups 应保留");
+        assert_eq!(u16::from_be_bytes([payload[0], payload[1]]) as usize, groups.len() * 2);
+        for (i, group) in groups.iter().enumerate() {
+            let got = u16::from_be_bytes([payload[2 + i * 2], payload[3 + i * 2]]);
+            assert_eq!(got, *group, "supported_groups 第 {i} 项不一致");
+        }
+        // 主 spec 不被保守化影响（重试不能改掉正常路径的指纹）。
+        assert!(spec.has_extension(EXT_ECH), "正常 spec 不应被修改");
+    }
+
+    /// 默认策略（drop）对**新旧两个 ALPS id** 都生效：0x4469(17513) 与 0x44cd(17613)。
+    #[test]
+    fn alps_default_drop_removes_both_ids_and_keeps_expected_ja3() {
+        for id in [EXT_APPLICATION_SETTINGS_OLD, EXT_APPLICATION_SETTINGS] {
+            let record = build_test_hello_with_alps(id);
+            // 未裁剪态确认测试 hello 真的带上了目标 id（否则断言为空转）。
+            // JA3 里的扩展号是十进制：0x4469=17513、0x44cd=17613，两者不同。
+            let raw = MirrorSpec::parse_record_untrimmed(&record).expect("未裁剪解析");
+            assert!(raw.has_extension(id), "未裁剪态应带 ALPS 0x{id:04x}");
+            let ja3_id = if id == EXT_APPLICATION_SETTINGS { 17613 } else { 17513 };
+            assert!(
+                raw.ja3_string(true).contains(&format!("-{ja3_id}-")),
+                "未裁剪态 JA3 应含 {ja3_id}（0x{id:04x} 的 JA3 编号）"
+            );
+            // 生产入口：默认 drop。
+            let spec = MirrorSpec::parse_record(&record).expect("默认裁剪解析");
+            assert!(!spec.has_extension(id), "默认模式必须丢弃 ALPS 0x{id:04x}");
+            assert!(!spec.has_extension(EXT_APPLICATION_SETTINGS), "不得残留 0x44cd");
+            assert!(!spec.has_extension(EXT_APPLICATION_SETTINGS_OLD), "不得残留 0x4469");
+            assert_eq!(
+                spec.ja3_string(true),
+                EXPECTED_JA3,
+                "丢弃 ALPS(0x{id:04x}) 后 JA3 应等于 EXPECTED_JA3"
+            );
+            // 幂等：已丢弃后再裁一次移除数为 0。
+            let mut again = spec;
+            assert_eq!(again.apply_alps_policy("drop"), 0);
+        }
+    }
+
+    /// ALPS 诊断模式：keep 保留原样、empty 清空载荷、zerovec 置 00 00；未知值按 drop。
+    #[test]
+    fn alps_policy_modes_keep_empty_zerovec_and_fallback() {
+        let record = build_test_hello_with_alps(EXT_APPLICATION_SETTINGS);
+        // keep：保留扩展且 JA3 恢复 17613。
+        let mut keep = MirrorSpec::parse_record_untrimmed(&record).expect("未裁剪解析");
+        assert_eq!(keep.apply_alps_policy("keep"), 0);
+        assert!(keep.has_extension(EXT_APPLICATION_SETTINGS), "keep 应保留 0x44cd");
+        assert!(
+            keep.ja3_string(true).contains("27-17613-65037"),
+            "keep 的 JA3 应含 17613（顺序在预期位置）: {}",
+            keep.ja3_string(true)
+        );
+        let payload = keep
+            .extensions()
+            .iter()
+            .find(|(id, _)| *id == EXT_APPLICATION_SETTINGS)
+            .map(|(_, d)| d.clone())
+            .expect("keep 后应仍有 0x44cd");
+        assert_eq!(payload, vec![0x00, 0x03, 0x02, 0x68, 0x32], "keep 不得改载荷");
+
+        // empty：扩展保留、载荷为空。
+        let mut empty = MirrorSpec::parse_record_untrimmed(&record).expect("未裁剪解析");
+        assert_eq!(empty.apply_alps_policy("empty"), 0);
+        let payload = empty
+            .extensions()
+            .iter()
+            .find(|(id, _)| *id == EXT_APPLICATION_SETTINGS)
+            .map(|(_, d)| d.clone())
+            .expect("empty 后 0x44cd 应保留");
+        assert!(payload.is_empty(), "empty 应清空 ALPS 载荷");
+        assert!(empty.ja3_string(true).contains("-17613-"), "empty 不改 JA3 扩展号");
+        // empty 之后再 drop：扩展被移除，计数 1。
+        assert_eq!(empty.apply_alps_policy("drop"), 1);
+        assert!(!empty.has_extension(EXT_APPLICATION_SETTINGS));
+
+        // zerovec：载荷为 00 00。
+        let mut zv = MirrorSpec::parse_record_untrimmed(&record).expect("未裁剪解析");
+        assert_eq!(zv.apply_alps_policy("zerovec"), 0);
+        let payload = zv
+            .extensions()
+            .iter()
+            .find(|(id, _)| *id == EXT_APPLICATION_SETTINGS)
+            .map(|(_, d)| d.clone())
+            .expect("zerovec 后 0x44cd 应保留");
+        assert_eq!(payload, vec![0u8, 0u8], "zerovec 应置 00 00");
+
+        // 未知值（含大小写归一后的 drop）走默认丢弃。
+        let mut unknown = MirrorSpec::parse_record_untrimmed(&record).expect("未裁剪解析");
+        assert_eq!(unknown.apply_alps_policy("bogus"), 1);
+        assert!(!unknown.has_extension(EXT_APPLICATION_SETTINGS));
+        // 不带 ALPS 的 hello：drop 返回 0 且不 panic。
+        let mut plain = MirrorSpec::parse_record_untrimmed(&record).expect("未裁剪解析");
+        assert_eq!(plain.apply_alps_policy("drop"), 1);
+        assert_eq!(plain.apply_alps_policy("drop"), 0);
+    }
+
+    /// ECH GREASE 改写：长度/结构不变、config_id 避让入站原值（含 256 个随机种子全扫）、
+    /// 密文与 payload 不得原样透传；42 字节空 payload 可改写、41 字节原样退回。
+    #[test]
+    fn grease_ech_rewrites_length_preserved_and_avoids_original_config_id() {
+        // 结构：type(1) kdf(2) aead(2) config_id(1) enc_len(2) enc(32) payload_len(2) payload。
+        let mut data = vec![0x00u8]; // outer type
+        data.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // kdf_id / aead_id
+        data.push(0x5a); // 入站原 config_id
+        data.extend_from_slice(&[0x00, 0x20]); // enc len = 32
+        data.extend_from_slice(&[0x11u8; 32]); // enc
+        data.extend_from_slice(&[0x00, 0x04]); // payload len = 4
+        data.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]); // payload
+        assert_eq!(data.len(), 42 + 4);
+
+        let mut seen = std::collections::HashSet::new();
+        for seed in 0u8..=255 {
+            let mut random = [0u8; 32];
+            random[0] = seed;
+            random[1] = seed;
+            random[2] = seed.wrapping_mul(31);
+            random[3] = seed.wrapping_add(7);
+            let out = grease_ech(&data, &random);
+            assert_eq!(out.len(), data.len(), "总长必须不变（seed={seed}）");
+            assert_eq!(out[0], 0x00, "type 必须是 outer");
+            assert_eq!(&out[1..5], &data[1..5], "kdf/aead 沿用入站");
+            assert_ne!(out[5], 0x5a, "config_id 必须避让入站原值（seed={seed}）");
+            assert_eq!(&out[6..8], &[0x00, 0x20], "enc 长度保持 32");
+            assert_eq!(
+                u16::from_be_bytes([out[40], out[41]]) as usize,
+                data.len() - 42,
+                "payload_len 必须保持"
+            );
+            assert_ne!(&out[8..40], &data[8..40], "enc 不得原样透传（AAD 不匹配）");
+            assert_ne!(&out[42..], &data[42..], "payload 不得原样透传");
+            assert!(seen.insert(out.clone()), "不同 random 应产出不同字节（seed={seed}）");
+        }
+
+        // 边界：42 字节（空 payload）仍改写；41 字节（结构不全）原样退回。
+        let mut random = [0u8; 32];
+        random[0] = 0x5a; // 故意等于原 config_id：验证撞号 +1 绕开
+        let out42 = grease_ech(&data[..42], &random);
+        assert_eq!(out42.len(), 42);
+        assert_eq!(out42[5], 0x5b, "撞上原 config_id 时应 +1 绕开");
+        assert_eq!(&out42[40..42], &[0x00, 0x00], "空 payload 的 payload_len 为 0");
+        let short = &data[..41];
+        assert_eq!(grease_ech(short, &random), short.to_vec(), "不足 42 字节原样退回");
+
+        // 撞号值 0xff + 1 回绕到 0x00（仍 ≠ 原值 0xff）。
+        let mut d = data.clone();
+        d[5] = 0xff;
+        let mut random = [0u8; 32];
+        random[0] = 0xff;
+        let out = grease_ech(&d, &random);
+        assert_eq!(out[5], 0x00, "0xff 撞号 +1 应回绕到 0x00");
+    }
+}

@@ -1,0 +1,32 @@
+[package]
+name = "zen-rules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "规则引擎：adblock 语法解析、修饰符匹配与请求/响应改写（移植自 zen-desktop/internal/networkrules）"
+
+[lib]
+name = "zen_rules"
+path = "src/lib.rs"
+
+[dependencies]
+zen-core = { path = "../zen-core" }
+regex.workspace = true
+# 兜底正则引擎（仅 `regex` 编译失败的规则用它，主路径不换）。
+fancy-regex.workspace = true
+serde_json.workspace = true
+url.workspace = true
+http.workspace = true
+parking_lot.workspace = true
+once_cell.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+# 判别实验专用（`tests/regex_automaton_probe.rs`）：评估"一次扫完全部正则"能否落在
+# 8 µs 预算内。**只进 dev-dependencies，不进业务依赖**（lead 2026-12-11 批准）；
+# 版本与 `regex` 1.x 传递依赖的 0.4 对齐，不新增下载。
+regex-automata = "0.4"
+# 树遍历计数探针（`tests/tree_probe.rs`）：测试构建里给 zen-core 打开 `tree-probe`，
+# 使 `ruletree::probe` 计数器参与编译；**生产/默认构建不含**（cargo tree 默认命中 0）。
+zen-core = { path = "../zen-core", features = ["tree-probe"] }

@@ -1,0 +1,514 @@
+//! HTML 注入点与响应体解压/重编码。
+//!
+//! Go 侧来源：
+//! * `internal/httprewrite/html.go:1-120`：`AppendHTMLHeadContents` /
+//!   `PrependHTMLBodyContents`（用 `golang.org/x/net/html` tokenizer 找 `</head>` / `<body>`）
+//! * `internal/httprewrite/rawbody.go:27-75`：`StreamRewrite`/`BufferRewrite`（解码后改写；
+//!   `Content-Length`/`Content-Encoding`/`Content-Type` 的落点见 `rawbody.go:38-44,68-74`）
+//! * `internal/httprewrite/rawbody.go:110-136`：`decompressReader` 按 `Content-Encoding`
+//!   （gzip/deflate/br/zstd）解压；Go 的 `deflate` 只按裸 deflate（RFC 1951）解
+//!   （`rawbody.go:121-122`），且**明确不解多层编码**（`rawbody.go:110-111` 注释）。
+//!
+//! # 与 Go 的差异
+//!
+//! * 不引入 HTML 解析器：按字节找 `</head` / `<html` / `<body` 的开标签（ASCII 大小写
+//!   不敏感）。Go 用 tokenizer，能正确处理注释/脚本里的 `</head>` 文本；本实现会在
+//!   `<script>var s="</head>"</script>` 这类内容里错误地把注入点提前。过滤器注入的是
+//!   `display:none` 样式与 scriptlet，位置错误只影响样式生效范围，不产生 XSS；这里
+//!   接受该近似，并在报告里注明。
+//! * Go 找不到 `</head>` 时返回错误、正文原样返回；本 crate 按任务要求提供兜底链
+//!   `</head>` → `<html>` 之后 → `<body>` 之后 → 文档最前，返回值带 `anchor` 说明命中哪一级。
+//! * 压缩体：Go 只解一层编码且不重编码（`BufferRewrite` 直接删 `Content-Encoding`、
+//!   把解码后的正文交给下游重新压缩，`rawbody.go:68-74`）。本实现按任务要求：
+//!   解出**整条编码链**（右→左），改写后按**原链**（左→右）重编码并保留原
+//!   `Content-Encoding` 头；这样客户端拿到的仍是自己能解的同一编码。
+//!   同时补 `x-gzip` 别名与 `deflate` 的 zlib 包裹/裸流两形态（Go 只认裸流）。
+//! * 字符集仍只支持 UTF-8：Go 用 `charset.NewReader` 把 GBK 等转成 UTF-8
+//!   （`rawbody.go:95-99`），本实现不做转码，非 UTF-8 一律放弃改写、原样透传。
+//! * 解码失败（数据损坏/截断/超限）返回 `Err`，调用方（[`crate::injector::CosmeticInjector`]）
+//!   原样透传原始字节——绝不把半截内容发给客户端（Go 侧错误向上返回后同样跳过改写，
+//!   见 `rawbody.go:56-64`）。
+
+use std::io::{Read, Write};
+
+use zen_core::types::ResInfo;
+
+/// 解压后正文上限（防压缩炸弹：几 KB 的压缩体可以膨胀成 GB 级内存）。
+///
+/// 防御: 解压产物超过上限按解码失败处理、调用方原样透传，避免恶意压缩体撑爆内存
+/// | 依据: Go `internal/httprewrite/rawbody.go:56-64` 读取/解码出错即向上返回并跳过改写
+/// | 移除: 注入链路改为流式处理或另有独立内存配额之后
+const MAX_DECODED_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// 允许的 `Content-Encoding` 层数上限（防构造上万个空编码层拖慢解析）。
+///
+/// 防御: 编码链由上游控制，层数超限按解码失败透传，防止深层嵌套拖慢解析
+/// | 依据: Go `internal/httprewrite/rawbody.go:110-111` 明确只解单层编码（多层是本移植扩展）
+/// | 移除: 实测出现合法站点使用超过 8 层 Content-Encoding 之后
+const MAX_ENCODING_LAYERS: usize = 8;
+
+/// 单层 `Content-Encoding` 编码算法。
+///
+/// `deflate` 在真实站点上有两种互不兼容的形态：RFC 1950（zlib 包裹）与 RFC 1951
+/// （裸 deflate）。解码时要探测，**重编码时必须按探测到的原形态输出**，否则浏览器解不开。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentCoding {
+    /// `Content-Encoding: gzip`（含 `x-gzip` 别名）。
+    Gzip,
+    /// `Content-Encoding: deflate`，zlib 包裹形态（RFC 1950）。
+    DeflateZlib,
+    /// `Content-Encoding: deflate`，裸 deflate 形态（RFC 1951，部分服务器误发这种）。
+    DeflateRaw,
+    /// `Content-Encoding: br`（brotli）。
+    Brotli,
+    /// `Content-Encoding: zstd`。
+    Zstd,
+}
+
+impl ContentCoding {
+    /// 头里对应的编码名（写日志/错误信息用；`deflate` 两种形态同名）。
+    pub fn name(self) -> &'static str {
+        match self {
+            ContentCoding::Gzip => "gzip",
+            ContentCoding::DeflateZlib | ContentCoding::DeflateRaw => "deflate",
+            ContentCoding::Brotli => "br",
+            ContentCoding::Zstd => "zstd",
+        }
+    }
+}
+
+/// 解析 `Content-Encoding` 时的单层 token：`deflate` 的具体形态要到解码时才探测。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodingToken {
+    Gzip,
+    Deflate,
+    Brotli,
+    Zstd,
+}
+
+/// 解码后的响应体：UTF-8 正文 + 重编码所需的原编码链。
+///
+/// `codings` 顺序与 HTTP 语义一致（从左到右 = 原始应用顺序），
+/// 例如 `Content-Encoding: gzip, br` → `[Gzip, Brotli]`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedBody {
+    /// 解码后的 UTF-8 文本（字符集检查已通过）。
+    pub text: String,
+    /// 原响应的编码链（左→右）；空表示 identity。
+    pub codings: Vec<ContentCoding>,
+}
+
+impl DecodedBody {
+    /// 按原编码链（左→右）重编码改写后的正文，得到与原响应同编码的字节。
+    ///
+    /// 失败返回 `RawBodyError`，调用方必须放弃改写并原样透传原始 body。
+    /// 2026-12-13（用户令：文档请求内存增量必须 < 4MB/3 次）：入参按值接收——identity 时
+    /// 直接原样返回（不再为整页多分配一份 1.5MB 的 `to_vec`），压缩时以入参为新缓冲起点。
+    /// 调用方（`injector.rs`）在此之后不再使用 `RewrittenBody.bytes`，字节语义与旧实现相同。
+    pub fn encode(&self, payload: Vec<u8>) -> Result<Vec<u8>, RawBodyError> {
+        encode_with_codings(&self.codings, payload)
+    }
+}
+
+/// 按显式编码链（左→右）重编码正文。
+///
+/// 2026-12-15 用户令：S-B6 F-B6.4——`FilterEngine::handle_response` 的正文级规则路径
+/// 消费 `DecodedBody.text` 后仍需用原编码链重编码；抽成独立函数，避免为调用
+/// `DecodedBody::encode` 而重建结构体或复制编码链。
+pub fn encode_with_codings(
+    codings: &[ContentCoding],
+    payload: Vec<u8>,
+) -> Result<Vec<u8>, RawBodyError> {
+    let mut data = payload;
+    for coding in codings {
+        data = encode_coding(*coding, &data)?;
+    }
+    Ok(data)
+}
+
+/// 改写结果：新正文 + 命中的插入锚点。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewriteResult {
+    pub bytes: Vec<u8>,
+    /// `head` / `html` / `body` / `prepend`。
+    pub anchor: &'static str,
+}
+
+/// 响应体解码/重编码失败原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RawBodyError {
+    /// 有 `Content-Encoding` 且不是支持的编码（identity 除外）。
+    UnsupportedEncoding(String),
+    /// `Content-Encoding` 层数超过 `MAX_ENCODING_LAYERS`。
+    TooManyEncodings { count: usize },
+    /// `Content-Type` 的 charset 不是 UTF-8。
+    UnsupportedCharset(String),
+    /// 正文不是合法 UTF-8。
+    InvalidUtf8,
+    /// 解压失败（数据损坏/截断/格式不符）。
+    DecodeFailed { encoding: String, detail: String },
+    /// 解压后超过 `MAX_DECODED_BODY_BYTES`（防压缩炸弹）。
+    DecodedBodyTooLarge { encoding: String, limit: usize },
+    /// 重编码失败（内存/参数问题，正常不应发生）。
+    EncodeFailed { encoding: String, detail: String },
+}
+
+impl std::fmt::Display for RawBodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RawBodyError::UnsupportedEncoding(e) => {
+                write!(f, "unsupported content-encoding {e:?}")
+            }
+            RawBodyError::TooManyEncodings { count } => write!(
+                f,
+                "too many content-encoding layers ({count} > {MAX_ENCODING_LAYERS})"
+            ),
+            RawBodyError::UnsupportedCharset(c) => write!(f, "unsupported charset {c:?}"),
+            RawBodyError::InvalidUtf8 => f.write_str("body is not valid UTF-8"),
+            RawBodyError::DecodeFailed { encoding, detail } => write!(
+                f,
+                "decode content-encoding {encoding:?} failed: {detail}"
+            ),
+            RawBodyError::DecodedBodyTooLarge { encoding, limit } => write!(
+                f,
+                "decoded content-encoding {encoding:?} body exceeds the {limit}-byte safety limit"
+            ),
+            RawBodyError::EncodeFailed { encoding, detail } => write!(
+                f,
+                "encode content-encoding {encoding:?} failed: {detail}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RawBodyError {}
+
+/// 取可改写的 UTF-8 正文与「原编码链」。
+///
+/// 解码顺序与 HTTP 语义一致：`Content-Encoding: gzip, br` 表示先 gzip 后 br，
+/// 所以解码从右到左（先 br 再 gzip）；返回值里的 `codings` 已转回从左到右的顺序，
+/// 调用方改写后用 [`DecodedBody::encode`] 即可得到与原响应同编码的 body。
+///
+/// `Err` 表示应跳过注入并按原样转发——调用方**不得**修改响应体。
+pub fn decode_body(res: &ResInfo) -> Result<DecodedBody, RawBodyError> {
+    let tokens = parse_encoding_header(res.header("Content-Encoding"))?;
+
+    // 先判字符集：非 UTF-8 页面即使解压成功也不能改写（转码不在本次范围），
+    // 提前失败可以避免对 GBK 大页面白做一次解压。
+    if let Some(charset) = content_type_charset(res) {
+        if !charset.eq_ignore_ascii_case("utf-8") && !charset.eq_ignore_ascii_case("utf8") {
+            return Err(RawBodyError::UnsupportedCharset(charset));
+        }
+    }
+
+    let mut data = res.body.clone();
+    let mut applied: Vec<ContentCoding> = Vec::with_capacity(tokens.len());
+    for token in tokens.iter().rev() {
+        let (decoded, coding) = match token {
+            CodingToken::Gzip => (
+                read_with_limit(flate2::read::MultiGzDecoder::new(data.as_slice()), "gzip")?,
+                ContentCoding::Gzip,
+            ),
+            CodingToken::Deflate => decode_deflate(&data)?,
+            CodingToken::Brotli => (
+                read_with_limit(brotli::Decompressor::new(data.as_slice(), 4096), "br")?,
+                ContentCoding::Brotli,
+            ),
+            CodingToken::Zstd => {
+                let decoder = zstd::stream::read::Decoder::new(data.as_slice()).map_err(|e| {
+                    RawBodyError::DecodeFailed {
+                        encoding: "zstd".to_string(),
+                        detail: e.to_string(),
+                    }
+                })?;
+                (read_with_limit(decoder, "zstd")?, ContentCoding::Zstd)
+            }
+        };
+        data = decoded;
+        applied.push(coding);
+    }
+    // 解码是右→左，重编码要左→右。
+    applied.reverse();
+
+    let text = String::from_utf8(data).map_err(|_| RawBodyError::InvalidUtf8)?;
+    Ok(DecodedBody {
+        text,
+        codings: applied,
+    })
+}
+
+/// 把 `Content-Encoding` 头解析成 token 链（左→右）；空/identity 视为无编码。
+///
+/// `x-gzip` 是早期服务器常用的 gzip 别名（MDN Content-Encoding 文档列出的等价写法）；
+/// Go 的 `rawbody.go:114-135` 只认 `gzip`，这里补齐别名。
+fn parse_encoding_header(header: Option<&str>) -> Result<Vec<CodingToken>, RawBodyError> {
+    let Some(raw) = header else {
+        return Ok(Vec::new());
+    };
+    let mut tokens = Vec::new();
+    for part in raw.split(',') {
+        let token = part.trim().to_ascii_lowercase();
+        if token.is_empty() || token == "identity" {
+            continue;
+        }
+        if tokens.len() >= MAX_ENCODING_LAYERS {
+            return Err(RawBodyError::TooManyEncodings {
+                count: tokens.len() + 1,
+            });
+        }
+        tokens.push(match token.as_str() {
+            "gzip" | "x-gzip" => CodingToken::Gzip,
+            "deflate" => CodingToken::Deflate,
+            "br" => CodingToken::Brotli,
+            "zstd" => CodingToken::Zstd,
+            other => return Err(RawBodyError::UnsupportedEncoding(other.to_string())),
+        });
+    }
+    Ok(tokens)
+}
+
+/// 从解压后的字节里读满最多 `MAX_DECODED_BODY_BYTES`，超限即报错。
+fn read_with_limit<R: Read>(mut reader: R, encoding: &'static str) -> Result<Vec<u8>, RawBodyError> {
+    let mut out = Vec::new();
+    let mut limited = reader.by_ref().take(MAX_DECODED_BODY_BYTES as u64 + 1);
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| RawBodyError::DecodeFailed {
+            encoding: encoding.to_string(),
+            detail: e.to_string(),
+        })?;
+    if out.len() > MAX_DECODED_BODY_BYTES {
+        return Err(RawBodyError::DecodedBodyTooLarge {
+            encoding: encoding.to_string(),
+            limit: MAX_DECODED_BODY_BYTES,
+        });
+    }
+    Ok(out)
+}
+
+/// 解 `deflate`：先按 zlib 包裹（RFC 1950）解，失败再按裸 deflate（RFC 1951）解。
+///
+/// 防御: 真实服务器两种形态都在用（RFC 9110 只规定 deflate 语义，历史实现不统一），
+///       只按一种解会让另一类站点整页改写失败
+/// | 依据: Go `rawbody.go:121-122` 只解裸 deflate（`flate.NewReader`），zlib 包裹形态
+///         在 Go 侧同样解不开；本移植按任务要求补齐两种
+/// | 移除: 若上游样本统计确认不再出现 zlib 包裹形态的 deflate 响应
+fn decode_deflate(data: &[u8]) -> Result<(Vec<u8>, ContentCoding), RawBodyError> {
+    let zlib_error = match read_with_limit(flate2::read::ZlibDecoder::new(data), "deflate") {
+        Ok(decoded) => return Ok((decoded, ContentCoding::DeflateZlib)),
+        // 超限是安全边界，不应再拿裸流重试（同一份数据只会再次超限）。
+        Err(e @ RawBodyError::DecodedBodyTooLarge { .. }) => return Err(e),
+        Err(e) => e,
+    };
+    match read_with_limit(flate2::read::DeflateDecoder::new(data), "deflate") {
+        Ok(decoded) => Ok((decoded, ContentCoding::DeflateRaw)),
+        Err(raw_error) => Err(RawBodyError::DecodeFailed {
+            encoding: "deflate".to_string(),
+            detail: format!("not zlib-wrapped ({zlib_error}); not raw deflate ({raw_error})"),
+        }),
+    }
+}
+
+/// 单层重编码（与解码时探测到的形态一一对应）。
+fn encode_coding(coding: ContentCoding, payload: &[u8]) -> Result<Vec<u8>, RawBodyError> {
+    match coding {
+        ContentCoding::Gzip => {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(payload).map_err(|e| encode_error(coding, e))?;
+            encoder.finish().map_err(|e| encode_error(coding, e))
+        }
+        ContentCoding::DeflateZlib => {
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(payload).map_err(|e| encode_error(coding, e))?;
+            encoder.finish().map_err(|e| encode_error(coding, e))
+        }
+        ContentCoding::DeflateRaw => {
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(payload).map_err(|e| encode_error(coding, e))?;
+            encoder.finish().map_err(|e| encode_error(coding, e))
+        }
+        ContentCoding::Brotli => {
+            // 质量 5 / 窗口 22（4 MiB）是 brotli 的常规网页压缩档位；改写后体积略增无妨。
+            let mut encoder = brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22);
+            encoder.write_all(payload).map_err(|e| encode_error(coding, e))?;
+            encoder.finish().map_err(|e| encode_error(coding, e))
+        }
+        ContentCoding::Zstd => {
+            zstd::stream::encode_all(payload, 3).map_err(|e| encode_error(coding, e))
+        }
+    }
+}
+
+fn encode_error(coding: ContentCoding, e: std::io::Error) -> RawBodyError {
+    RawBodyError::EncodeFailed {
+        encoding: coding.name().to_string(),
+        detail: e.to_string(),
+    }
+}
+
+fn content_type_charset(res: &ResInfo) -> Option<String> {
+    let ct = res.header("Content-Type")?;
+    for part in ct.split(';').skip(1) {
+        let (key, value) = part.trim().split_once('=')?;
+        if key.trim().eq_ignore_ascii_case("charset") {
+            return Some(value.trim().trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
+/// ASCII 大小写不敏感地在 `haystack` 中找 `needle` 的字节位置。
+pub fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    let end = haystack.len() - needle.len();
+    let first = needle[0].to_ascii_lowercase();
+    for i in 0..=end {
+        if haystack[i].to_ascii_lowercase() != first {
+            continue;
+        }
+        if haystack[i..i + needle.len()]
+            .iter()
+            .zip(needle.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// 从 `from` 开始找第一个 `>` 之后的偏移；找不到返回 `None`。
+fn after_open_tag(haystack: &[u8], from: usize) -> Option<usize> {
+    haystack[from..]
+        .iter()
+        .position(|&b| b == b'>')
+        .map(|p| from + p + 1)
+}
+
+/// 在 `</head>` 前插入内容（元素隐藏 CSS / scriptlet 脚本）。
+///
+/// 兜底链（Go 只有第一级，找不到就报错）：
+/// 1. `</head>` 前（正确位置，`anchor = "head"`）；
+/// 2. `<html ...>` 开标签之后（`anchor = "html"`）；
+/// 3. `<body ...>` 开标签之后（`anchor = "body"`，此时 `<style>` 在 body 里仍生效，
+///    `<script>` 执行时机略晚于 head）；
+/// 4. 文档最前（`anchor = "prepend"`，连 `<html>` 都没有的片段/纯文本）。
+///
+/// 为什么加兜底：过滤列表命中但页面 HTML 不规范（少 `</head>`、XHTML 自闭合写法）时，
+/// Go 的做法是整页注入失败，用户看不到任何元素隐藏效果；宁可位置不完美也要让规则生效。
+pub fn append_head_contents(html: &[u8], payload: &[u8]) -> RewriteResult {
+    if let Some(pos) = find_ascii_case_insensitive(html, b"</head") {
+        return insert_at(html, pos, payload, "head");
+    }
+    if let Some(start) = find_ascii_case_insensitive(html, b"<html") {
+        if let Some(pos) = after_open_tag(html, start) {
+            return insert_at(html, pos, payload, "html");
+        }
+    }
+    if let Some(start) = find_ascii_case_insensitive(html, b"<body") {
+        if let Some(pos) = after_open_tag(html, start) {
+            return insert_at(html, pos, payload, "body");
+        }
+    }
+    // 防御: 页面没有 </head>/<html>/<body> 时仍然注入，避免规则整体失效
+    // | 依据: 任务要求提供兜底（Go httprewrite/html.go:39-57 此处直接返回错误）
+    // | 移除: 引入 HTML tokenizer 且能确认调用方只处理完整文档之后
+    let mut bytes = Vec::with_capacity(payload.len() + html.len());
+    bytes.extend_from_slice(payload);
+    bytes.extend_from_slice(html);
+    RewriteResult {
+        bytes,
+        anchor: "prepend",
+    }
+}
+
+/// 在 `<body ...>` 开标签后插入内容（Go: `PrependHTMLBodyContents`）。
+pub fn prepend_body_contents(html: &[u8], payload: &[u8]) -> RewriteResult {
+    if let Some(start) = find_ascii_case_insensitive(html, b"<body") {
+        if let Some(pos) = after_open_tag(html, start) {
+            return insert_at(html, pos, payload, "body");
+        }
+    }
+    if let Some(start) = find_ascii_case_insensitive(html, b"<html") {
+        if let Some(pos) = after_open_tag(html, start) {
+            return insert_at(html, pos, payload, "html");
+        }
+    }
+    // 防御: 无 <body>/<html> 的片段同样注入，理由同上
+    // | 依据: Go httprewrite/html.go:59-100 的 PrependHTMLBodyContents 只处理 <body>
+    // | 移除: 引入 HTML tokenizer 后
+    let mut bytes = Vec::with_capacity(payload.len() + html.len());
+    bytes.extend_from_slice(payload);
+    bytes.extend_from_slice(html);
+    RewriteResult {
+        bytes,
+        anchor: "prepend",
+    }
+}
+
+fn insert_at(html: &[u8], pos: usize, payload: &[u8], anchor: &'static str) -> RewriteResult {
+    let mut bytes = Vec::with_capacity(html.len() + payload.len());
+    bytes.extend_from_slice(&html[..pos]);
+    bytes.extend_from_slice(payload);
+    bytes.extend_from_slice(&html[pos..]);
+    RewriteResult { bytes, anchor }
+}
+
+/// 2026-12-15 用户令：S-B6 F-B6.5b——正文被改写后同步更新缓存验证器。
+///
+/// 依据：`filter_extra_steps.md` R10（命中改写后 ETag/Cache-Control 仍为源站原值，
+/// 强校验器与改写后正文不一致，缓存/条件请求可能拿到旧表示；lead m02004 裁决
+/// 「ETag/Cache-Control 命中改写后同步更新」）。
+///
+/// 调用契约：仅在**正文确实被改写**之后调用；未命中/正文未变一律不调用，保证
+/// no-hit 的 T4/T5（头值不变）与命中未改写端点（如 XHTML 无 token）零差异。
+///
+/// 规则：
+/// * `ETag`：存在才更新——按改写后**最终线上正文**（`res.body`，压缩响应为重编码后的
+///   字节）算 sha256 前 16 位十六进制，写成强校验器 `"<16hex>"`；原值以 `W/` 开头时
+///   保持弱前缀 `W/"<16hex>"`；不存在不新增。
+/// * `Cache-Control`：存在才更新——原值已含 `no-store` 时保持原值（本就不可缓存）；
+///   否则强制重新验证：`no-cache`（原值含 `private` 时保留为 `no-cache, private`）；
+///   不存在不新增。
+/// * 其它验证器/新鲜度头（`Last-Modified`/`Expires`/`Age` 等）不在本期范围，见
+///   S-B6 报告残余风险。
+pub fn refresh_rewritten_validators(res: &mut ResInfo) {
+    if let Some(old_etag) = res.header("ETag").map(ToOwned::to_owned) {
+        let weak = old_etag.trim_start().starts_with("W/");
+        let hash = crate::list_store::sha256_hex(&res.body);
+        let short = &hash[..16];
+        let new_etag = if weak {
+            format!("W/\"{short}\"")
+        } else {
+            format!("\"{short}\"")
+        };
+        res.set_header("ETag", &new_etag);
+    }
+    if let Some(old_cc) = res.header("Cache-Control").map(ToOwned::to_owned) {
+        let directives: Vec<String> = old_cc
+            .split(',')
+            .map(|part| {
+                part.trim()
+                    .split('=')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+            .filter(|d| !d.is_empty())
+            .collect();
+        if !directives.iter().any(|d| d == "no-store") {
+            let new_cc = if directives.iter().any(|d| d == "private") {
+                "no-cache, private"
+            } else {
+                "no-cache"
+            };
+            res.set_header("Cache-Control", new_cc);
+        }
+    }
+}
