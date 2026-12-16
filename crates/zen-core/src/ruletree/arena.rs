@@ -11,22 +11,29 @@
 //! arena 化之后：节点 20 B/个、边 6 B/条（SoA 无对齐填充）、前缀与叶值仍按精确长度
 //! 放在两个连续池里，**节点地址不再逐个分配**。同一语料实测 112.4 MB → 61.9 MB。
 //!
-//! # 布局
+//! # 布局（二阶压缩，2026-12-16 架构线 `opt/engine-memory`）
 //!
-//! `节点 id = 行号`；BFS 编号 ⇒ **同一节点的子节点 id 连续**，因此父节点只需
-//! `(child_start, child_count)` 两个标量就能定位自己的边段，不必存子节点指针。
+//! `节点 id = 行号`；BFS 编号下有两个不变量，二阶压缩把"可由别的列推导"的列全部去掉：
 //!
-//! | 数组 | 宽度 | 含义 |
+//! 1. **边的追加顺序＝子节点 id 顺序**：BFS 出队一个节点时按序给它的每条边分配下一个
+//!    id 并追加一条边，而三个根占 id `0..=2` ⇒ 第 `e` 条边创建的子节点 id 恒等于
+//!    `ROOT_COUNT + e`（`ROOT_COUNT = 3`）。边表只存标签列，不再存 `edge_child`。
+//! 2. **三张索引表的起点按节点 id 单调**：`prefix` 池／边表／`leaf` 池都按出队（＝id）
+//!    顺序追加，因此节点 `id` 的区间长度＝相邻两项之差。每张索引表末尾补 1 个哨兵
+//!    （全树合计 3×4 B），`prefix_len`/`child_count`/`leaf_len` 三列随之消失。
+//!
+//! | 数组 | 宽度×长度 | 含义 |
 //! |---|---|---|
-//! | `prefix_off` / `prefix_len` | u32 / u16 | 前缀在 `prefix` 池里的偏移与打包字节数 |
-//! | `child_start` / `child_count` | u32 / u16 | 子边在边表里的起点与条数（label 升序） |
-//! | `leaf_off` / `leaf_len` | u32 / u32 | 叶值在 `leaf` 池里的偏移与条数（0＝无叶） |
-//! | `edge_label` / `edge_child` | u16 / u32 | 边标签（字面 0..=255，特殊 256..=259）与子节点 id |
+//! | `prefix_off` | u32 × (节点数+1) | 前缀在 `prefix` 池里的起点（末项＝池长） |
+//! | `child_start` | u32 × (节点数+1) | 子边在边表里的起点（末项＝边数） |
+//! | `leaf_off` | u32 × (节点数+1) | 叶值在 `leaf` 池里的起点（末项＝叶值总数） |
+//! | `edge_label` | u16 × 边数 | 边标签（字面 0..=255，特殊 256..=259；每节点内升序） |
 //!
-//! `prefix_len`/`child_count` 用 u16 有上限（见 [`PREFIX_LEN_MAX`]）：单节点打包前缀
-//! > 65535 字节或单节点边数 > 65535 时冻结期直接 `panic`（前者要单条规则 32 KiB 以上、
-//! 后者要单节点 >255 条字面边，现语料均远未触及；这是**已知失效条件**，写进
-//! `docs/MEM_ARENA.md`）。叶值长度用 u32，不受此限。
+//! 节点结构字节 = 4+4+4 = **12 B**（原 20 B）；边 = **2 B**（原 6 B）。
+//! 已知失效条件（写进 `docs/MEM_ARENA.md`）：三个池各 ≤ 4 GiB（u32 偏移）、节点数
+//! ≤ `u32::MAX`、且根数必须恰为 [`ROOT_COUNT`] = 3（`from_roots` 内部 `debug_assert`）。
+//! 旧版"单节点前缀 ≤ 65535 B / 单节点边数 ≤ 65535"的 u16 上限随 `prefix_len`/
+//! `child_count` 两列一起解除（现语料远未触及）。
 //!
 //! # 语义契约
 //!
@@ -40,16 +47,20 @@ use super::tokenize::{is_separator, ByteSet, Token, TOKEN_ANCHOR, TOKEN_SEPARATO
 use super::TreeStats;
 use std::collections::VecDeque;
 
-/// 单节点打包前缀的最大字节数（`prefix_len` 是 u16）。
-pub(crate) const PREFIX_LEN_MAX: usize = u16::MAX as usize;
-/// 单节点边数上限（`child_count` 是 u16；实际结构上限 256 条字面边 + 3 条特殊边）。
-pub(crate) const CHILD_COUNT_MAX: usize = u16::MAX as usize;
+/// 三个根在 arena 里的固定 id：`0`＝普通根、`1`＝`||` 域边界根、`2`＝`|` 行锚根。
+///
+/// 子节点 id 由边下标推导（`ROOT_COUNT + e`），因此它必须是编译期常量 `3`，
+/// 且 [`Arena::from_roots`] 必须按 `[普通根, 域边界根, 锚根]` 顺序入队。
+const ROOT_COUNT: u32 = 3;
 
-/// 冻结态节点的**结构字节数**：`prefix_off` 4 + `prefix_len` 2 + `child_start` 4 +
-/// `child_count` 2 + `leaf_off` 4 + `leaf_len` 4（SoA，无对齐填充）。
-pub const NODE_BYTES: usize = 20;
-/// 冻结态边的结构字节数：`edge_label` 2 + `edge_child` 4（SoA）。
-pub const EDGE_BYTES: usize = 6;
+/// 三张节点索引表末尾各 1 个 u32 哨兵的合计字节数（`TreeStats::estimated_bytes` 计入）。
+pub(crate) const NODE_TABLES_SENTINEL_BYTES: usize = 3 * std::mem::size_of::<u32>();
+
+/// 冻结态节点的**结构字节数**：`prefix_off` 4 + `child_start` 4 + `leaf_off` 4
+/// （SoA 三列；长度/条数由相邻两项之差得到，哨兵另计 [`NODE_TABLES_SENTINEL_BYTES`]）。
+pub const NODE_BYTES: usize = 12;
+/// 冻结态边的结构字节数：`edge_label` 2（子节点 id = [`ROOT_COUNT`] + 边下标）。
+pub const EDGE_BYTES: usize = 2;
 
 /// 节点不存在（`special_children` 的"该特殊边缺失"哨兵）。
 const NONE: u32 = u32::MAX;
@@ -64,22 +75,16 @@ const SP_ANCHOR: usize = (TOKEN_ANCHOR - 256) as usize; // `|`
 
 /// 冻结态前缀树的三棵根 + 全部节点/边/前缀/叶值。
 pub(crate) struct Arena<T> {
-    /// 节点行的前缀起点（`prefix` 池下标）。
+    /// 节点行的前缀起点（`prefix` 池下标）；长度＝节点数+1，末项＝池长。
     prefix_off: Vec<u32>,
-    /// 节点行的前缀打包字节数。
-    prefix_len: Vec<u16>,
-    /// 节点行的子边段起点（`edge_*` 下标）。
+    /// 节点行的子边段起点（边表下标）；长度＝节点数+1，末项＝边数。
     child_start: Vec<u32>,
-    /// 节点行的子边条数。
-    child_count: Vec<u16>,
-    /// 节点行的叶值起点（`leaf` 池下标；无叶时无意义）。
+    /// 节点行的叶值起点（`leaf` 池下标）；长度＝节点数+1，末项＝叶值总数。
+    /// 按节点 id 单调（无叶节点与下一节点同起点）⇒ 条数＝相邻两项之差。
     leaf_off: Vec<u32>,
-    /// 节点行的叶值条数（0＝无叶）。
-    leaf_len: Vec<u32>,
     /// 边标签（字面 0..=255，特殊 256..=259；每节点内升序）。
+    /// 第 `e` 条边的子节点 id 恒为 `ROOT_COUNT + e`。
     edge_label: Vec<Token>,
-    /// 边的子节点 id。
-    edge_child: Vec<u32>,
     /// 打包前缀池（1 字节/token，0xFA-0xFF 转义成 2 字节）。
     prefix: Vec<u8>,
     /// 叶值池（三棵树共用；同一节点的值连续）。
@@ -126,15 +131,12 @@ impl<T: Data> Arena<T> {
         exact: (usize, usize, usize, usize),
     ) -> (Self, [u32; 3], TreeStats) {
         let (exact_nodes, exact_edges, exact_prefix_bytes, exact_leaf_values) = exact;
+        // 三张索引表各多 1 格哨兵（见模块文档不变量 2）。
         let mut arena = Arena {
-            prefix_off: Vec::with_capacity(exact_nodes),
-            prefix_len: Vec::with_capacity(exact_nodes),
-            child_start: Vec::with_capacity(exact_nodes),
-            child_count: Vec::with_capacity(exact_nodes),
-            leaf_off: Vec::with_capacity(exact_nodes),
-            leaf_len: Vec::with_capacity(exact_nodes),
+            prefix_off: Vec::with_capacity(exact_nodes + 1),
+            child_start: Vec::with_capacity(exact_nodes + 1),
+            leaf_off: Vec::with_capacity(exact_nodes + 1),
             edge_label: Vec::with_capacity(exact_edges),
-            edge_child: Vec::with_capacity(exact_edges),
             prefix: Vec::with_capacity(exact_prefix_bytes),
             leaf: Vec::with_capacity(exact_leaf_values),
         };
@@ -152,6 +154,10 @@ impl<T: Data> Arena<T> {
                 .expect("规则树节点数超过 u32::MAX，arena 无法编号");
             queue.push_back((root_ids[slot], root));
         }
+        debug_assert_eq!(
+            next_id, ROOT_COUNT,
+            "根数必须恰为 ROOT_COUNT（子节点 id 由边下标推导的前提）"
+        );
 
         while let Some((id, node)) = queue.pop_front() {
             debug_assert_eq!(
@@ -168,66 +174,64 @@ impl<T: Data> Arena<T> {
             arena.prefix_off.push(
                 u32::try_from(arena.prefix.len()).expect("规则树前缀池超过 4 GiB"),
             );
-            assert!(
-                prefix.len() <= PREFIX_LEN_MAX,
-                "单节点打包前缀 {} 字节 > 上限 {}（arena 前缀长度是 u16）",
-                prefix.len(),
-                PREFIX_LEN_MAX
-            );
-            arena.prefix_len.push(prefix.len() as u16);
             stats.prefix_tokens += token_count(&prefix);
             stats.prefix_bytes += prefix.len();
             arena.prefix.extend_from_slice(&prefix);
 
+            arena
+                .leaf_off
+                .push(u32::try_from(arena.leaf.len()).expect("规则树叶值池超过 4 GiB"));
             match leaf {
                 Some(values) => {
                     let values = values.into_vec();
-                    arena.leaf_off.push(
-                        u32::try_from(arena.leaf.len()).expect("规则树叶值池超过 4 GiB"),
-                    );
-                    arena
-                        .leaf_len
-                        .push(u32::try_from(values.len()).expect("单节点叶值数超过 u32::MAX"));
                     stats.leaf_lists += 1;
                     stats.leaf_values += values.len();
                     arena.leaf.extend(values);
                 }
-                None => {
-                    arena.leaf_off.push(0);
-                    arena.leaf_len.push(0);
-                }
+                None => {}
             }
 
-            let child_start =
-                u32::try_from(arena.edge_label.len()).expect("规则树边表超过 4 GiB");
-            assert!(
-                edges.len() <= CHILD_COUNT_MAX,
-                "单节点边数 {} > 上限 {}",
-                edges.len(),
-                CHILD_COUNT_MAX
-            );
-            let child_count = edges.len() as u16;
+            let child_start = u32::try_from(arena.edge_label.len()).expect("规则树边表超过 4 GiB");
+            arena.child_start.push(child_start);
+            let mut child_count = 0usize;
             for edge in edges.into_vec() {
                 let child_id = next_id;
                 next_id = next_id
                     .checked_add(1)
                     .expect("规则树节点数超过 u32::MAX，arena 无法编号");
+                // 不变量 1：边下标 ⇔ 子节点 id 一一对应（`ROOT_COUNT + e`）。
+                debug_assert_eq!(
+                    child_id,
+                    ROOT_COUNT + arena.edge_label.len() as u32,
+                    "边的追加顺序必须与子节点 id 分配顺序一致"
+                );
                 arena.edge_label.push(edge.label);
-                arena.edge_child.push(child_id);
                 queue.push_back((child_id, *edge.node));
+                child_count += 1;
             }
-            arena.child_start.push(child_start);
-            arena.child_count.push(child_count);
 
             stats.nodes += 1;
-            stats.edges += child_count as usize;
+            stats.edges += child_count;
         }
+
+        // 三张索引表的末尾哨兵：让最后一个节点也能用 `off[id+1] - off[id]` 取长度。
+        arena
+            .prefix_off
+            .push(u32::try_from(arena.prefix.len()).expect("规则树前缀池超过 4 GiB"));
+        arena
+            .child_start
+            .push(u32::try_from(arena.edge_label.len()).expect("规则树边表超过 4 GiB"));
+        arena
+            .leaf_off
+            .push(u32::try_from(arena.leaf.len()).expect("规则树叶值池超过 4 GiB"));
 
         assert_eq!(
             arena.prefix_off.len(),
-            exact_nodes,
+            exact_nodes + 1,
             "摊平后的节点数与摊平前计数不符（arena 预分配规模算错）"
         );
+        assert_eq!(arena.child_start.len(), exact_nodes + 1);
+        assert_eq!(arena.leaf_off.len(), exact_nodes + 1);
         assert_eq!(
             arena.edge_label.len(),
             exact_edges,
@@ -278,43 +282,49 @@ impl<T: Data> Arena<T> {
     /// `id` 节点的打包前缀。
     #[inline]
     fn prefix(&self, id: u32) -> &[u8] {
-        let off = self.prefix_off[id as usize] as usize;
-        let len = self.prefix_len[id as usize] as usize;
-        &self.prefix[off..off + len]
+        let i = id as usize;
+        let start = self.prefix_off[i] as usize;
+        let end = self.prefix_off[i + 1] as usize;
+        &self.prefix[start..end]
     }
 
     /// `id` 节点的子边条数。
     #[inline]
     pub(crate) fn fanout(&self, id: u32) -> usize {
-        self.child_count[id as usize] as usize
+        let i = id as usize;
+        (self.child_start[i + 1] - self.child_start[i]) as usize
     }
 
     /// `id` 节点的叶值条数（0＝无叶）。
     #[inline]
     pub(crate) fn leaf_len(&self, id: u32) -> usize {
-        self.leaf_len[id as usize] as usize
+        let i = id as usize;
+        (self.leaf_off[i + 1] - self.leaf_off[i]) as usize
     }
 
     /// `id` 节点的叶值切片。
     #[inline]
     fn leaf_values(&self, id: u32) -> &[T] {
-        let off = self.leaf_off[id as usize] as usize;
-        let len = self.leaf_len[id as usize] as usize;
-        &self.leaf[off..off + len]
+        let i = id as usize;
+        let start = self.leaf_off[i] as usize;
+        let end = self.leaf_off[i + 1] as usize;
+        &self.leaf[start..end]
     }
 
     /// `id` 节点的子边段（`(label, child_id)` 按 label 升序）。
     #[inline]
     fn children(&self, id: u32) -> impl Iterator<Item = (Token, u32)> + '_ {
-        let start = self.child_start[id as usize] as usize;
-        let count = self.child_count[id as usize] as usize;
-        (start..start + count).map(move |e| (self.edge_label[e], self.edge_child[e]))
+        let i = id as usize;
+        let start = self.child_start[i] as usize;
+        let end = self.child_start[i + 1] as usize;
+        (start..end).map(move |e| (self.edge_label[e], ROOT_COUNT + e as u32))
     }
 
     /// 探针用：`id` 节点的打包前缀字节数。
     #[inline]
     pub(crate) fn prefix_packed_len(&self, id: u32) -> usize {
-        self.prefix_len[id as usize] as usize
+        let i = id as usize;
+        (self.prefix_off[i + 1] - self.prefix_off[i]) as usize
     }
 
     /// 探针用：`id` 节点的子节点 id 迭代器（按 label 升序）。
@@ -335,8 +345,9 @@ impl<T: Data> Arena<T> {
             super::probe::special_batch_lookup(fanout);
         }
         let mut out = [NONE; 4];
-        let start = self.child_start[id as usize] as usize;
-        let mut i = start + fanout;
+        let idx = id as usize;
+        let start = self.child_start[idx] as usize;
+        let mut i = self.child_start[idx + 1] as usize;
         while i > start {
             i -= 1;
             #[cfg(any(test, feature = "tree-probe"))]
@@ -347,7 +358,7 @@ impl<T: Data> Arena<T> {
             if label < 256 {
                 break;
             }
-            out[(label - 256) as usize] = self.edge_child[i];
+            out[(label - 256) as usize] = ROOT_COUNT + i as u32;
         }
         out
     }
@@ -356,8 +367,9 @@ impl<T: Data> Arena<T> {
     ///
     /// 与 `Node::edge_index` 同算法（≤24 条线性扫、大扇出二分），比较次数一并计入探针。
     fn edge_index(&self, id: u32, label: Token) -> Result<usize, usize> {
-        let start = self.child_start[id as usize] as usize;
-        let count = self.child_count[id as usize] as usize;
+        let idx = id as usize;
+        let start = self.child_start[idx] as usize;
+        let count = (self.child_start[idx + 1] - self.child_start[idx]) as usize;
         #[cfg(any(test, feature = "tree-probe"))]
         if super::probe::on() {
             super::probe::edge_lookup(label, count);
@@ -411,7 +423,7 @@ impl<T: Data> Arena<T> {
     pub(crate) fn get_edge(&self, id: u32, label: Token) -> Option<u32> {
         self.edge_index(id, label)
             .ok()
-            .map(|e| self.edge_child[e])
+            .map(|e| ROOT_COUNT + e as u32)
     }
 
     // -----------------------------------------------------------------------
@@ -665,11 +677,8 @@ impl<T: Data> Arena<T> {
             hi = hi.max(base + len * stride);
         };
         take(self.prefix_off.as_ptr() as usize, self.prefix_off.len(), 4);
-        take(self.prefix_len.as_ptr() as usize, self.prefix_len.len(), 2);
         take(self.child_start.as_ptr() as usize, self.child_start.len(), 4);
-        take(self.child_count.as_ptr() as usize, self.child_count.len(), 2);
         take(self.leaf_off.as_ptr() as usize, self.leaf_off.len(), 4);
-        take(self.leaf_len.as_ptr() as usize, self.leaf_len.len(), 4);
         if lo == usize::MAX {
             None
         } else {

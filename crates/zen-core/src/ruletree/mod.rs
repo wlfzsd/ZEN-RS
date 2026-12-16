@@ -71,8 +71,8 @@ pub struct TreeStats {
     pub edge_capacity: usize,
     /// 统计对象是**冻结态 arena**（`true`）还是**盒装构建态**（`false`）。
     ///
-    /// `estimated_bytes` 两种形态的单节点/单边宽度不同（arena 20 B/6 B，盒装 48 B/16 B），
-    /// 用同一个公式会把冻结态多算 28 B/节点，因此显式记形态而不是靠调用方记。
+    /// `estimated_bytes` 两种形态的单节点/单边宽度不同（arena 12 B/2 B + 哨兵，盒装 48 B/16 B），
+    /// 因此显式记形态而不是靠调用方记。
     pub frozen_arena: bool,
 }
 
@@ -95,7 +95,10 @@ impl TreeStats {
     pub fn estimated_bytes<T: Data>(&self) -> usize {
         if self.frozen_arena {
             // 冻结态：节点/边是 Arena 的定宽 SoA 数组（无对齐填充、无 per-node 分配）。
+            // 三张节点索引表各带 1 个 u32 哨兵（长度 = 节点数+1），故按节点数×12 B 之外
+            // 再加一次哨兵字节（与 `Arena::from_roots` 的预分配口径一致）。
             self.nodes * arena::NODE_BYTES
+                + arena::NODE_TABLES_SENTINEL_BYTES
                 + self.prefix_bytes
                 + self.leaf_values * std::mem::size_of::<T>()
                 + self.edges * arena::EDGE_BYTES
@@ -423,7 +426,7 @@ impl<T: Data> Roots<T> {
 ///
 /// # 内存形态（2026-12-12）
 ///
-/// 冻结时把三棵盒装树**摊平成 [`arena::Arena`]**（节点 20 B/个、边 6 B/条 + 前缀池 +
+/// 冻结时把三棵盒装树**摊平成 [`arena::Arena`]**（节点 12 B/个 + 3×4 B 哨兵、边 2 B/条 + 前缀池 +
 /// 叶值池，全部定宽 SoA 数组），原 `Box<Node>` 递归树在转换过程中被逐个释放。
 /// 同一语料树片段 112.4 MB → 61.9 MB（−45%），判定逐位不变（`parity_engine` 哈希同 HEAD）。
 /// 拆账与失效条件见 `docs/MEM_ARENA.md`。

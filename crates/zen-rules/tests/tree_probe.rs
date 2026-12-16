@@ -14,7 +14,7 @@
 //! - `LIT_CMPS` / `LIT_BYTES` / `LIT_AVG_LEN`  字面量比较次数 / 字节数 / 字节每次
 //! - `EDGE_CMPS`       边查找比较次数
 //! - `ADDR_SPAN_MINMAX` 地址跨度**只输出可复跑的判定** `span_gt_tree_node_bytes`
-//!   （采样节点最大/最小地址之差 > 节点数×节点大小），不输出原始地址：实测两次
+//!   （采样节点最大/最小地址之差 > (节点数+1)×节点大小；+1 是索引表末尾哨兵），不输出原始地址：实测两次
 //!   运行的（最小,最大）为 `0x0/0xd300630` 与 `0x0/0x1ec63950` —— Windows 堆段
 //!   随机放置导致绝对地址每次不同（树结构与其余计数完全相同），连"最小地址是否
 //!   等于主根"都会翻转（实测 true/false 各出现过），原始值无法满足"两次运行逐字
@@ -225,7 +225,8 @@ fn tree_traverse_counts() {
     let sampled = if addr_hi > addr_lo { tree_nodes } else { 0 };
     let node_size = zen_core::ruletree::ARENA_NODE_BYTES;
     let edge_size = zen_core::ruletree::ARENA_EDGE_BYTES;
-    let tree_node_bytes = node_size * tree_nodes;
+    // 三张节点索引表各带 1 个末尾哨兵 ⇒ 行数 = 节点数+1。
+    let tree_node_bytes = node_size * (tree_nodes + 1);
     let span_gt_tree_node_bytes = addr_hi.saturating_sub(addr_lo) > tree_node_bytes;
 
     // ---- 5) 打印（顺序与格式固定，供两次运行逐字比对）----
