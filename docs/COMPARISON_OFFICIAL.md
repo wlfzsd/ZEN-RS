@@ -1,13 +1,13 @@
-# status=active | date=2026-12-16 | verified_at=2026-12-16 18:52 | depends=README.md#sha256:c7b1a8f78bb98e51 | supersedes= | scope=ZEN-RS integration branch vs official zen-desktop v0.31.2 engine/proxy benchmark and source audit
+# status=active | date=2026-12-16 | verified_at=2026-12-16 20:50 | depends=README.md#sha256:fc147630167d063c | supersedes= | scope=ZEN-RS integration branch vs official zen-desktop v0.31.2 engine/proxy benchmark and source audit
 
 # ZEN-RS 与官方 Zen 对比评测（v0.31.2）
 
-> 评测日期：2026-12-16 ｜ 对象：本仓库集成分支 `integration/verified-20261216`（引擎优化线 c1–c4 + 架构 A/C1/C2/B/A-fix + 对齐/审计修复）vs 官方 [`irbis-sh/zen-desktop`](https://github.com/irbis-sh/zen-desktop) v0.31.2（`16cbee0`，2026-12-03）；数值含独立复验干净窗（17:46–17:51，ABBA 交替）与集成分支合并后短窗复测（18:25–18:29）
+> 评测日期：2026-12-16 ｜ 对象：本仓库集成分支 `integration/verified-20261216`（引擎优化线 c1–c4 + 架构 A/C1/C2/B/A-fix + F `opt/arch-f@880eb55` + 对齐/审计修复）vs 官方 [`irbis-sh/zen-desktop`](https://github.com/irbis-sh/zen-desktop) v0.31.2（`16cbee0`，2026-12-03）；数值含独立复验干净窗（17:46–17:51，ABBA 交替）、合并后短窗复测（18:25–18:29）与 F 合入后静默 ABBA（20:09–20:11）
 > 补充参照：官方 master `cda33d2`（2026-12-15，比 v0.31.2 多 11 个提交，其中至少 8 个代码修复）；本移植的 Go 基线 fork [`wlfzsd/zen-plus`](https://github.com/wlfzsd/zen-plus) v3.2.3（`873a144`）= 官方 v0.25.1 + 89 提交。
 
 本文回答两个问题：
 
-1. **ZEN-RS 有没有优化没到位的地方？** 有：集成分支已把旧基线真实 Script 请求匹配的 **3.25×** 差距消掉（约 0.89–0.91× 官方），剩余差距是**装载/finalize**（2,065 ms vs 684.9 ms；目标 ≤1,800 ms 未达）与**每规则内存**（243.42 B/规则，目标 ≤220 B 未达）；源码级还有 zstd 窗口/解码器复用等功能差距。
+1. **ZEN-RS 有没有优化没到位的地方？** 有：集成分支已把旧基线真实 Script 请求匹配的 **3.25×** 差距消掉（约 0.89–0.91× 官方），剩余差距是**装载/finalize**（arch2 2,065 ms → F 合入后 1,840.5 ms vs 684.9 ms；目标 ≤1,800 ms 未达）与**每规则内存**（244.02 B/规则，目标 ≤220 B 未达）；源码级还有 zstd 窗口/解码器复用等功能差距。
 2. **可直接用于项目介绍的数字结论**（必须带口径限定）：见文末「可直接引用的结论」。
 
 ---
@@ -19,30 +19,30 @@
 | 匹配均值（33k full_x，同 URL/同请求头，3 轮 × 33,303 = 99,909 样本，干净窗 R1） | **106.85 µs**（区间 99.4–107.5） | **347.59 µs**（331.9–354.4） | c4 101.50 µs；arch2 `c438074` **97.52 µs**；合并后短窗 90.1–90.6 µs | 旧基线约为官方 **3.25×**；c4 **0.950×**、arch2 **0.913×**；合并后短窗约 **0.89×**（单窗/单次，不是稳定常数） |
 | p50 / p95 / p99 | **65.3 / 323.3 / 未采集 µs** | 305.9 / 646.2 / 未采集 | c4 70.5 / 258.9；arch2 71.2 / 252.7 | c4 p50 1.08×、p95 0.80×；arch2 p50 1.09×、p95 0.78×；尾部已优于官方，中位略高 |
 | 裸 GET（bare 33k）均值 | **89.30 µs**（p50 51.65） | **116.91 µs**（1.31×） | c4 57.42 µs；arch2 56.55 µs（**≈0.63×**） | 空条件基线仅示意；合并后短窗复测见 §3.2 |
-| 装载 + finalize（同语料 11 文件 / 52.4 MB） | 684.9 ms（旧窗 607.2 + 77.8；短窗 1,083.7 + 80.9） | **2,687 ms**（1,011.2 + 1,676.1；抖动 2,396–2,687） | **2,065 ms**（953.2 + 1,111.8） | 相对 base −23%（base 抖动大）；目标 **≤1,800 ms 未达**；F 线未合并 |
-| 引擎内存（3 轮后） | WS **408.3–410.1 MiB** / 私有 441.6–443.5 MiB（独立复验 R1 窗；合并后短窗 clean_ab 实测 WS 404.9–407.1 / 私有 441.9–444.7 MiB；`heap_alloc` 稳定 167.5 MiB） | live heap 232.56 MB（221.8 MiB）；WS 287.3–289.5 MB；268.9 B/规则 | live heap **210.50 MB（200.7 MiB，−9.48%）**；WS 256.5–257.9 MB（−10.1%～−10.7%）；**243.42 B/规则** | 目标 ≤220 B **未达**（eager 回放 265.8 B）；L/D1/E 未落地；与官方口径/进程模型不同，不能简单说谁更省 |
+| 装载 + finalize（同语料 11 文件 / 52.4 MB） | 684.9 ms（旧窗 607.2 + 77.8；短窗 1,083.7 + 80.9） | **2,687 ms**（1,011.2 + 1,676.1；抖动 2,396–2,687） | **2,065 ms**（arch2；953.2 + 1,111.8）→ **F 合入后 1,840.5 ms**（静默 ABBA 均值：919.5 + 921；单跑 1,755–1,926；同窗 `766a3bd` 语义 base 2,116.5，finalize −20.1%） | arch2 相对 base −23%（base 抖动大）；**目标 ≤1,800 ms 未达**；F 已合入、E1 未合、1b-B 待评估 |
+| 引擎内存（3 轮后） | WS **408.3–410.1 MiB** / 私有 441.6–443.5 MiB（独立复验 R1 窗；合并后短窗 clean_ab 实测 WS 404.9–407.1 / 私有 441.9–444.7 MiB；`heap_alloc` 稳定 167.5 MiB） | live heap 232.56 MB（221.8 MiB）；WS 287.3–289.5 MB；268.9 B/规则 | **F 合入后 live heap 211.0 MB（201.3 MiB，−9.27%；arch2 210.50 MB，F +0.5 MB）**；WS 256.5–257.9 MB（arch2；F 独立窗相对同窗 base −10.3%）；**244.02 B/规则**（arch2 243.42 B；F +0.6 B） | 目标 ≤220 B **未达**（eager 回放 265.8 B）；F 已合入、E1 未合、1b-B 待评估；L/D1/E 未落地；与官方口径/进程模型不同，不能简单说谁更省 |
 | 拦截判定（blocked） | 5,559 | 5,560 | 5,560（合并后不变） | 官方项全部覆盖；Rust 仅多 1 条（`translate.googleapis.com/element/log`） |
 | 改写/重定向（R / redirect） | 899 | 901 | 901（合并后不变） | 交集 899；Rust 仅多 2 条（`ssl.p.jwpcdn.com/.../googima.js`） |
-| 稳定性 | 引擎 0 errors；90s 代理 soak 0 errors；**完整 GUI 未运行** | 引擎 0 errors；90s 代理 soak 0 errors；历史长稳见 §5 | 合并后 9 档 33k/5k TSV 与 base **逐字节相同**（SHA-256 全同） | 无同条件 GUI 长稳对照；90s soak 两侧均稳定，不能判泄漏或吞吐优劣 |
+| 稳定性 | 引擎 0 errors；90s 代理 soak 0 errors；**完整 GUI 未运行** | 引擎 0 errors；90s 代理 soak 0 errors；历史长稳见 §5 | 合并后及 F 合入后 9 档 33k/5k TSV 与 base/arch2 **逐字节相同**（SHA-256 全同） | 无同条件 GUI 长稳对照；90s soak 两侧均稳定，不能判泄漏或吞吐优劣 |
 
-**一句话**：在**同一语料、同一 URL、同一请求头（script + cross-site）**下，集成分支把旧基线匹配的 **3.25×** 差距消掉（同窗官方 106.85 µs、旧基线 347.59 µs、c4 101.50 µs、arch2 97.52 µs ≈ **0.91×**；合并后短窗 90.1–90.6 µs vs 官方 101.8 µs ≈ **0.89×**；bare 约 **0.63×**），判定与官方几乎一致（blocked 差 1、改写差 2，均为 Rust 更严）；剩余差距是装载+finalize（2,065 ms vs 684.9 ms，目标 ≤1,800 ms 未达）与每规则内存（243.42 B，目标 ≤220 B 未达）；TLS/HTTP2 指纹、单跳上游代理、规则树结构、单进程形态等方面领先。
+**一句话**：在**同一语料、同一 URL、同一请求头（script + cross-site）**下，集成分支把旧基线匹配的 **3.25×** 差距消掉（同窗官方 106.85 µs、旧基线 347.59 µs、c4 101.50 µs、arch2 97.52 µs ≈ **0.91×**；合并后短窗 90.1–90.6 µs vs 官方 101.8 µs ≈ **0.89×**；bare 约 **0.63×**），判定与官方几乎一致（blocked 差 1、改写差 2，均为 Rust 更严）；剩余差距是装载+finalize（arch2 2,065 ms → F 合入后 1,840.5 ms vs 684.9 ms，目标 ≤1,800 ms 未达）与每规则内存（244.02 B，目标 ≤220 B 未达）；TLS/HTTP2 指纹、单跳上游代理、规则树结构、单进程形态等方面领先。
 
-**口径与边界**：单机、各自单进程；**R1 为独立复验 full_x 正向干净窗**（17:46–17:51，load 23–49，official→base→c1→…→arch2→cand→offcand，3 轮；R1 反向轮 17:51 起被 arch 编译风暴污染、官方 r2 均值 345.10 µs，作废且 ABBA 中止）；**R2（17:58–18:05）的 bare 正/反两轮（17:58–18:01）为 clean 段、被 §3.2(b) 引用**，5k rep1 干净、rep2 后 3 档 18:04:35 起被污染不用；full_x 的双向 ABBA 由合并后短窗 2 轮（18:25–18:29）补足，另有优化器 clean mini（17:38–17:45）与 R1 互证；官方臂 load+finalize 用其 `load_ms`/`finalize_ms`（口径与我方 diag 不同）。**绝对 µs 随窗口漂移**：官方 99.41→106.85（+7.5%）、base 331.9→347.59（+4.7%），故给区间与同窗相对 Δ，不写“稳定常数”；R1 正向顺序（official→base→c1→…；base 先于优化臂）对后跑者不利。优化线逐级对照（base→c1→…→c4）与交叉核对（优化器独立窗：官方 107.49、base 354.43、c4 102.44 → c4/official 0.953×、base/official 3.30×）方向一致。合并后短窗复测（18:25–18:29，2 轮，official/arch2/集成）单独列于 §3.2。两侧 harness 不同（官方源码内嵌 benchmark 壳，Rust 为独立 match-only harness），计时区间均只覆盖匹配（Rust 预建请求、cache-cold 可能偏悲观）；官方完整应用不能无副作用运行（`-start` 会装 CA、写系统代理），故无官方 GUI 内存/长稳对照。**未做逐请求 profile**；优化收益已由 c1–c4 逐级对照定位到各提交，但未按规则归因。
+**口径与边界**：单机、各自单进程；**R1 为独立复验 full_x 正向干净窗**（17:46–17:51，load 23–49，official→base→c1→…→arch2→cand→offcand，3 轮；R1 反向轮 17:51 起被 arch 编译风暴污染、官方 r2 均值 345.10 µs，作废且 ABBA 中止）；**R2（17:58–18:05）的 bare 正/反两轮（17:58–18:01）为 clean 段、被 §3.2(b) 引用**，5k rep1 干净、rep2 后 3 档 18:04:35 起被污染不用；full_x 的双向 ABBA 由合并后短窗 2 轮（18:25–18:29）补足，另有优化器 clean mini（17:38–17:45）与 R1 互证；官方臂 load+finalize 用其 `load_ms`/`finalize_ms`（口径与我方 diag 不同）。**绝对 µs 随窗口漂移**：官方 99.41→106.85（+7.5%）、base 331.9→347.59（+4.7%），故给区间与同窗相对 Δ，不写“稳定常数”；R1 正向顺序（official→base→c1→…；base 先于优化臂）对后跑者不利。优化线逐级对照（base→c1→…→c4）与交叉核对（优化器独立窗：官方 107.49、base 354.43、c4 102.44 → c4/official 0.953×、base/official 3.30×）方向一致。合并后短窗复测（18:25–18:29，2 轮，official/arch2/集成）单独列于 §3.2。两侧 harness 不同（官方源码内嵌 benchmark 壳，Rust 为独立 match-only harness），计时区间均只覆盖匹配（Rust 预建请求、cache-cold 可能偏悲观）；官方完整应用不能无副作用运行（`-start` 会装 CA、写系统代理），故无官方 GUI 内存/长稳对照。**未做逐请求 profile**；优化收益已由 c1–c4 逐级对照定位到各提交，但未按规则归因。**F 合入后**（`opt/arch-f@880eb55`，merge `8f6e8c2`）只改装载/finalize，未重跑匹配 ABBA；其独立静默 ABBA（20:09–20:11，full/bare 各 2 轮/臂，`cargo_procs=0`）用于装载/finalize 与内存（§3.3/§4.1），延迟 p50/mean 同窗无回退；E1 未合、1b-B 待评估。
 
 ---
 
 ## 2. 方法与样本
 
-- **机器**：同一台 Windows x64 开发机（18 逻辑核）；引擎测量含两窗：**独立复验干净窗**（R1：full_x 正向 17:46–17:51，load 23–49；R2：bare 正/反两轮 17:58–18:01 与 5k rep1 属 clean 段；R2 的 full_x 反向轮与 5k rep2 后 3 档受编译风暴污染作废），以及**合并后短窗** 18:25–18:29（official / arch2 / 集成，33k full_x 与 bare 各 2 轮，load 低）。旧窗 12:45–13:05 的数字（102.39 µs 等）仅保留在 §3.1/§7 作历史参照。90s soak 在 12:50–12:53。
+- **机器**：同一台 Windows x64 开发机（18 逻辑核）；引擎测量含三组窗：**独立复验干净窗**（R1：full_x 正向 17:46–17:51，load 23–49；R2：bare 正/反两轮 17:58–18:01 与 5k rep1 属 clean 段；R2 的 full_x 反向轮与 5k rep2 后 3 档受编译风暴污染作废），**合并后短窗** 18:25–18:29（official / arch2 / 集成，33k full_x 与 bare 各 2 轮，load 低），以及 **F 合入后静默 ABBA** 20:09–20:11（F-base `766a3bd` 语义 vs F `880eb55`，full/bare 各 2 轮/臂，`cargo_procs=0`，用于装载/finalize 与内存）。旧窗 12:45–13:05 的数字（102.39 µs 等）仅保留在 §3.1/§7 作历史参照。90s soak 在 12:50–12:53。
 - **语料**：`corpus-app11`，11 个缓存文件，52,430,086 B（manifest sha256 `573a7760…`）；URL 集 33,303 条（5,831,843 B，sha256 `ca1305ce…`）。
 - **规则规模**：官方 stored 867,567（primary 859,000 + exceptions 8,567）；Rust stored 864,775（primary 853,008 + exceptions 11,767）；净差 2,792（0.32%）。Rust `parse_errors=2,389`（占原始行 0.219%；官方不暴露同类计数）。
 - **请求形状（关键）**：最终主对比为 **cross-site 变体**：两侧同发 `GET` + `Referer: https://example.com/` + `Sec-Fetch-Dest: script` + `Sec-Fetch-Site: cross-site` + 同 UA/Accept/Accept-Language；`$script` 与 `$third-party` 同时成立。
   - 官方原探针（no-site）：只有前 5 项、无 `Sec-Fetch-Site`；Go 的 `$third-party` 缺头时判 false，而 Rust 会回退 Referer 判 true ⇒ 两侧第三方语义不同。加 `Sec-Fetch-Site: cross-site` 后官方 blocked 5,501→5,559，与 Rust 5,560 收敛。
   - 裸 GET（Rust 无 Referer/Fetch 头、`req_type=Other`）会使 `$script`/`$third-party` 规则不触发，**不代表真实浏览**，只作空条件基线。
 - **官方侧**：官方 v0.31.2 源码 + 薄壳 `cmd/zenbench`（进程内调用官方 `networkrules`/`filter`/`asset` 生产引擎）；cross-site 变体仅在 bench 副本给探针加 `Sec-Fetch-Site` 后重建（官方源码未改）。
-- **Rust 侧**：diag harness 自 `crates/zen-filter/examples/parity_engine.rs` 复制并改为 S-only + 同头 + match-only 预建请求（**仓库源码零改动**；集成分支用同一份 harness，仅把依赖路径指向集成分支 worktree，源码 hash 不变），3 轮 99,909 样本；各臂（base `e445f3e`、c1–c4、arch2 `c438074`、集成分支 `integration/verified-20261216`）分别构建为独立 diag exe；Rust 臂 `load/finalize` 取 harness 自报。**合并后 9 档 33k/5k TSV 对拍**用同一 diag exe 对 base/arch2/集成各跑一轮（1 轮，非计时目的）。
+- **Rust 侧**：diag harness 自 `crates/zen-filter/examples/parity_engine.rs` 复制并改为 S-only + 同头 + match-only 预建请求（**仓库源码零改动**；集成分支用同一份 harness，仅把依赖路径指向集成分支 worktree，源码 hash 不变），3 轮 99,909 样本；各臂（base `e445f3e`、c1–c4、arch2 `c438074`、集成分支 `integration/verified-20261216`）分别构建为独立 diag exe；Rust 臂 `load/finalize` 取 harness 自报。**合并后及 F 合入后 9 档 33k/5k TSV 对拍**用同一 diag exe 对 base/arch2/集成（F 合入后复跑 `finteg`）各跑一轮（1 轮，非计时目的）。
 - **隔离**：官方臂为进程内引擎（不写配置/证书/系统代理）；Rust 臂 `--headless` + 独立 data/config/ca；系统快照 before/after 除时间外 **0 差异**；未启用系统代理/证书/自启动；未查杀任何既有进程。
-- **未测**：真实浏览器、GUI + WebView2 内存/长稳、HTTPS 热态、87 万真实配置 24h、N（导航）同形重跑；3 条残留的规则级 trace；合并后未重建产品 exe、未重跑 soak/八项验收/真实浏览器整轮；集成分支测试为 5 crates（=整个 workspace）release 跑 1,290 项，未跑 `build.ps1 test --workspace --features zen-filter/real-rules` 包装（等价的 `-p zen-filter --features real-rules` 复跑 209 项）。
+- **未测**：真实浏览器、GUI + WebView2 内存/长稳、HTTPS 热态、87 万真实配置 24h、N（导航）同形重跑；3 条残留的规则级 trace；合并后未重建产品 exe、未重跑 soak/八项验收/真实浏览器整轮；F 合入后未重跑匹配 ABBA/soak/浏览器/产品 exe，仅跑测试（5 crates = 整个 workspace，release 1,293 项）与 9 档 TSV 对拍；集成分支测试未跑 `build.ps1 test --workspace --features zen-filter/real-rules` 包装（等价的 `-p zen-filter --features real-rules` 复跑 209 项）。
 
 ---
 
@@ -87,19 +87,20 @@
 
 - **结论**：集成树与 arch2 同档（full_x 均值低 1.2%、bare 低 1.0%，均在噪声内），相对官方 full_x **≈0.89×**、bare **≈0.63×**；合并未改变优化语义（§4.2：9 档 TSV 与 base/arch2 逐字节相同）。
 - **噪声与漂移**：R1 为正向顺序（official→base→c1→…→arch2→cand；base 先于优化臂），对后跑者不利；R1 反向轮与 R2 的 full_x 反向轮受编译风暴污染作废，ABBA 于 17:51:34 中止；bare 取 R2 clean 段（正/反两轮）；full_x 双向 ABBA 仅合并后短窗 2 轮。官方 full_x 99.41→106.85（+7.5%）、base 331.9→347.59（+4.7%）随窗口漂移；短窗官方 101.82–102.13，与 R1 的 106.85 相差 +4.6%。交叉核对（优化器独立窗）：官方 107.49、base 354.43、c3 104.32、c4 102.44 → c4/official **0.953×**、base/official **3.30×**；bare 官方 94.77、base 119.21、c3 64.01、c4 59.55。**c4/official 0.950–0.953×、base/official 3.25–3.30× 两窗一致**；应写“约 0.9× / 约 3.3×”，不写固定常数。
-- **归因边界**：未做逐请求 profile；收益由 base→c1→c2→c3→c4 逐级对照及 arch2 各提交定位。c1 一项占旧基线降幅约 **81%**（−201.77 µs / 总 −250.07 µs），c3 次之（约 17%）；c2/c4 为小幅 p50 改善；arch 线（arena V2 节点 20→12 B、边 6→2 B、零分配 domain 集、正则 intern、跨列表暂存灌入、A-fix）再降约 −3.9%（101.50→97.52）并显著降内存/装载。
+- **归因边界**：未做逐请求 profile；收益由 base→c1→c2→c3→c4 逐级对照及 arch2 各提交定位。c1 一项占旧基线降幅约 **81%**（−201.77 µs / 总 −250.07 µs），c3 次之（约 17%）；c2/c4 为小幅 p50 改善；arch 线（arena V2 节点 20→12 B、边 6→2 B、零分配 domain 集、正则 intern、跨列表暂存灌入、A-fix）再降约 −3.9%（101.50→97.52）并显著降内存/装载。**F 合入后**：full finalize 1,153→921 ms（−232，−20.1%）、total 2,116.5→1,840.5 ms（−13.0%）；bare finalize 1,076→856 ms（−220，−20.4%）、total 2,018→1,749.5 ms（−13.3%）；延迟无回退（p50 67.30→67.50 µs +0.3% 噪声、mean 93.84→92.18；bare p50 持平、mean −1.7%）。
 - **计时边界**：官方计时只含 `HandleRequest`（`newBenchRequest` 在计时外）；Rust 为 match-only 预建请求（cache-cold 可能偏悲观）。Rust 不报 rps，吞吐按均值折算，仅作量级参照（短窗官方实测 9,698 / 11,058 req/s）。旧窗单次顺序结果（102.39 / 332.56、3.25×）已由 §3.2 的 R1 独立复验干净窗取代，此处不再作为主结论。
 
 ### 3.3 装载与 finalize（同语料）
 
-| 阶段 | 官方（干净窗 R1 / 短窗） | ZEN-RS 旧基线 base | ZEN-RS arch2 / 合并后集成 |
-|---|---:|---:|---:|
-| load | 607.2 ms（旧窗）/ 1,083.7 ms（短窗 r1） | 1,011.2 ms | 953.2 ms / 871–913 ms |
-| finalize | 77.8 ms / 80.9 ms | 1,676.1 ms | 1,111.8 ms / 1,047–1,075 ms |
-| 合计 | 684.9 ms / 1,164.6 ms（短窗 r2 699.8 ms；官方 load 抖动 625–1,084） | **2,687 ms**（抖动 2,396–2,687） | **2,065 ms** / **1,918–1,988 ms**（两轮均值 1,953） |
+| 阶段 | 官方（干净窗 R1 / 短窗） | ZEN-RS 旧基线 base | ZEN-RS arch2 / 合并后集成 | F 合入后（静默 ABBA，20:09–20:11；同窗 F-base `766a3bd` 语义） |
+|---|---:|---:|---:|---:|
+| load | 607.2 ms（旧窗）/ 1,083.7 ms（短窗 r1） | 1,011.2 ms | 953.2 ms / 871–913 ms | full 963.0→**919.5 ms**（−4.5%）；bare 942→**893 ms**（−5.2%） |
+| finalize | 77.8 ms / 80.9 ms | 1,676.1 ms | 1,111.8 ms / 1,047–1,075 ms | full 1,153→**921 ms**（−232 / −20.1%）；bare 1,076→**856 ms**（−220 / −20.4%） |
+| 合计 | 684.9 ms / 1,164.6 ms（短窗 r2 699.8 ms；官方 load 抖动 625–1,084） | **2,687 ms**（抖动 2,396–2,687） | **2,065 ms** / **1,918–1,988 ms**（两轮均值 1,953） | full 2,116.5→**1,840.5 ms**（−276 / −13.0%；单跑 1,755–1,926）；bare 2,018→**1,749.5 ms**（−268.5 / −13.3%） |
 
 - 独立复验另两次记录：counter 运行 base 2,579→arch 2,406 ms（−6.7%）；arch 门禁 2,396→2,222 ms（−7%）；优化器窗 base 2,396 ms。方向一致：**arch 主要压 finalize（1,538–1,676→1,112 ms，约 −30%）**，load 基本持平（约 950–1,013 ms）；总降幅 7–23% 因 base 抖动不稳。
-- **目标 ≤1,800 ms 未达**（arch2 2,065；合并后 1,918–1,988）；F 线未合并，其 1,900 ms 说法未独立复现。finalize 仍约为官方 14×（1,112 vs 80.9 ms；阶段口径不同，仅量级参考），子阶段未拆。
+- **F 合入后 ABBA**：20:09–20:11 静默窗（`cargo_procs=0`，8 次运行 wall 9.9–15.2s）；full/bare 各 2 轮/臂（base→new→new→base）；独立复验（`F_FINAL_RECHECK.md`）与实施报告逐值一致；17:16 原型轮已降级不作证据（D4）。**F 已合入**（`opt/arch-f@880eb55`，merge `8f6e8c2`；finalize −232/−220 ms、total −13.0%/−13.3%；8/8 verdict/TSV 哈希同基线；`zen-rules` 346/0/15 含 `lazy_tree_prune` 3）；**E1 未合**、**1b-B 待评估**。
+- **目标 ≤1,800 ms 未达**（arch2 2,065；合并后 1,918–1,988；F 合入后均值 1,840.5、单跑 1,755–1,926，未稳健 ≤1,800）。finalize 仍约为官方 14×（921 vs 80.9 ms；阶段口径不同，仅量级参考），子阶段未拆。
 
 ---
 
@@ -107,18 +108,19 @@
 
 ### 4.1 引擎内存（同语料同机；独立复验；arch2/A+C1+C2+B 与合并后集成同值）
 
-| 指标 | 旧基线 `e445f3e` | 集成分支（arch2；合并后集成同值） | 目标/判读 |
+| 指标 | 旧基线 `e445f3e` | 集成分支（arch2；F 合入后另列） | 目标/判读 |
 |---|---|---|---|
-| live heap（33k full_x） | 232.56 MB（221.8 MiB） | **210.50 MB（200.7 MiB）** | **−9.48%** |
-| 每规则活堆（live / stored_total） | 268.93 B | **243.42 B** | **≤220 B 未达**（差 23.4 B） |
-| 整进程 WS（3 轮后） | 287.3–289.5 MB | 256.5–257.9 MB（短窗 256.7–261.9 MB） | **−10.1%～−10.7%**；短窗抖动随窗口 |
-| 私有提交（3 轮后） | 297.8–312.2 MB | 257.8–270.3 MB | 同方向下降；抖动随窗口 |
-| bare live / 每规则 | 232.56 MB / 268.9 B | 210.50 MB / 243.4 B | 与 full_x 同 |
+| live heap（33k full_x） | 232.56 MB（221.8 MiB） | arch2 **210.50 MB（200.7 MiB）**；**F 合入后 211.0 MB（201.3 MiB，211,023,791 B）**（+0.5 MB） | arch2 **−9.48%**；F 后 **−9.27%** |
+| 每规则活堆（live / stored_total） | 268.93 B | arch2 **243.42 B**；**F 后 244.02 B**（+0.6 B） | **≤220 B 未达**（差 24.0 B） |
+| 整进程 WS（3 轮后） | 287.3–289.5 MB | 256.5–257.9 MB（arch2；短窗 256.7–261.9 MB；F 独立窗相对同窗 base −10.3%，本机 F 单轮 battery full_x/bare_x 256.9–258.4 MB） | **−10.1%～−10.7%**；短窗/F 窗抖动随窗口 |
+| 私有提交（3 轮后） | 297.8–312.2 MB | 257.8–270.3 MB（arch2；F 独立窗相对同窗 base −12.9%） | 同方向下降；抖动随窗口 |
+| bare live / 每规则 | 232.56 MB / 268.9 B | F 合入后 211.0 MB / 244.0 B（arch2 210.50 MB / 243.4 B） | 与 full_x 同 |
 | eager 回放（3×33k full 后，arch 探针） | — | 219.2 MB / **265.8 B/规则** | 探针参考值，未独立重跑；仍 >220 B |
 | L 探针（lazy） | — | 204.1 MB / 247.4 B | 未落地 |
+| F 内存代价（vs arch2） | — | **+521,572 B（+0.497 MiB；+0.6 B/规则）＝死结构 427,721 B（82.0%）＋叶池 slack 98,264 B（18.8%）− 残差 4,413 B**；谓词盒 freeze 后已释放；无规则对象保留 | lazy freeze 剪枝的设计代价；`shrink_to_fit`/压缩未做 |
 | 官方 v0.31.2（867,567 条） | 装载后 WS 264.9–270.4 MiB / 私有 299.4–305.2；3 轮后 WS **408.3–410.1 MiB** / 私有 441.6–443.5 MiB（独立复验 R1 窗；合并后短窗 clean_ab 实测 WS 404.9–407.1 / 私有 441.9–444.7 MiB）；Go `heap_alloc` 稳定 167.5 MiB | 同左 | 官方 3 轮后上升来自 Go GC 堆目标扩张，非存活对象增长；两侧口径/进程模型不同，不能简单说谁更省 |
 
-**怎么读**：集成分支把 live heap 降 **9.48%**、每规则降至 **243.42 B**、WS 降约 **10%**，但**未达 ≤220 B 目标**（eager 回放 265.8 B 更高）；**F 线未合并、L/D1/E 未落地**。官方 3 轮后 WS/私有仍高于 Rust（约 59%/70%），但 `heap_alloc` 稳定，增长来自 GC 策略而非规则数据量；Go `heap_alloc` 与 Rust `live_heap` 口径不同、采样时刻不同，**不能简单说“Rust 更省”或据此判泄漏**。
+**怎么读**：arch2 把 live heap 降 **9.48%**、每规则降至 **243.42 B**、WS 降约 **10%**；F 合入后 live +0.5 MB（**211.0 MB，−9.27%**）、每规则 **244.02 B**（+0.6 B），**仍未达 ≤220 B 目标**（eager 回放 265.8 B 更高）；F 的 +0.5 MB 来自冻结保留的死结构（427,721 B）+ 叶池 slack（98,264 B），谓词盒已释放、无规则对象保留；**E1 未合、1b-B 待评估、L/D1/E 未落地**。官方 3 轮后 WS/私有仍高于 Rust（约 59%/70%），但 `heap_alloc` 稳定，增长来自 GC 策略而非规则数据量；Go `heap_alloc` 与 Rust `live_heap` 口径不同、采样时刻不同，**不能简单说“Rust 更省”或据此判泄漏**。
 
 ### 4.2 拦截判定一致性（cross-site 同条件）
 
@@ -127,7 +129,7 @@
 - **口径说明**：官方 `R` = `HandleRequest` 返回 `resp==nil` 且 URL 被改；Rust `redirected` = 产生 URL 改写/重定向动作（harness `url_changed` 另含 blocked 行回显原 URL，不用于此比较）。cross-site 下两者已高度对齐。
 - **残留 3 条**：与 `parse_errors=2,389` 的关系未做规则级 trace；同形后决策已基本一致，说明 `parse_errors` 对这组 URL 的阻断/改写结果影响 ≤3 条（或 0），但因果未证。
 - **已作废的旧结论**：裸 GET 下官方独有 15 / Rust 独有 4、官方 R 899 vs Rust 319（632 条 YouTube 改写差）是探针缺 Script/3p 头产生的伪差异（Rust 侧 `$script`/`$third-party` 不成立），不再作为语义差距结论；同形后官方项全部被 Rust 覆盖。
-- **合并后对拍（9 档 33k/5k，集成分支 `integration/verified-20261216` 1 轮）**：9 个形状的 TSV 与 base/arch2 **SHA-256 全同**（33k_full_x `2e488c49…`、bare `210c8583…`、bare_x `b5ef7319…`、5k 6 形 `b153956b…`/`389b7cbd…`/`b93675c1…`/`a59fa059…`）；full_x verdict `dba1a8aa…` / detail `4f8fad0a…`、blocked 5,560、redirected 901、applied 7,430 不变；rules 864,775（853,008 + 11,767）、parse_errors 2,389、dedup 101,198、badfilter 45 不变。合并未改变语义。
+- **合并后及 F 合入后对拍（9 档 33k/5k，集成分支 `integration/verified-20261216` 1 轮）**：9 个形状的 TSV 与 base/arch2 **SHA-256 全同**（33k_full_x `2e488c49…`、bare `210c8583…`、bare_x `b5ef7319…`、5k 6 形 `b153956b…`/`389b7cbd…`/`b93675c1…`/`a59fa059…`）；full_x verdict `dba1a8aa…` / detail `4f8fad0a…`、blocked 5,560、redirected 901、applied 7,430 不变；rules 864,775（853,008 + 11,767）、parse_errors 2,389、dedup 101,198、badfilter 45 不变。合并及 F 合入均未改变语义（F 合入后复跑日志 `final\integration\logs\f_test_all.log`、`finteg_33k_full_x.tsv` 等）。
 
 ### 4.3 规则计数对账（未完成项）
 
@@ -162,7 +164,7 @@
 
 ### 6.2 ZEN-RS 已对齐或领先
 
-- 已对齐（集成分支并入后）：#851 response 闸门、#868 `*` 归 generic、#887 removeparam 预筛、#918 证书 LRU 无泄漏、#797 IIFE、#836/#849 的结构目标（Rust arena 节点 20→12 B / 边 6→2 B，官方 64 B）、#863 非 UTF-8 原编码响应改写（GBK/Shift_JIS/UTF-16/`<meta>` 嗅探，`6f774ef`）、`$~all` 取反拒绝（`5610649`）、extendedcss 同步 + IIFE（`9d71436`）、配置迁移 v0.26.1/v0.27.0 + 默认订阅 URL（`d06ae4d`）、导入配置后按需 `--start`（`c188da3`）、更新基线常量 v0.31.2 / 发布页（`16e7ab2`）、跨表去重与重复工作消除（H1/H2/L1b/L1c/L2a/L3）。
+- 已对齐（集成分支并入后）：#851 response 闸门、#868 `*` 归 generic、#887 removeparam 预筛、#918 证书 LRU 无泄漏、#797 IIFE、#836/#849 的结构目标（Rust arena 节点 20→12 B / 边 6→2 B，官方 64 B）、#863 非 UTF-8 原编码响应改写（GBK/Shift_JIS/UTF-16/`<meta>` 嗅探，`6f774ef`）、`$~all` 取反拒绝（`5610649`）、extendedcss 同步 + IIFE（`9d71436`）、配置迁移 v0.26.1/v0.27.0 + 默认订阅 URL（`d06ae4d`）、导入配置后按需 `--start`（`c188da3`）、更新基线常量 v0.31.2 / 发布页（`16e7ab2`）、跨表去重与重复工作消除（H1/H2/L1b/L1c/L2a/L3）、F 惰性剪枝（`opt/arch-f` `5792212`+`880eb55`，合入 merge `8f6e8c2`；finalize −20%、内存 +0.5 MB 已披露）。
 - 匹配热路径：旧基线 3.25× 差距已消（c1 `$domain` 零分配 + 单遍早退、c2 去掉重复 `matches_url`、c3 候选精确剔除、c4 prefilter 优先、arch2 arena/domain 集/正则 intern/跨表暂存）——见 §3.2。
 - 领先/不同：
   - **TLS + HTTP/2 双层指纹镜像**：官方 #819 只镜像 ClientHello（提交正文明确 h2 指纹仍是 Go 的）；Rust 另做 h2 SETTINGS/窗口/伪头/头序（真机帧级对照官方尚未取得，属未验证领先项）。
@@ -175,20 +177,20 @@
 | 优先级 | 项 | 状态 | 证据/影响 |
 |---|---|---|---|
 | ~~P0（旧基线实测）~~ **已优化** | 真实 Script/第三方请求的匹配热路径 | **已关闭**（旧基线 3.25× → 集成分支 ≈0.89–0.91×） | c1 −58.0%、c3 −29.4%、c4 0.950×、arch2 0.913×、合并后短窗 0.886×；bare ≈0.63×；见 §3.2。未做逐请求 profile |
-| **P0（未达目标）** | 装载/finalize | **部分改善，目标未达** | base 2,687→2,065 ms（−23%，base 抖动 2,396–2,687）；合并后 1,918–1,988 ms；**目标 ≤1,800 ms 未达**；finalize 1,112 ms 仍远高于官方 80.9 ms（口径不同）；F 线未合并 |
-| **P1（内存目标）** | 每规则内存 ≤220 B | **未达** | 268.93→243.42 B（−9.5%）；eager 回放 265.8 B；live 232.56→210.50 MB（−9.48%）、WS −10.1%～−10.7%；L/D1/E 未落地 |
+| **P0（未达目标）** | 装载/finalize | **部分改善，目标未达** | base 2,687→arch2 2,065 ms（−23%）→F 合入后 **1,840.5 ms**（均值，单跑 1,755–1,926；finalize 1,153→921）；合并后 1,918–1,988 ms；**目标 ≤1,800 ms 未达**；finalize 921 ms 仍远高于官方 80.9 ms（口径不同）；F 已合入、E1 未合、1b-B 待评估 |
+| **P1（内存目标）** | 每规则内存 ≤220 B | **未达** | 268.93→arch2 243.42 B→F 244.02 B（+0.6 B）；eager 回放 265.8 B；live 232.56→211.0 MB（−9.27%；arch2 −9.48%）、WS −10.1%～−10.7%；F 已合入（+0.5 MB 死结构/叶 slack）；E1 未合、1b-B 待评估；L/D1/E 未落地 |
 | **P1** | `$domain` / `$method` 每检查分配（旧 G1） | **`$domain` 已处理（c1）；`$method` 未单列验证** | c1 `$domain` 借用零 `format!` + 单遍早退；H1/H2 复用 parsed Url、缩减 TTFB 探针 |
 | **P1（安全）** | zstd 无 8 MiB 窗口上限（旧 G2） | **未跟进** | 官方 #882；恶意小帧可致大内存放大；正常站点无差异 |
 | **P1** | zstd/brotli 解码器不复用（旧 G3） | **未跟进** | 官方 #919；大页面反复解压时分配与 GC；幅度待测 |
 | ~~P1（正确性）~~ **已并入** | 非 UTF-8 页面不改写（旧 G4） | **已并入 `6f774ef`**（parity G1） | 官方 #863；GBK/Shift_JIS/UTF-16/`<meta>` 嗅探；`zenplus_charset_test`、`zenplus_charset_real_test` 通过 |
 | **P2（未并入）** | 受信脚本并集（G3 `trusted-*`）、链式空闲 180s（G4）、列表下载走上游（G6）、PAC `?v=`（G8）、iframe 文档注入（PO-3）、Service Worker 导航（PO-4） | **暂缓/保持** | `trusted-*` 保持拒绝，待用户明确裁决；链式空闲保持 30s（不升 180s）；列表下载走上游未并入、未闭环；`?v=` 未做；iframe/SW 仅有设计/补丁方案、无真机 e2e |
 | **P2（master-only）** | 隧道/WS 半关闭（G7）、Linux `TCP_USER_TIMEOUT`（G8）、嵌套 walk 分配（G9） | 待验证 | 仅官方 master；G7/G9 在 Rust 可能已等价/无此问题，需专项验证后再定 |
-| **P2（功能差）** | DoH/CNAME、按应用路由（代理侧未接入）、脚本库覆盖、自更新、hwkey/12 语言、`$jsonprune` AdGuard 方言、`$cookie` 目标域联动、GAC/F/L/D1/E、H4–H8/L1a | 未做/未闭环 | 不是速度优化；`$jsonprune` 5 条 YouTube + 10 条社交规则未覆盖；`$cookie` 目标域联动缺失；见对齐审计（不随公开仓库发布） |
+| **P2（功能差）** | DoH/CNAME、按应用路由（代理侧未接入）、脚本库覆盖、自更新、hwkey/12 语言、`$jsonprune` AdGuard 方言、`$cookie` 目标域联动、GAC/L/D1/E、H4–H8/L1a（F 已合入；E1 未合、1b-B 待评估） | 未做/未闭环 | 不是速度优化；`$jsonprune` 5 条 YouTube + 10 条社交规则未覆盖；`$cookie` 目标域联动缺失；见对齐审计（不随公开仓库发布） |
 | **P3（取舍）** | `||domain^` exact-domain 索引（G5） | 仍未照搬 | 官方 #835；Rust 既有分析净省约 4.8 MB，可能变慢 |
 | **P3（取舍）** | 证书叶缓存 128 vs 官方 5800（G15） | 未改 | 内存换握手延迟；需 HTTPS 延迟实测 |
 | **未定** | 无 `#` 行早拒等价性（G16）、H4–H8/L1a | 未做/未核对 | 官方 #828；H4–H8、L1a 本轮未做 |
 
-**注意**：旧基线 3.25× 匹配差距已由 c1–c4 + 架构线关闭（单窗相对值）；装载/内存目标未达。G1(`$domain`)/G4 已在集成分支处理，G2/G3 仍未跟进；上述“影响”为源码级推断（官方有、Rust 无），**未做单变量 A/B 归因**，不能把剩余差距全部归给任一项。**已并入与未并入的完整清单**见项目交付包内对齐审计/独立复验报告（不随公开仓库发布）。
+**注意**：旧基线 3.25× 匹配差距已由 c1–c4 + 架构线关闭（单窗相对值）；F 进一步压 finalize（−20%）但装载/内存目标仍未达。G1(`$domain`)/G4 已在集成分支处理，G2/G3 仍未跟进；上述“影响”为源码级推断（官方有、Rust 无），**未做单变量 A/B 归因**，不能把剩余差距全部归给任一项。**已并入与未并入的完整清单**见项目交付包内对齐审计/独立复验报告（不随公开仓库发布）。
 
 ---
 
@@ -200,8 +202,8 @@
 |---|---|---|---|
 | 请求均值（Rust 前 vs 后，同语料） | 552.02 µs | **101.57 µs**（p50 74.70、p95 246.40） | 5.44×；3 轮 199,818 样本；12-12 构建，单实施方；属旧请求形状/旧探针 |
 | 33k full_x 匹配均值（独立复验干净窗 R1） | 旧基线 347.59 µs（`e445f3e`） | **c4 101.50 / arch2 97.52 µs**；合并后短窗 90.35 µs | c1 −58.0%、c3 −29.4%；c4/official 0.950×、arch2 0.913×、短窗 0.886×；bare ≈0.63×；见 §3.2 |
-| 引擎内存（独立复验） | live 232.56 MB / 268.9 B/规则 / WS 289.5 MB | **live 210.50 MB / 243.42 B/规则 / WS −10.1%～−10.7%** | −9.48%；≤220 B 未达；eager 回放 265.8 B；L/D1/E 未落地 |
-| 装载+finalize（独立复验） | base 2,687 ms（抖动 2,396–2,687） | **arch2 2,065 ms；合并后短窗 1,953 ms** | −23%（base 抖动）；目标 ≤1,800 ms 未达；F 未合并 |
+| 引擎内存（独立复验 + F） | live 232.56 MB / 268.9 B/规则 / WS 289.5 MB | **arch2 live 210.50 MB / 243.42 B/规则 → F 211.0 MB / 244.02 B/规则**；WS −10.1%～−10.7% | −9.27%（arch2 −9.48%）；F +0.5 MB（死结构+叶 slack）；≤220 B 未达；eager 回放 265.8 B；E1 未合、1b-B 待评估；L/D1/E 未落地 |
+| 装载+finalize（独立复验 + F） | base 2,687 ms（抖动 2,396–2,687） | **arch2 2,065 ms；合并后短窗 1,953 ms；F 合入后 1,840.5 ms（单跑 1,755–1,926）** | arch2 −23%（base 抖动）；F total −13.0%/finalize −20.1%（静默 ABBA）；目标 ≤1,800 ms 未达；F 已合入、E1 未合、1b-B 待评估 |
 | 合并后 9 档 TSV 对拍 | base / arch2 TSV | **集成分支逐字节相同（9/9 SHA-256 同）** | 33k/5k；规则 864,775、parse_errors 2,389、dedup 101,198 不变 |
 | 对标 Go fork `873a144`（同语料） | 92.46 µs（均值） | 101.57 µs（Rust） | Rust 均值 1.10×（跨分位/不同 profile） |
 | 规则库活堆 | — | **241.07 B/规则** vs Go fork 288.22 B/规则 | Go 高 19.56%；独立复现；仅规则引擎活堆 |
@@ -223,13 +225,13 @@
 ## 8. 已知问题与差距（与对比结论配套）
 
 - **匹配**：旧基线真实脚本路径 3.25× 差距已由优化线关闭（集成分支 ≈0.89–0.91× 官方；bare ≈0.63×）；绝对 µs 随窗口漂移（官方 99.4–107.5），**未做逐请求 profile/规则级归因**。
-- **装载/finalize**：base 2,687→arch2 2,065（−23%，base 抖动 2,396–2,687）；合并后 1,918–1,988 ms；**目标 ≤1,800 ms 未达**；finalize 1,112 ms（官方 80.9 ms，口径不同），子阶段未拆；F 线未合并。
-- **内存**：每规则 243.42 B，**≤220 B 未达**；eager 回放 265.8 B；L/D1/E 未落地、F 未合并。
-- **对齐缺口（未并入）**：受信脚本并集（`trusted-*` 保持拒绝，待用户裁定）、链式空闲 30s（不升 180s）、列表下载走上游（G6 未并入）、PAC `?v=`（G8 仅部分）、iframe/SW（PO-3/PO-4 暂缓）、`$jsonprune` AdGuard 方言、`$cookie` 目标域联动、DoH/CNAME、按应用路由、脚本库覆盖、自更新、hwkey、更多语言、H4–H8/L1a、GAC/F/L/D1/E；`$~all` 拒绝、非 UTF-8 改写、extendedcss、迁移/默认 URL、更新常量、`--start` 与 dup H1/H2/L1b/L1c/L2a/L3 已并入。
+- **装载/finalize**：base 2,687→arch2 2,065（−23%，base 抖动 2,396–2,687）→F 合入后 **1,840.5 ms**（静默 ABBA 均值，单跑 1,755–1,926；finalize 1,153→921 ms，−20.1%）；合并后 1,918–1,988 ms；**目标 ≤1,800 ms 未达**；finalize 921 ms（官方 80.9 ms，口径不同），子阶段未拆；**F 已合入、E1 未合、1b-B 待评估**。
+- **内存**：每规则 arch2 243.42→F 244.02 B，**≤220 B 未达**；live 211.0 MB（arch2 210.50）；eager 回放 265.8 B；F 已合入（+0.5 MB 死结构/叶 slack）；E1 未合、1b-B 待评估；L/D1/E 未落地。
+- **对齐缺口（未并入）**：受信脚本并集（`trusted-*` 保持拒绝，待用户裁定）、链式空闲 30s（不升 180s）、列表下载走上游（G6 未并入）、PAC `?v=`（G8 仅部分）、iframe/SW（PO-3/PO-4 暂缓）、`$jsonprune` AdGuard 方言、`$cookie` 目标域联动、DoH/CNAME、按应用路由、脚本库覆盖、自更新、hwkey、更多语言、E1/1b-B、H4–H8/L1a、GAC/L/D1/E；`$~all` 拒绝、非 UTF-8 改写、extendedcss、迁移/默认 URL、更新常量、`--start`、dup H1/H2/L1b/L1c/L2a/L3 与 F 已并入。
 - **应用级对比缺失**：官方完整 GUI 未运行（CA/系统代理副作用）；90s soak 为 harness/headless 全阻断路径，非 GUI；Rust 应用级 12-13 轮 `PASS-WITH-RISK`（冻结 exe，非当前树），12-16 集成分支未重跑真实浏览器整轮、八项验收、soak 与产品 exe 构建。
 - **87 万真实配置**：24 h 稳态未测；872,968 合成 2 h 有 +6.21 MB/h 未决；HTTPS 热态未测（子进程读不到 CurrentUser 根库，`os error 5`）。
 - **判定残留**：1 blocked + 2 redirect 未做规则级 trace；`parse_errors=2,389` 与残留关系未证；规则计数 2,792 差未逐规则对账。
-- **测量边界**：full_x 主对比取 R1 正向干净窗（反向轮受编译风暴污染作废），bare 取 R2 clean 段（正/反两轮），full_x 双向 ABBA 仅合并后短窗 2 轮；R1 正向顺序对后跑者不利；绝对 µs 窗口漂移约 ±5–8%；短窗复测 2 轮仅 official/arch2/集成；Rust 预建请求 cache-cold；未跑 N 导航同形；官方 load/finalize 来自其 harness 自报，口径不同。
+- **测量边界**：full_x 主对比取 R1 正向干净窗（反向轮受编译风暴污染作废），bare 取 R2 clean 段（正/反两轮），full_x 双向 ABBA 仅合并后短窗 2 轮；R1 正向顺序对后跑者不利；绝对 µs 窗口漂移约 ±5–8%；短窗复测 2 轮仅 official/arch2/集成；Rust 预建请求 cache-cold；未跑 N 导航同形；官方 load/finalize 来自其 harness 自报，口径不同；F 合入后 ABBA 仅 2 轮/臂（静默窗 20:09–20:11，仅装载/finalize/内存；未重跑匹配延迟 ABBA）；E1 未合、1b-B 待评估。
 
 ---
 
@@ -238,20 +240,20 @@
 > 以下每句都带限定，建议原样使用；不要删掉“同语料/单机/官方 v0.31.2/同请求头”。
 
 1. **速度**：在同 33,303 URL、11 文件语料（52.4 MB）、同为 Script 子资源且第三方语义对齐（`Sec-Fetch-Site: cross-site`）的 99,909 次样本上，独立复验干净窗测到：官方 Zen v0.31.2 引擎均值 **106.85 µs**（99.4–107.5）、旧基线 ZEN-RS **347.59 µs（约 3.25×）**；并入引擎优化线 c1–c4 与架构 A/C1/C2/B 后，**c4 101.50 µs（0.950×）、arch2 97.52 µs（0.913×）**，合并后短窗 **90.35 µs vs 官方 101.98 µs（约 0.89×）**；bare 空条件 **56.02 µs vs 官方 89.07 µs（约 0.63×）**。数字是单窗测量、随负载漂移（官方 99.4–107.5），**应写“约 0.9×”，不要当稳定常数**；旧窗 102.39 / 332.56 µs 已由 ABBA 复验取代。
-2. **装载**：同语料下旧基线装载+finalize **2,687 ms**（抖动 2,396–2,687），优化后 **2,065 ms**（合并后短窗 1,953 ms），官方 **684.9 ms**（旧窗）/ 1,164.6 ms（短窗，load 抖动 625–1,084）；目标 ≤1,800 ms 未达；F 线未合并；阶段口径不同，按量级参考。
-3. **内存**：旧基线 live heap 232.56 MB → 集成 **210.50 MB（−9.48%）**、每规则 268.93→**243.42 B**、WS −10.1%～−10.7%；**目标 ≤220 B/规则未达**（eager 回放 265.8 B；L/D1/E 未落地）。官方 3 轮后 WS 408.3–410.1 MiB / 私有 441.6–443.5 MiB（`heap_alloc` 稳定 167.5 MiB，增长是 Go GC 堆目标扩张）；口径/进程模型不同，不能简单说谁更省。
-4. **判定一致性**：同请求头下 blocked 差 **1 条**（官方 5,559 / Rust 5,560，Rust 多拦 `translate.googleapis.com/element/log`）；改写/重定向差 **2 条**（官方 899 / Rust 901，Rust 多改 `jwpcdn` 的 `googima.js`×2）；官方项全部覆盖。合并后 9 档 33k/5k TSV 与 base/arch2 逐字节相同（SHA-256 全同）。
+2. **装载**：同语料下旧基线装载+finalize **2,687 ms**（抖动 2,396–2,687），arch2 **2,065 ms**（合并后短窗 1,953 ms），F 合入后 **1,840.5 ms**（静默 ABBA 均值，单跑 1,755–1,926；finalize −20.1%），官方 **684.9 ms**（旧窗）/ 1,164.6 ms（短窗，load 抖动 625–1,084）；目标 ≤1,800 ms 未达；F 已合入、E1 未合、1b-B 待评估；阶段口径不同，按量级参考。
+3. **内存**：旧基线 live heap 232.56 MB → arch2 **210.50 MB（−9.48%）** → F 合入后 **211.0 MB（−9.27%；+0.5 MB 死结构/叶 slack）**、每规则 268.93→arch2 243.42→**244.02 B**、WS −10.1%～−10.7%；**目标 ≤220 B/规则未达**（eager 回放 265.8 B；E1 未合、1b-B 待评估；L/D1/E 未落地）。官方 3 轮后 WS 408.3–410.1 MiB / 私有 441.6–443.5 MiB（`heap_alloc` 稳定 167.5 MiB，增长是 Go GC 堆目标扩张）；口径/进程模型不同，不能简单说谁更省。
+4. **判定一致性**：同请求头下 blocked 差 **1 条**（官方 5,559 / Rust 5,560，Rust 多拦 `translate.googleapis.com/element/log`）；改写/重定向差 **2 条**（官方 899 / Rust 901，Rust 多改 `jwpcdn` 的 `googima.js`×2）；官方项全部覆盖。合并后及 F 合入后 9 档 33k/5k TSV 与 base/arch2 逐字节相同（SHA-256 全同）。
 5. **稳定性**：引擎 99,909 次匹配两侧 0 errors；90s 代理 soak 官方 219,440 请求（403 拦截页）、Rust 307,216 请求（204 空响应）均 0 errors、无崩溃、干净退出；**响应形态/进程模型不同，不是吞吐优劣对照，90s 不判泄漏；官方完整 GUI 未运行**（soak 为 12-16 旧基线轮，集成分支未重跑）。Rust 历史 3,144 条沙箱 2h 净 +0.078 MB/h（平台），872,968 条 2h +6.21 MB/h 未达判据；真实浏览器 12-13 轮 `PASS-WITH-RISK`（冻结 exe）。
-6. **源码/对齐**：已并入非 UTF-8 改写、`$~all` 拒绝、extendedcss、迁移/默认 URL、更新常量、`--start`、dup H1/H2/L1b/L1c/L2a/L3 与引擎 c1–c4 + 架构线；**未并入**：受信脚本并集（`trusted-*` 保持拒绝，待用户裁定）、链式空闲 30s（不升 180s）、列表下载走上游（G6）、PAC `?v=`（G8 部分）、iframe/SW（PO-3/PO-4 暂缓）；zstd 8 MiB 窗口（旧 G2）、解码器复用（旧 G3）未跟进；DoH/CNAME、按应用路由、脚本库、自更新、hwkey、`$jsonprune`/`$cookie` 等缺口仍在。Rust 领先在 TLS+HTTP2 双层指纹镜像、单跳上游代理、冻结无锁规则树、generic 分桶/removeparam 反查、单进程无 WebView2。
-7. **下一步最值得做**：装载/finalize 与内存距目标仍差（≤1,800 ms、≤220 B/规则）；F/L/D1/E 线未合并；按产品需要补对齐缺口（trusted 脚本并集待用户裁决；iframe/SW、列表下载走上游、`$jsonprune`/`$cookie`、DoH/CNAME 等）；zstd 窗口/解码器复用；G6–G9 先验证再移植。
+6. **源码/对齐**：已并入非 UTF-8 改写、`$~all` 拒绝、extendedcss、迁移/默认 URL、更新常量、`--start`、dup H1/H2/L1b/L1c/L2a/L3 与引擎 c1–c4 + 架构线 + F `opt/arch-f@880eb55`；**E1 未合、1b-B 待评估**；**未并入**：受信脚本并集（`trusted-*` 保持拒绝，待用户裁定）、链式空闲 30s（不升 180s）、列表下载走上游（G6）、PAC `?v=`（G8 部分）、iframe/SW（PO-3/PO-4 暂缓）；zstd 8 MiB 窗口（旧 G2）、解码器复用（旧 G3）未跟进；DoH/CNAME、按应用路由、脚本库、自更新、hwkey、`$jsonprune`/`$cookie` 等缺口仍在。Rust 领先在 TLS+HTTP2 双层指纹镜像、单跳上游代理、冻结无锁规则树、generic 分桶/removeparam 反查、单进程无 WebView2。
+7. **下一步最值得做**：装载/finalize 与内存距目标仍差（≤1,800 ms、≤220 B/规则；F 已合入仅压 finalize）；E1 未合、1b-B 待评估，L/D1/E 未落地；按产品需要补对齐缺口（trusted 脚本并集待用户裁决；iframe/SW、列表下载走上游、`$jsonprune`/`$cookie`、DoH/CNAME 等）；zstd 窗口/解码器复用；G6–G9 先验证再移植。
 
 ---
 
 ## 10. 复现与证据
 
 - 官方源码：`irbis-sh/zen-desktop` v0.31.2 `16cbee0`；官方发布 zip sha256 `22e9b302…`；bench 内嵌 harness `zenbench.exe` sha256 `e3aa8acc…`、cross-site 重建版 `b72348fb…`（仅探针加 `Sec-Fetch-Site`，官方源码逻辑未改）。
-- Rust 侧：集成分支 `integration/verified-20261216`；diag harness 自 `crates/zen-filter/examples/parity_engine.rs` 复制（S-only + 同头 + match-only）；各臂独立构建；场景 A/B 与 match-only 差异见 §3.2。
+- Rust 侧：集成分支 `integration/verified-20261216`（F `opt/arch-f@880eb55` 合入后 = merge `8f6e8c2`；主对比数值为 arch2/合并后窗，F 仅另测装载/finalize 与内存）；diag harness 自 `crates/zen-filter/examples/parity_engine.rs` 复制（S-only + 同头 + match-only）；各臂独立构建；场景 A/B 与 match-only 差异见 §3.2。
 - 本轮原始数据（独立复验干净窗/ABBA 日志、合并后短窗复测、9 档 TSV 对拍与 SHA-256、soak CSV、系统快照 before/after、差异集合与归因提示）保存在项目交付包，不随公开仓库发布。
-- 源码审计：官方 v0.31.2 / master `cda33d2` / fork `873a144` 与 Rust 集成分支的逐文件核对（G1–G16、PO/OF/G 对齐审计与行号证据）；内部审计/复验文档不随公开仓库发布。
+- 源码审计：官方 v0.31.2 / master `cda33d2` / fork `873a144` 与 Rust 集成分支的逐文件核对（G1–G16、PO/OF/G 对齐审计与行号证据）；内部审计/复验文档不随公开仓库发布。F 最终候选证据：`final\verify_opt\F_FINAL_RECHECK.md`（独立终审 PASS）、`final\engine_arch\PHASE2_REPORT.md` §2.4–§2.5；均为内部交付包。
 - 历史数字：项目 `docs/` 中 12-09～12-16 的性能/内存/长稳报告与历史审计台账；本轮不重复其原始日志，只引用已核对的条目与限定。
 - 复现最短路径：同语料同 URL；官方 `zenbench engine -corpus <corpus> -urls <urls> -repeat 3`（`BENCH_PROFILE=full|bare`）；Rust 同头 S-only match-only 3 轮（`DIAG_PROFILE=full|bare`、`ZEN_PARITY_FETCH_SITE=cross-site`、`ZEN_PARITY_LATENCY_LIMIT=33303`）；ABBA 正反交替至少 2 轮，并同窗测官方；不以单次数字或跨窗绝对值下结论。
