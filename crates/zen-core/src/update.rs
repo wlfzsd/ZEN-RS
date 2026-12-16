@@ -28,10 +28,10 @@ pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 /// 自动检查在启动后的延迟：Go 在 goroutine 里立刻查；这里给 10s，避免与代理启动
 /// （同样要联网/握 TLS）抢带宽和 CPU。检查本身在后台任务里，不影响可用性。
 pub const AUTO_CHECK_INITIAL_DELAY_SECS: u64 = 10;
-/// 本移植已对齐的上游 Zen 版本（Go `wails.json` productVersion=0.25.1）。
-pub const UPSTREAM_BASELINE_VERSION: &str = "v0.25.1";
-/// changelog/发布页（设置页"更新日志"链接）。
-pub const CHANGELOG_URL: &str = "https://github.com/ZenPrivacy/zen-desktop/releases";
+/// 本移植已对齐的上游 Zen 版本（Go `wails.json` productVersion=0.31.2，release `16cbee0`；master `cda33d2` 同）。
+pub const UPSTREAM_BASELINE_VERSION: &str = "v0.31.2";
+/// changelog/发布页（设置页"更新日志"链接；本项目发布页 `wlfzsd/ZEN-RS`，官方上游为 `irbis-sh/zen-desktop`）。
+pub const CHANGELOG_URL: &str = "https://github.com/wlfzsd/ZEN-RS/releases";
 
 /// 构建期禁用自更新（Go 用 ldflags 注入 `NoSelfUpdate="true"`，`selfupdate.go:24`）。
 ///
