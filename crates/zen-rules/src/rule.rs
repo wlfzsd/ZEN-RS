@@ -1292,6 +1292,27 @@ impl Rule {
         !self.actions().is_empty()
     }
 
+    /// 2026-12-17 响应路径优化：除 `$cookie` / `$redirect`（响应侧 no-op）外，是否还有
+    /// 其它响应动作。无 `Set-Cookie` 时纯 cookie 规则不可能改写响应（`Cookie::modify_res`
+    /// 在合法 Set-Cookie 行为空时直接返回 false），响应候选可跳过恒评面里的纯 cookie 项。
+    pub fn has_non_cookie_res_action(&self) -> bool {
+        self.actions()
+            .iter()
+            .any(|action| !matches!(action, Action::Cookie(_) | Action::Redirect(_)))
+    }
+
+    /// 2026-12-17 响应路径优化（P1）：规则只有唯一动作且为 `$cookie` 时返回该动作，
+    /// 供 `finish_modify_res` 走批量改写快路径；多动作/其它动作规则仍走原逐条路径。
+    pub(crate) fn pure_cookie_action(&self) -> Option<&crate::modifier::Cookie> {
+        let actions = self.actions();
+        if actions.len() == 1 {
+            if let Action::Cookie(cookie) = &actions[0] {
+                return Some(cookie);
+            }
+        }
+        None
+    }
+
     /// 2026-12-13（YT 广告线）：本规则是否会改写**响应正文**。
     ///
     /// 只有四类动作算：`$jsonprune`（JSON 正文）、`$replace`（正文文本）、

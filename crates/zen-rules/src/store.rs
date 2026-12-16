@@ -330,6 +330,13 @@ pub trait PatternedRule: Clone + Eq + std::hash::Hash + Send + Sync + 'static {
         false
     }
 
+    /// 2026-12-17 响应路径优化：规则在响应侧是否还有 `$cookie` 以外的有效动作
+    /// （`$redirect` 在 `modify_res` 里是 no-op，不算）。默认 false＝保持旧行为
+    /// （不参与「无 Set-Cookie 响应跳过纯 cookie」的剪枝）。
+    fn has_non_cookie_res_action(&self) -> bool {
+        false
+    }
+
     /// 该规则的正则是否走 fancy-regex 兜底（仅诊断用，默认 false）。
     fn is_fancy_regex(&self) -> bool {
         false
@@ -422,6 +429,10 @@ impl PatternedRule for RuleHandle {
         Rule::actions(self)
             .iter()
             .any(|action| matches!(action, crate::modifier::Action::Cookie(_)))
+    }
+
+    fn has_non_cookie_res_action(&self) -> bool {
+        Rule::has_non_cookie_res_action(self)
     }
 
     fn matches_url(&self, url: &str) -> bool {
@@ -1126,6 +1137,7 @@ impl<T: PatternedRule> RuleStore<T> {
         let mut cookie_by_name: std::collections::HashMap<Box<str>, Vec<u32>> =
             std::collections::HashMap::new();
         let mut cookie_any: Vec<u32> = Vec::new();
+        let mut cookie_any_resp_non_cookie: Vec<u32> = Vec::new();
         let mut cookie_indexed: usize = 0;
         let mut cookie_over_limit = false;
         let mut always_rest: Vec<u32> = Vec::with_capacity(generic_always.len());
@@ -1149,6 +1161,9 @@ impl<T: PatternedRule> RuleStore<T> {
                 }
             } else if cookie_index_enabled && generic[idx as usize].has_cookie_action() {
                 cookie_any.push(idx);
+                if generic[idx as usize].has_non_cookie_res_action() {
+                    cookie_any_resp_non_cookie.push(idx);
+                }
             } else {
                 always_rest.push(idx);
             }
@@ -1158,6 +1173,7 @@ impl<T: PatternedRule> RuleStore<T> {
             // 已建好的 removeparam_by_param 保留，仅重建扫描面。
             cookie_by_name.clear();
             cookie_any.clear();
+            cookie_any_resp_non_cookie.clear();
             cookie_indexed = 0;
             always_rest.clear();
             for &idx in generic_always.iter() {
@@ -1184,6 +1200,7 @@ impl<T: PatternedRule> RuleStore<T> {
                 .map(|(k, v)| (k, v.into_boxed_slice()))
                 .collect(),
             cookie_any: cookie_any.into_boxed_slice(),
+            cookie_any_resp_non_cookie: cookie_any_resp_non_cookie.into_boxed_slice(),
             cookie_indexed,
             generic_by_suffix,
             generic_by_tld,
@@ -1250,6 +1267,9 @@ pub struct FrozenRuleStore<T: PatternedRule> {
     /// 2026-12-16：不可精确索引的 `$cookie` 规则（generic/regexp/混合动作/带查询修饰符）
     /// 恒评面；原在 `generic_always_rest` 中。
     cookie_any: Box<[u32]>,
+    /// 2026-12-17 响应路径优化：`cookie_any` 中除 `$cookie`/`$redirect` 外仍有其它响应
+    /// 动作的规则（混合动作）。无 `Set-Cookie` 时纯 cookie 规则必为 no-op，只恒评本批。
+    cookie_any_resp_non_cookie: Box<[u32]>,
     /// 2026-12-16：已进 `cookie_by_name` 的规则数（回退/关闭时为 0）。
     cookie_indexed: usize,
     /// `$domain=foo.com` 桶：键为域名原文（小写）。
@@ -1435,6 +1455,57 @@ impl<T: PatternedRule> FrozenRuleStore<T> {
     where
         F: Fn(&T) -> bool,
     {
+        self.get_filtered_hosts_inner(url, doc_host, prefilter, extra, true, true)
+    }
+
+    /// 2026-12-17 响应路径优化：响应侧（`modify_res_frozen`）专用候选查询。
+    ///
+    /// 返回的是 [`Self::get_filtered_hosts_with_extra`] 的**子集**（顺序保持），不是
+    /// 完全相同的集合；仅跳过对响应不可能生效的候选（均由 prefilter 复核兜底，剪枝
+    /// 只减多取）：
+    /// - `removeparam_by_param` 桶只含「match-all＋无动作修饰符＋查询修饰符全为 Exact
+    ///   removeparam」的规则（`removeparam_index_keys` 的判据）；`modify_res` 不看查询、
+    ///   且 `may_modify_res()` 为 false ⇒ 即便进候选也会被 prefilter 拒绝。响应侧跳过
+    ///   query 分段扫描。
+    /// - `res_has_set_cookie == false` 时跳过 `cookie_any` 里的纯 cookie 规则（`actions`
+    ///   为空或仅 `Cookie`/`Redirect`）：`Cookie::modify_res` 在无合法 `Set-Cookie` 行时
+    ///   直接返回 false、`Redirect` 响应侧 no-op；因此**无 Set-Cookie 响应下本函数不会
+    ///   返回这些纯 cookie 规则**（结果集比全量查询少它们）；唯一调用方
+    ///   `finish_modify_res` 的响应语义不受影响（prefilter 的 `may_modify_res` 也未放宽）。
+    ///   混合动作规则（`cookie_any_resp_non_cookie`）仍进候选。
+    pub fn get_filtered_hosts_response<F>(
+        &self,
+        url: &str,
+        doc_host: Option<&str>,
+        prefilter: F,
+        extra: &[u32],
+        res_has_set_cookie: bool,
+    ) -> Vec<T>
+    where
+        F: Fn(&T) -> bool,
+    {
+        self.get_filtered_hosts_inner(
+            url,
+            doc_host,
+            prefilter,
+            extra,
+            false,
+            res_has_set_cookie,
+        )
+    }
+
+    fn get_filtered_hosts_inner<F>(
+        &self,
+        url: &str,
+        doc_host: Option<&str>,
+        prefilter: F,
+        extra: &[u32],
+        include_query_candidates: bool,
+        include_all_cookie_any: bool,
+    ) -> Vec<T>
+    where
+        F: Fn(&T) -> bool,
+    {
         let Some(host) = doc_host else {
             return self.get_filtered(url, prefilter);
         };
@@ -1444,12 +1515,16 @@ impl<T: PatternedRule> FrozenRuleStore<T> {
         let __seg_t0 = std::time::Instant::now();
         let host = host.to_ascii_lowercase();
         let mut cand: Vec<u32> =
-            Vec::with_capacity(self.generic_always.len() + extra.len() + 64);
+            Vec::with_capacity(self.generic_always_rest.len() + extra.len() + 64);
         cand.extend_from_slice(&self.generic_always_rest);
         // 2026-12-16 `$cookie`：恒评面（generic/regexp/混合/带查询修饰符的 cookie 规则）＋
         // 名字反查命中的精确 cookie 规则。二者与 `generic_always_rest` 的并集＝旧扫描面。
         if !self.cookie_any.is_empty() {
-            cand.extend_from_slice(&self.cookie_any);
+            if include_all_cookie_any {
+                cand.extend_from_slice(&self.cookie_any);
+            } else if !self.cookie_any_resp_non_cookie.is_empty() {
+                cand.extend_from_slice(&self.cookie_any_resp_non_cookie);
+            }
         }
         if !extra.is_empty() {
             cand.extend_from_slice(extra);
@@ -1459,7 +1534,7 @@ impl<T: PatternedRule> FrozenRuleStore<T> {
         // （Go `actionindex.go` 的 `collectRemoveparamCandidates` 同构）。超集安全：这些规则
         // 若要改动本请求，必然存在某个 query 段的名字部分（首个 `=` 之前）等于参数名，
         // 故漏取不可能；多取（如 URL 里 `#fragment` 含 `&`）由 prefilter 复核，结果集不变。
-        if !self.removeparam_by_param.is_empty() {
+        if include_query_candidates && !self.removeparam_by_param.is_empty() {
             if let Some((_, raw_query)) = url.split_once('?') {
                 if !raw_query.is_empty() {
                     for segment in raw_query.split('&') {
