@@ -149,7 +149,13 @@ impl BuildState {
             .map(|v| v == "0")
             .unwrap_or(false);
         Self {
-            primary: RuleStore::new(),
+            // 1b-B（2026-12-16）：暂存区启用时主存储走 flat（树延迟到 freeze/ensure_tree
+            // 一次建）；legacy 旧口径（`ZEN_CROSS_LIST_DEDUP=0`）逐位不变。
+            primary: if legacy {
+                RuleStore::new()
+            } else {
+                RuleStore::new_flat()
+            },
             exceptions: RuleStore::new(),
             badfilter_rules: Vec::new(),
             arena: Arc::new(TextArena::new()),
@@ -1229,6 +1235,8 @@ impl NetworkRules {
         // 会被误判为无需缓冲。生产链只在 finalize 之后读（走 `snapshot()` 分支），
         // 不受这一步影响；去重计数照旧累加（与 `rule_views` 完全一致）。
         build.publish_primary_staged();
+        // 1b-B（2026-12-16）：flat 装载态在响应判定读 `primary` 前物化树（候选集同冻结态）。
+        build.primary.ensure_tree();
         let url = req.url_without_port();
         let ctx = ReqCtx::new(req);
         let disabled = build.has_disable.then_some(&build.disable);
@@ -1243,7 +1251,10 @@ impl NetworkRules {
     }
 
     /// 装载期请求判定：与旧实现逐条相同，读 builder（持锁）。
-    fn modify_req_building(build: &BuildState, req: &mut ReqInfo) -> ApplyReqResult {
+    fn modify_req_building(build: &mut BuildState, req: &mut ReqInfo) -> ApplyReqResult {
+        // 1b-B（2026-12-16）：flat 装载态在首次请求判定前把树按当前幸存者物化
+        // （调用点已 publish；物化后走 F 同一查询/保留逻辑，语义等价）。
+        build.primary.ensure_tree();
         let url = req.url_without_port();
         let ctx = ReqCtx::new(req);
         let disabled = build.has_disable.then_some(&build.disable);
@@ -1516,10 +1527,12 @@ impl NetworkRules {
 
     /// 装载期响应判定：与旧实现逐条相同，读 builder（持锁）。
     fn modify_res_building(
-        build: &BuildState,
+        build: &mut BuildState,
         req: &ReqInfo,
         res: &mut ResInfo,
     ) -> zen_core::Result<Vec<RuleHandle>> {
+        // 1b-B（2026-12-16）：flat 装载态首次响应判定前物化树（调用点已 publish）。
+        build.primary.ensure_tree();
         let url = req.url_without_port();
         let ctx = ReqCtx::new(req);
         let disabled = build.has_disable.then_some(&build.disable);

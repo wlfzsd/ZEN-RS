@@ -599,6 +599,11 @@ pub struct RuleStore<T: PatternedRule> {
     /// 故 `len`/`collect_all`/`rule_views`/`insert` 所见与旧实现逐位一致；
     /// freeze 前的读取路径（`get_filtered`/`store_stats`）按同一谓词过滤/提前剪枝。
     tree_keep: Vec<Box<dyn Fn(&T) -> bool + Send + Sync>>,
+    /// 1b-B（2026-12-16）：装载期"扁平"模式——跨列表暂存区启用时树不在插入期建，
+    /// `insert*` 只入 `all`/`generic`/`regexp`；badfilter/coverage 的删除在列表上做完，
+    /// 幸存者由 `freeze()`/`ensure_tree()` 按装载序一次建树（省掉被删规则的树插入与
+    /// 逐叶过滤）。`flat=false` 后一切走 F 延迟剪枝原路径。
+    flat: bool,
 }
 
 /// B/F 诊断计数：`rebuild_seen` 被触发的次数（`ZEN_SEEN_PROFILE=1` 时随 freeze 打印）。
@@ -649,7 +654,15 @@ impl<T: PatternedRule> RuleStore<T> {
             duplicates: 0,
             seen_stale: false,
             tree_keep: Vec::new(),
+            flat: false,
         }
+    }
+
+    /// 1b-B（2026-12-16）：装载期扁平模式（不随插入建树；freeze/ensure_tree 一次物化）。
+    pub(crate) fn new_flat() -> Self {
+        let mut store = Self::new();
+        store.flat = true;
+        store
     }
 
     /// Go: `ruleStore.Insert`（rulestore.go:30）：空模式进 generic，`/…/` 进 regexp，
@@ -688,6 +701,10 @@ impl<T: PatternedRule> RuleStore<T> {
             self.regexp.push(RegexSlot { literal, item });
             return Ok(());
         }
+        if self.flat {
+            // 1b-B（2026-12-16）：flat 态不建树；规则已入 `all`，树由 freeze/ensure_tree 重建。
+            return Ok(());
+        }
         // W1 编译修正：`item.pattern()` 借用了 `item`，树插入又要移动它；沿用本函数
         // 上游注释里的口径——`T: Clone` 只加一次 `Arc` 引用计数，不分配字符串。
         let pattern = item.pattern();
@@ -721,6 +738,12 @@ impl<T: PatternedRule> RuleStore<T> {
             self.regexp.push(RegexSlot { literal, item });
             return;
         }
+        if self.flat {
+            // 1b-B（2026-12-16）：暂存区灌入期不建树；`all`/`generic`/`regexp`/`seen_stale`
+            // 落点与旧路径一致（树由 freeze/ensure_tree 按 `all` 重建）。
+            self.seen_stale = true;
+            return;
+        }
         let pattern = item.pattern();
         self.tree.insert(pattern, item.clone());
         self.seen_stale = true;
@@ -749,6 +772,12 @@ impl<T: PatternedRule> RuleStore<T> {
     where
         F: Fn(&T) -> bool,
     {
+        // 1b-B（2026-12-16）：flat 态树未物化；调用方必须先 `ensure_tree()`（装载期读入口
+        // 已接好），否则早失败而非静默漏掉树规则。
+        assert!(
+            !self.flat,
+            "RuleStore::get_filtered called while flat (tree deferred): call ensure_tree() first"
+        );
         // 装载期的临时读取路径（与冻结态同一套判定顺序；这里直接复用只读实现思路）。
         // 热路径在冻结态上，这里是装载期/测试用；拷贝一次切片引用即可。
         let mut out: Vec<T> = Vec::new();
@@ -798,6 +827,16 @@ impl<T: PatternedRule> RuleStore<T> {
 
     /// 保留满足条件的规则，返回被移除的条数（badfilter 与覆盖去重共用）。
     pub fn retain<F: Fn(&T) -> bool>(&mut self, keep: F) -> usize {
+        if self.flat {
+            // 1b-B（2026-12-16）：flat 态树不含被删项也无待剪枝；树将由幸存 `all` 重建，
+            // 移除数 = `all` 减少量（与 F 的 retain_by_identity 口径一致）。
+            let before = self.all.len();
+            self.generic.retain(|item| keep(item));
+            self.regexp.retain(|slot| keep(&slot.item));
+            self.all.retain(|item| keep(item));
+            self.seen.retain(|item| keep(item));
+            return before - self.all.len();
+        }
         let mut removed = self.tree.prune_values(|item| !keep(item));
         let before = self.generic.len();
         self.generic.retain(|item| keep(item));
@@ -841,6 +880,11 @@ impl<T: PatternedRule> RuleStore<T> {
         self.regexp.retain(|slot| keep(identity(&slot.item)));
         debug_assert!(before >= self.regexp.len());
         self.seen.retain(|item| keep(identity(item)));
+        if self.flat {
+            // 1b-B（2026-12-16）：flat 态树尚未物化（或已物化则不会回 flat）；幸存者留在
+            // `all`，由 freeze/ensure_tree 按装载序重建，无需 `tree_keep` 谓词。
+            return removed;
+        }
         // 谓词按元素身份判：`identity` + `keep` 都只依赖值本身，跨集合一致。
         self.tree_keep
             .push(Box::new(move |item: &T| keep(identity(item))));
@@ -851,6 +895,11 @@ impl<T: PatternedRule> RuleStore<T> {
     /// 精确结构计数时调用；请求热路径不经过）。执行后 `tree_keep` 清空，`freeze()`
     /// 走普通路径；之后若再有 `retain_by_identity` 会重新记谓词。
     pub fn flush_pending_tree_prune(&mut self) {
+        if self.flat {
+            // 1b-B：flat 态无待剪枝（树由当前幸存 `all` 重建即等价于精确结构）。
+            self.ensure_tree();
+            return;
+        }
         if self.tree_keep.is_empty() {
             return;
         }
@@ -862,6 +911,13 @@ impl<T: PatternedRule> RuleStore<T> {
 
     /// Go: `ruleStore.Compact`（rulestore.go:96）：树收缩 + 列表收缩。
     pub fn compact(&mut self) {
+        if self.flat {
+            // 1b-B：树未物化，只收缩列表（树在 freeze 建完后摊平释放，不单独 compact）。
+            self.generic.shrink_to_fit();
+            self.regexp.shrink_to_fit();
+            self.all.shrink_to_fit();
+            return;
+        }
         self.tree.compact();
         self.generic.shrink_to_fit();
         self.regexp.shrink_to_fit();
@@ -895,11 +951,44 @@ impl<T: PatternedRule> RuleStore<T> {
 
     /// 前缀树结构统计（诊断用：判断树 vs 规则对象的内存构成）。
     pub fn tree_stats(&self) -> TreeStats {
+        assert!(
+            !self.flat,
+            "RuleStore::tree_stats called while flat (tree deferred): call ensure_tree()/flush_pending_tree_prune() first"
+        );
         self.tree.mem_stats()
     }
 
+    /// 1b-B（2026-12-16）：把 flat 装载态的树按当前幸存 `all` 一次物化（装载序）。
+    ///
+    /// 语义 = F 的"先建全树、再按 `tree_keep` 延迟到 freeze 过滤"的最终叶值集合：
+    /// - 只插非空、非 `/…/` 模式（与 `insert*` 落点一致；generic/regexp 不进树）；
+    /// - `all` 只含幸存者且保持装载序，故叶值多重集/顺序与 F 过滤后相同；
+    /// - 物化后 `flat=false`、`tree_keep` 为空，后续 `retain_by_identity`/`freeze`/
+    ///   `get_filtered` 全走 F 原路径（冻结前读一次物化，行为等价）。
+    ///
+    /// 不在物化时 `tree.compact()`：树随即由 `freeze()` 摊平释放，省一次全树收缩；
+    /// 峰值是否受影响见 `engine-arch` 峰值探针记录（如峰值升则在 `freeze()` 前加）。
+    pub(crate) fn ensure_tree(&mut self) {
+        if !self.flat {
+            return;
+        }
+        let mut tree = TreeBuilder::<T>::new();
+        for item in self.all.iter() {
+            let pattern = item.pattern();
+            if pattern.is_empty() || crate::parse::is_regexp_pattern(pattern) {
+                continue;
+            }
+            tree.insert(pattern, item.clone());
+        }
+        self.tree = tree;
+        self.flat = false;
+    }
+
     /// 冻结成只读存储（零拷贝：树直接移动，列表转 `Box<[T]>`；`seen` 丢弃）。
-    pub fn freeze(self) -> FrozenRuleStore<T> {
+    pub fn freeze(mut self) -> FrozenRuleStore<T> {
+        // 1b-B（2026-12-16）：flat 装载态在冻结前物化一次树（按当前幸存 `all`）；
+        // 此后 `flat=false`、`tree_keep` 空 → 走普通 `tree.freeze()`（无逐叶谓词）。
+        self.ensure_tree();
         let RuleStore {
             tree,
             generic,
@@ -909,6 +998,7 @@ impl<T: PatternedRule> RuleStore<T> {
             duplicates,
             seen_stale: _seen_stale,
             tree_keep,
+            flat: _flat,
         } = self;
         if std::env::var_os("ZEN_SEEN_PROFILE").is_some() {
             eprintln!(
