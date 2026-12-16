@@ -51,6 +51,8 @@ use parking_lot::RwLock;
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use zen_core::constants::LOCAL_ENDPOINT_HOST;
 use zen_core::exemption::Exemption;
 use zen_core::types::ResInfo;
@@ -247,6 +249,166 @@ struct InjectorState {
     unknown_scriptlet_rules: usize,
     /// 未知 scriptlet 名字（去重、按名字排序；用于日志与诊断）。
     unknown_scriptlet_names: BTreeSet<String>,
+    /// 通用 cosmetic 选择器预生成 CSS（懒构建；任何 cosmetic 规则变更后重置）。
+    /// `None` 表示通用部分超过 [`CSS_CACHE_MAX_BYTES`]，不缓存（退回零克隆按需生成）。
+    cosmetic_generic_css: OnceLock<Option<GenericCosmeticCssCache>>,
+    /// 测试诊断：generic CSS 缓存命中 / 主机特定例外导致回退 / 未请求 generic 的次数。
+    cosmetic_cache_hits: AtomicU64,
+    /// 诊断：命中主机特定例外、但例外只删特定条目（未动 generic）仍复用缓存的次数。
+    cosmetic_cache_specific_exc_hits: AtomicU64,
+    cosmetic_cache_host_exc_fallbacks: AtomicU64,
+    cosmetic_cache_bypass_no_generic: AtomicU64,
+}
+
+/// 通用 cosmetic 选择器（`##selector` 无主机前缀）的预生成 CSS。
+///
+/// 这些选择器对几乎所有主机都一样（12 列表实测 28,498 条、约 452 KB），每次页面注入
+/// 重新克隆 + 拼 100 条一批代价 ~1.2 ms + ~0.3 ms。这里按 [`generate_batched_css`]
+/// 完全相同的变换预生成：
+///
+/// * `style_prefix`：generic 里 `:style(...)` 条目按原顺序拼出的声明块；
+/// * `complete_plain`：前 `floor(plain/100)*100` 条普通选择器的完整批次；
+/// * `tail_plain`：余下 `<100` 条普通选择器（逗号连接、不带规则后缀）——
+///   它们必须与主机的特定选择器合并成同一批，才与旧输出逐字节一致。
+///
+/// 仅当没有主机特定例外命中（`MatchedRefs::host_exceptions_matched == false`）时使用；
+/// 有主机例外时回退到全量零克隆生成，保证例外排除语义不变。
+#[derive(Debug, Default)]
+struct GenericCosmeticCssCache {
+    style_prefix: String,
+    complete_plain: String,
+    tail_plain: String,
+    plain_len: usize,
+    /// 缓存覆盖的 generic 有效选择器条数（已扣除 generic 例外）。
+    count: usize,
+    /// generic 有效条目（已扣 generic 例外）的 FNV-1a 哈希（升序）。
+    /// 用于 O(log n) 判断“主机特定例外是否删掉了某条 generic”。
+    /// 哈希碰撞只会让判断保守地走回退路径（结果仍由完整引用生成），不影响语义。
+    generic_hashes: Vec<u64>,
+}
+
+/// 单个 `InjectorState` 的通用 CSS 缓存字节预算（超出则不建缓存，退回零克隆生成）。
+///
+/// 预算口径：`style_prefix + complete_plain + tail_plain + generic_hashes` 的字节数
+/// （另加 ~64 B 结构体固定开销）；当前 12 列表实测 28,498 条 generic 约 0.72 MiB，
+/// 4 MiB 留约 5.5× 余量，同时把极端列表的缓存常驻上限钉在单状态 ≤ 4 MiB。
+/// 缓存挂在 `InjectorState`（每个 `CosmeticInjector` 一份）；正常只有一个活动状态，
+/// 若同时持有 N 个实例则最坏为 N × 4 MiB，外加各自索引与规则本体。
+const CSS_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+impl GenericCosmeticCssCache {
+    fn build(generic: &[&str]) -> Self {
+        const BATCH_SIZE: usize = 100;
+        const SUFFIX: &str = "{display:none!important;}";
+        let mut style_prefix = String::new();
+        let mut plain: Vec<&str> = Vec::with_capacity(generic.len());
+        for entry in generic {
+            match decode_style_entry(entry) {
+                Some((base, decls)) => {
+                    style_prefix.push_str(base);
+                    style_prefix.push('{');
+                    style_prefix.push_str(decls);
+                    style_prefix.push('}');
+                }
+                None => plain.push(entry),
+            }
+        }
+        let full = plain.len() / BATCH_SIZE * BATCH_SIZE;
+        let mut complete_plain = String::new();
+        for chunk in plain[..full].chunks(BATCH_SIZE) {
+            complete_plain.push_str(&chunk.join(","));
+            complete_plain.push_str(SUFFIX);
+        }
+        let tail_plain = plain[full..].join(",");
+        let mut generic_hashes: Vec<u64> = generic.iter().map(|s| fnv64_str(s)).collect();
+        generic_hashes.sort_unstable();
+        Self {
+            style_prefix,
+            complete_plain,
+            tail_plain,
+            plain_len: plain.len(),
+            count: generic.len(),
+            generic_hashes,
+        }
+    }
+
+    /// 主机例外 `entry` 是否删掉了某条 generic 有效条目。
+    fn removes_generic(&self, entry: &str) -> bool {
+        self.generic_hashes
+            .binary_search(&fnv64_str(entry))
+            .is_ok()
+    }
+
+    /// 缓存载荷估算字节（容量口径见 [`CSS_CACHE_MAX_BYTES`]）。
+    fn estimated_bytes(&self) -> usize {
+        self.style_prefix.len()
+            + self.complete_plain.len()
+            + self.tail_plain.len()
+            + self.generic_hashes.len() * std::mem::size_of::<u64>()
+            + 64
+    }
+
+    /// 拼出「缓存 generic + 主机特定选择器」的 CSS；与
+    /// `generate_batched_css(&[generic..., specific...])` 逐字节一致。
+    fn append_specific(&self, specific: &[&str]) -> String {
+        const BATCH_SIZE: usize = 100;
+        const SUFFIX: &str = "{display:none!important;}";
+        let cap = self.style_prefix.len()
+            + self.complete_plain.len()
+            + self.tail_plain.len()
+            + specific.iter().map(|s| s.len() + 26).sum::<usize>()
+            + 64;
+        let mut out = String::with_capacity(cap);
+        out.push_str(&self.style_prefix);
+        let mut specific_plain: Vec<&str> = Vec::new();
+        for entry in specific {
+            match decode_style_entry(entry) {
+                Some((base, decls)) => {
+                    out.push_str(base);
+                    out.push('{');
+                    out.push_str(decls);
+                    out.push('}');
+                }
+                None => specific_plain.push(entry),
+            }
+        }
+        out.push_str(&self.complete_plain);
+        let rem = self.plain_len % BATCH_SIZE;
+        let mut rest: &[&str] = &specific_plain;
+        if rem > 0 {
+            out.push_str(&self.tail_plain);
+            if rest.is_empty() {
+                out.push_str(SUFFIX);
+            } else {
+                out.push(',');
+                let take = (BATCH_SIZE - rem).min(rest.len());
+                out.push_str(&rest[..take].join(","));
+                out.push_str(SUFFIX);
+                rest = &rest[take..];
+            }
+        }
+        for chunk in rest.chunks(BATCH_SIZE) {
+            out.push_str(&chunk.join(","));
+            out.push_str(SUFFIX);
+        }
+        out
+    }
+}
+
+/// 仅当缓存载荷不超过 `max_bytes` 时才构建并返回；超预算返回 `None`（不缓存）。
+fn cache_within_budget(generic: &[&str], max_bytes: usize) -> Option<GenericCosmeticCssCache> {
+    let cache = GenericCosmeticCssCache::build(generic);
+    (cache.estimated_bytes() <= max_bytes).then_some(cache)
+}
+
+/// FNV-1a 64 位哈希（与 hostmatch 的标签哈希同族，仅用于通用条目成员判断）。
+fn fnv64_str(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 /// 元素隐藏 / scriptlet 注入器。可跨线程共享（内部 `RwLock`）。
@@ -411,6 +573,8 @@ impl CosmeticInjector {
         };
         let mut state = self.inner.write();
         state.cosmetic.add_primary_rule(host, stored)?;
+        // 通用/特定 cosmetic 集合变化 → 通用 CSS 缓存失效（下次按需重建）。
+        state.cosmetic_generic_css = OnceLock::new();
         state.cosmetic_rules += 1;
         Ok(AddRuleOutcome::Primary)
     }
@@ -421,11 +585,81 @@ impl CosmeticInjector {
         host: &str,
         body: &str,
     ) -> Result<AddRuleOutcome, InjectorError> {
-        self.inner
-            .write()
-            .cosmetic
-            .add_exception_rule(host, body.to_string())?;
+        let mut state = self.inner.write();
+        state.cosmetic.add_exception_rule(host, body.to_string())?;
+        // 例外影响 generic 有效集合（generic 例外）或特定主机命中 → 缓存失效。
+        state.cosmetic_generic_css = OnceLock::new();
         Ok(AddRuleOutcome::Exception)
+    }
+
+    /// 按豁免位取 cosmetic CSS + 选择器条数（零克隆 + generic CSS 缓存）。
+    ///
+    /// 输出与旧路径 `generate_batched_css(&state.cosmetic.get_filtered(host, g, s))`
+    /// 逐字节一致。通用部分与主机无关，懒预生成在 [`GenericCosmeticCssCache`]；
+    /// 仅当主机特定例外没有删掉任何 generic 条目时才复用缓存。以下两种情况退回
+    /// 零克隆全量生成（不克隆数据、语义不变）：
+    /// * 主机例外 `#@#` 删掉了某条通用选择器；
+    /// * 通用部分缓存载荷超过 [`CSS_CACHE_MAX_BYTES`]（此时不建缓存）。
+    fn cosmetic_css_with_exemption(
+        &self,
+        state: &InjectorState,
+        hostname: &str,
+        exemption: Exemption,
+    ) -> (String, usize) {
+        if !exemption.allows_cosmetic() {
+            return (String::new(), 0);
+        }
+        let include_generic = exemption.allows_generic_cosmetic();
+        let include_specific = exemption.allows_specific_cosmetic();
+        // generic 引用按需补收：缓存可用时不必逐条收集 2.8 万条通用引用。
+        let refs = state
+            .cosmetic
+            .matched_refs(hostname, include_generic, include_specific, false);
+        let specific: Vec<&str> = refs.specific.iter().map(|s| s.as_str()).collect();
+        if include_generic {
+            let cache = state.cosmetic_generic_css.get_or_init(|| {
+                let generic = state.cosmetic.generic_effective_refs();
+                let strs: Vec<&str> = generic.iter().map(|s| s.as_str()).collect();
+                cache_within_budget(&strs, CSS_CACHE_MAX_BYTES)
+            });
+            if let Some(cache) = cache {
+                // 主机特定例外若没有删掉任何 generic 条目，generic 部分仍可直接复用
+                // 预生成缓存，只需追加过滤后的 specific。
+                if !refs
+                    .host_exceptions
+                    .iter()
+                    .any(|e| cache.removes_generic(e.as_str()))
+                {
+                    if refs.host_exceptions_matched {
+                        state
+                            .cosmetic_cache_specific_exc_hits
+                            .fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        state.cosmetic_cache_hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let css = cache.append_specific(&specific);
+                    return (css, cache.count + specific.len());
+                }
+            }
+            // 主机例外删掉了 generic 条目，或通用缓存超预算未建 → 零克隆重建 generic 部分。
+            state
+                .cosmetic_cache_host_exc_fallbacks
+                .fetch_add(1, Ordering::Relaxed);
+            let generic_refs = state
+                .cosmetic
+                .generic_refs_excluding(&refs.host_exceptions);
+            let generic: Vec<&str> = generic_refs.iter().map(|s| s.as_str()).collect();
+            return (
+                generate_batched_css_refs(&generic, &specific),
+                generic.len() + specific.len(),
+            );
+        }
+        state
+            .cosmetic_cache_bypass_no_generic
+            .fetch_add(1, Ordering::Relaxed);
+        // 未请求 generic：`matched_refs` 已把所有例外（generic 例外 + 主机例外）
+        // 应用到 specific 上；直接按同一生成器拼 specific 即可。
+        (generate_batched_css_refs(&[], &specific), specific.len())
     }
 
     /// 扩展选择器主规则（原样存储，注入时交给 Go 的 extendedcss bundle）。
@@ -530,15 +764,8 @@ impl CosmeticInjector {
     /// 不另造判定。零豁免时与 [`Self::assets_for`] 逐字节相同。
     pub fn assets_for_with_exemption(&self, hostname: &str, exemption: Exemption) -> AssetBundle {
         let state = self.inner.read();
-        let selectors = if exemption.allows_cosmetic() {
-            state.cosmetic.get_filtered(
-                hostname,
-                exemption.allows_generic_cosmetic(),
-                exemption.allows_specific_cosmetic(),
-            )
-        } else {
-            Vec::new()
-        };
+        let (css, css_selectors) =
+            self.cosmetic_css_with_exemption(&state, hostname, exemption);
         // scriptlet 只受 `$jsinject` 抑制：`$elemhide` / `$generichide` / `$specifichide`
         // 是元素隐藏维度，Go 侧也由 jsinject 单独把关（exemption.go:22-24）。
         let calls = if exemption.allows_jsinject() {
@@ -549,11 +776,10 @@ impl CosmeticInjector {
         drop(state);
 
         let (js, skipped_scriptlets) = crate::scriptlets::generate_injection_js(&calls);
-        let css = generate_batched_css(&selectors);
         AssetBundle {
             css,
             js,
-            css_selectors: selectors.len(),
+            css_selectors,
             scriptlets: calls.len().saturating_sub(skipped_scriptlets.len()),
             skipped_scriptlets,
         }
@@ -571,41 +797,36 @@ impl CosmeticInjector {
     ///
     /// 返回 `false` 时 `inject_into_response_with_exemption` 必不插入任何内容——调用方据此
     /// 跳过整段缓冲；返回 `true` 是保守上界（宁可多缓冲，不可漏注入）。
+    ///
+    /// 2026-12-17 域名索引：用 [`HostMatcher::any_matched`] 做存在性判断，不克隆
+    /// 命中的数据（旧实现 `get_filtered(...)` 后直接丢弃 Vec，每次导航克隆约 1.6 万条
+    /// generic selectors）。判定口径不变。
     pub fn has_injection_assets(&self, hostname: &str, exemption: Exemption) -> bool {
         let state = self.inner.read();
         let has_cosmetic = exemption.allows_cosmetic()
-            && (!state
-                .cosmetic
-                .get_filtered(
-                    hostname,
-                    exemption.allows_generic_cosmetic(),
-                    exemption.allows_specific_cosmetic(),
-                )
-                .is_empty()
-                || !state.extended.get(hostname).is_empty()
-                || !state.css_rules.get(hostname).is_empty());
+            && (state.cosmetic.any_matched(
+                hostname,
+                exemption.allows_generic_cosmetic(),
+                exemption.allows_specific_cosmetic(),
+                |_| true,
+            ) || state.extended.any_matched(hostname, true, true, |_| true)
+                || state.css_rules.any_matched(hostname, true, true, |_| true));
         let has_scriptlets = exemption.allows_jsinject()
-            && !split_supported_calls(state.scriptlets.get(hostname))
-                .0
-                .is_empty();
-        let has_js_rules =
-            exemption.allows_jsinject() && !state.js_rules.get(hostname).is_empty();
+            && state.scriptlets.any_matched(hostname, true, true, |call| {
+                call.args
+                    .first()
+                    .is_some_and(|name| is_bundle_scriptlet(name))
+            });
+        let has_js_rules = exemption.allows_jsinject()
+            && state.js_rules.any_matched(hostname, true, true, |_| true);
         has_cosmetic || has_scriptlets || has_js_rules
     }
 
     /// 按一次页面注入实际需要的 5 类资产（cosmetic/scriptlet 已按豁免过滤）。
     fn injection_assets(&self, hostname: &str, exemption: Exemption) -> InjectionAssets {
         let state = self.inner.read();
-        let (cosmetic_css, css_selectors) = if exemption.allows_cosmetic() {
-            let selectors = state.cosmetic.get_filtered(
-                hostname,
-                exemption.allows_generic_cosmetic(),
-                exemption.allows_specific_cosmetic(),
-            );
-            (generate_batched_css(&selectors), selectors.len())
-        } else {
-            (String::new(), 0)
-        };
+        let (cosmetic_css, css_selectors) =
+            self.cosmetic_css_with_exemption(&state, hostname, exemption);
         // scriptlet 只把 Go bundle 注册表认识的名字放进调用表；未知名字安全跳过
         // （Go 的 bundle 对未注册名字本来也只是打一条 debug 日志后返回），并回传名字。
         let (scriptlets, skipped_scriptlets) = if exemption.allows_jsinject() {
@@ -638,8 +859,9 @@ impl CosmeticInjector {
 
     /// 只取 CSS（测试/诊断）。
     pub fn css_for(&self, hostname: &str) -> String {
-        let selectors = self.inner.read().cosmetic.get(hostname);
-        generate_batched_css(&selectors)
+        let state = self.inner.read();
+        self.cosmetic_css_with_exemption(&state, hostname, Exemption::NONE)
+            .0
     }
 
     /// 按豁免位生成 cosmetic CSS（诊断/测试：与资产端点 `?ex=` 口径一致）。
@@ -674,12 +896,7 @@ impl CosmeticInjector {
                 if !exemption.allows_cosmetic() {
                     return None;
                 }
-                let selectors = state.cosmetic.get_filtered(
-                    hostname,
-                    exemption.allows_generic_cosmetic(),
-                    exemption.allows_specific_cosmetic(),
-                );
-                let css = generate_batched_css(&selectors);
+                let (css, _) = self.cosmetic_css_with_exemption(&state, hostname, exemption);
                 (!css.is_empty()).then(|| css.into_bytes())
             }
             CSS_RULE_PATH => {
@@ -1083,30 +1300,79 @@ fn js_rule_asset(scripts: &[String]) -> Vec<u8> {
 ///
 /// `:style(...)` 规则以 [`STYLE_ENTRY_PREFIX`] 编码存放在同一个选择器表里（这样
 /// 宿主域名匹配与 `#@#` 例外排除继续沿用同一套逻辑），这里解码成独立的 `sel{decls}`。
-fn generate_batched_css(selectors: &[String]) -> String {
-    const BATCH_SIZE: usize = 100;
-    let mut out = String::new();
-    let mut plain: Vec<&String> = Vec::with_capacity(selectors.len());
-    for entry in selectors {
-        match decode_style_entry(entry) {
-            Some((base, decls)) => {
-                out.push_str(base);
-                out.push('{');
-                out.push_str(decls);
-                out.push('}');
-            }
-            None => plain.push(entry),
+/// 每 100 条普通选择器一组的流式写入器（直接写进 `out`，不产生 `join` 临时串）。
+struct PlainBatchWriter<'a> {
+    out: &'a mut String,
+    in_batch: usize,
+}
+
+impl<'a> PlainBatchWriter<'a> {
+    fn new(out: &'a mut String) -> Self {
+        Self { out, in_batch: 0 }
+    }
+
+    #[inline]
+    fn push(&mut self, entry: &str) {
+        if self.in_batch > 0 {
+            self.out.push(',');
+        }
+        self.out.push_str(entry);
+        self.in_batch += 1;
+        if self.in_batch == 100 {
+            self.out.push_str("{display:none!important;}");
+            self.in_batch = 0;
         }
     }
-    for batch in plain.chunks(BATCH_SIZE) {
-        let joined = batch
-            .iter()
-            .map(|entry| entry.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
-        out.push_str(&joined);
-        out.push_str("{display:none!important;}");
+
+    fn finish(self) {
+        if self.in_batch > 0 {
+            self.out.push_str("{display:none!important;}");
+        }
     }
+}
+
+fn generate_batched_css<S: AsRef<str>>(selectors: &[S]) -> String {
+    let mut out = String::with_capacity(selectors.len().saturating_mul(20) + 32);
+    // 第一遍只写 `:style` 条目（旧实现也是所有 style 块先写、普通选择器后写）。
+    for entry in selectors {
+        if let Some((base, decls)) = decode_style_entry(entry.as_ref()) {
+            out.push_str(base);
+            out.push('{');
+            out.push_str(decls);
+            out.push('}');
+        }
+    }
+    let mut writer = PlainBatchWriter::new(&mut out);
+    for entry in selectors {
+        let entry = entry.as_ref();
+        if decode_style_entry(entry).is_none() {
+            writer.push(entry);
+        }
+    }
+    writer.finish();
+    out
+}
+
+/// 把「generic 引用 + 主机特定引用」两段按旧顺序流式拼成一份 CSS（等价于把两段
+/// `Vec<String>` 串接后调用 [`generate_batched_css`]，但不分配中间 `Vec`/`join` 串）。
+fn generate_batched_css_refs(generic: &[&str], specific: &[&str]) -> String {
+    let mut out =
+        String::with_capacity((generic.len() + specific.len()).saturating_mul(20) + 32);
+    for entry in generic.iter().chain(specific.iter()) {
+        if let Some((base, decls)) = decode_style_entry(entry) {
+            out.push_str(base);
+            out.push('{');
+            out.push_str(decls);
+            out.push('}');
+        }
+    }
+    let mut writer = PlainBatchWriter::new(&mut out);
+    for entry in generic.iter().chain(specific.iter()) {
+        if decode_style_entry(entry).is_none() {
+            writer.push(entry);
+        }
+    }
+    writer.finish();
     out
 }
 
@@ -1559,4 +1825,315 @@ fn validate_selector(s: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cosmetic_css_cache_tests {
+    use super::*;
+
+    /// 读取缓存计数（与生产同一组内部计数器；仅测试用）。
+    fn cache_stats(inj: &CosmeticInjector) -> (u64, u64, u64, u64) {
+        let state = inj.inner.read();
+        (
+            state.cosmetic_cache_hits.load(Ordering::Relaxed),
+            state
+                .cosmetic_cache_specific_exc_hits
+                .load(Ordering::Relaxed),
+            state
+                .cosmetic_cache_host_exc_fallbacks
+                .load(Ordering::Relaxed),
+            state
+                .cosmetic_cache_bypass_no_generic
+                .load(Ordering::Relaxed),
+        )
+    }
+
+    /// 旧路径参考实现：`get_filtered` 克隆 + `generate_batched_css`（不做任何缓存）。
+    fn legacy_css(inj: &CosmeticInjector, hostname: &str, exemption: Exemption) -> (String, usize) {
+        if !exemption.allows_cosmetic() {
+            return (String::new(), 0);
+        }
+        let state = inj.inner.read();
+        let selectors = state.cosmetic.get_filtered(
+            hostname,
+            exemption.allows_generic_cosmetic(),
+            exemption.allows_specific_cosmetic(),
+        );
+        (generate_batched_css(&selectors), selectors.len())
+    }
+
+    fn style_entry(base: &str, decls: &str) -> String {
+        format!("{STYLE_ENTRY_PREFIX}{base}{STYLE_ENTRY_PREFIX}{decls}")
+    }
+
+    fn exemptions() -> Vec<Exemption> {
+        vec![
+            Exemption::NONE,
+            Exemption {
+                generichide: true,
+                ..Exemption::NONE
+            },
+            Exemption {
+                specifichide: true,
+                ..Exemption::NONE
+            },
+            Exemption {
+                elemhide: true,
+                ..Exemption::NONE
+            },
+            Exemption {
+                jsinject: true,
+                ..Exemption::NONE
+            },
+            Exemption {
+                elemhide: true,
+                generichide: true,
+                jsinject: true,
+                ..Exemption::NONE
+            },
+        ]
+    }
+
+    fn hosts() -> Vec<&'static str> {
+        vec![
+            "example.com",
+            "sub.example.com",
+            "a.b.example.com",
+            "other.org",
+            "example.org",
+            "x.example.org",
+            "example.net",
+            "foo.example.co.uk",
+            "notexample.com",
+            "example.com.",
+            "EXAMPLE.COM",
+        ]
+    }
+
+    /// 纯函数边界：generic/specific 的各种条数、`:style` 穿插、余数合批，
+    /// 缓存拼接结果必须与旧 `generate_batched_css(concat)` 逐字节一致。
+    #[test]
+    fn cache_append_matches_generate_batched_css_on_boundaries() {
+        for &generic_plain in &[0usize, 1, 49, 50, 99, 100, 101, 199, 200, 250] {
+            for &generic_styles in &[0usize, 1, 2] {
+                for &specific_plain in &[0usize, 1, 49, 50, 99, 100, 101, 150] {
+                    for &specific_styles in &[0usize, 1, 2] {
+                        let mut generic_refs: Vec<String> = Vec::new();
+                        // generic 里把 :style 混在普通选择器之间
+                        for i in 0..generic_plain {
+                            generic_refs.push(format!(".g{i}"));
+                            if i < generic_styles {
+                                generic_refs.push(style_entry(&format!(".gs{i}"), "color: red"));
+                            }
+                        }
+                        for i in generic_refs.len()..generic_styles {
+                            generic_refs.push(style_entry(&format!(".gs{i}"), "color: red"));
+                        }
+                        let mut specific_refs: Vec<String> = Vec::new();
+                        for i in 0..specific_plain {
+                            specific_refs.push(format!(".s{i}"));
+                            if i < specific_styles {
+                                specific_refs.push(style_entry(&format!(".ss{i}"), "opacity: 0"));
+                            }
+                        }
+                        for i in specific_refs.len()..specific_styles {
+                            specific_refs.push(style_entry(&format!(".ss{i}"), "opacity: 0"));
+                        }
+
+                        let generic_strs: Vec<&str> = generic_refs.iter().map(|s| s.as_str()).collect();
+                        let specific_strs: Vec<&str> =
+                            specific_refs.iter().map(|s| s.as_str()).collect();
+                        let cache = GenericCosmeticCssCache::build(&generic_strs);
+                        assert_eq!(cache.count, generic_refs.len());
+                        let got = cache.append_specific(&specific_strs);
+
+                        let mut all: Vec<String> = generic_refs.clone();
+                        all.extend(specific_refs.iter().cloned());
+                        let want = generate_batched_css(&all);
+                        assert_eq!(
+                            got, want,
+                            "mismatch generic_plain={generic_plain} generic_styles={generic_styles} specific_plain={specific_plain} specific_styles={specific_styles}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn fixture_injector() -> CosmeticInjector {
+        let inj = CosmeticInjector::new();
+        for i in 0..250 {
+            inj.add_rule(&format!("##.g{i}"), true).unwrap();
+        }
+        inj.add_rule("##.gs0:style(color: red)", true).unwrap();
+        inj.add_rule("##.gs1:style(opacity: 0.5)", true).unwrap();
+        for i in 0..130 {
+            inj.add_rule(&format!("example.com##.s{i}"), true).unwrap();
+        }
+        inj.add_rule("example.com##.ss0:style(display: block)", true)
+            .unwrap();
+        inj.add_rule("sub.example.com##.sub0", true).unwrap();
+        inj.add_rule("example.*##.star0", true).unwrap();
+        inj.add_rule("*.example.org##.lead0", true).unwrap();
+        inj.add_rule("other.org##.other0", true).unwrap();
+        // generic 例外（空主机）与主机特定例外（generic / specific 各一条）
+        inj.add_rule("#@#.g3", true).unwrap();
+        inj.add_rule("example.com#@#.g4", true).unwrap();
+        inj.add_rule("example.com#@#.s5", true).unwrap();
+        // 只删特定条目的主机例外：generic 部分仍应命中缓存
+        inj.add_rule("other.org#@#.other0", true).unwrap();
+        inj
+    }
+
+    /// 全部宿主 × 全部豁免位：cosmetic CSS、选择器条数、asset 字节都与旧克隆路径一致。
+    #[test]
+    fn cosmetic_paths_match_legacy_clone_path() {
+        let inj = fixture_injector();
+        for host in hosts() {
+            for ex in exemptions() {
+                let (want_css, want_len) = legacy_css(&inj, host, ex);
+
+                let bundle = inj.assets_for_with_exemption(host, ex);
+                assert_eq!(
+                    bundle.css, want_css,
+                    "assets_for css mismatch host={host} ex={ex:?}"
+                );
+                assert_eq!(
+                    bundle.css_selectors, want_len,
+                    "assets_for css_selectors mismatch host={host} ex={ex:?}"
+                );
+
+                assert_eq!(
+                    inj.injection_css_for(host, ex),
+                    want_css,
+                    "injection_css_for mismatch host={host} ex={ex:?}"
+                );
+
+                let want_bytes = (!want_css.is_empty()).then(|| want_css.clone().into_bytes());
+                assert_eq!(
+                    inj.asset_bytes_with_exemption(host, COSMETIC_CSS_PATH, ex),
+                    want_bytes,
+                    "cosmetic asset bytes mismatch host={host} ex={ex:?}"
+                );
+            }
+            let (want_css, _) = legacy_css(&inj, host, Exemption::NONE);
+            assert_eq!(inj.css_for(host), want_css, "css_for mismatch host={host}");
+        }
+        let (hits, specific_exc_hits, fallbacks, bypass) = cache_stats(&inj);
+        assert!(hits > 0, "默认应走通用 CSS 缓存: hits={hits}");
+        assert!(
+            specific_exc_hits > 0,
+            "other.org 只有特定例外（未删 generic），应仍复用缓存: specific_exc_hits={specific_exc_hits}"
+        );
+        assert!(
+            fallbacks > 0,
+            "example.com 的例外删掉 generic .g4，应走回退: fallbacks={fallbacks}"
+        );
+        assert!(
+            bypass > 0,
+            "generichide/elemhide 应走无 generic 分支: bypass={bypass}"
+        );
+    }
+
+    /// 缓存失效：新增 generic / 主机特定规则、新增 generic / 主机例外后结果仍与旧路径一致。
+    #[test]
+    fn cache_invalidates_after_rule_changes() {
+        let inj = CosmeticInjector::new();
+        for i in 0..120 {
+            inj.add_rule(&format!("##.g{i}"), true).unwrap();
+        }
+        inj.add_rule("example.com##.s0", true).unwrap();
+
+        let check = |inj: &CosmeticInjector, tag: &str| {
+            for host in ["example.com", "other.org", "sub.example.com"] {
+                let (want, want_len) = legacy_css(inj, host, Exemption::NONE);
+                let b = inj.assets_for_with_exemption(host, Exemption::NONE);
+                assert_eq!(b.css, want, "{tag}: host={host}");
+                assert_eq!(b.css_selectors, want_len, "{tag}: host={host}");
+            }
+        };
+        check(&inj, "initial");
+        let (hits, _, _, _) = cache_stats(&inj);
+        assert!(hits > 0, "初始应已建缓存: hits={hits}");
+
+        // 1) 新增 generic 规则 → 缓存必须失效并包含新选择器
+        inj.add_rule("##.late-generic", true).unwrap();
+        check(&inj, "after generic primary");
+        let css = inj.css_for("other.org");
+        assert!(css.contains(".late-generic"), "新 generic 未生效: {css}");
+
+        // 2) 新增 generic 例外 → 缓存必须失效并排除该选择器
+        inj.add_rule("#@#.g0", true).unwrap();
+        check(&inj, "after generic exception");
+        assert!(!inj.css_for("other.org").contains(".g0{"), "generic 例外未生效");
+
+        // 3) 新增主机特定规则 → 缓存复用但 specific 追加正确
+        inj.add_rule("example.com##.late-specific", true).unwrap();
+        check(&inj, "after specific primary");
+        assert!(inj.css_for("example.com").contains(".late-specific"));
+        assert!(!inj.css_for("other.org").contains(".late-specific"));
+
+        // 4) 新增主机特定例外 → 回退全量路径并排除指定 generic/特定项
+        inj.add_rule("example.com#@#.g4", true).unwrap();
+        inj.add_rule("example.com#@#.late-specific", true).unwrap();
+        check(&inj, "after host exception");
+        let css = inj.css_for("example.com");
+        assert!(!css.contains(".g4,") && !css.contains(".g4{"), "主机例外未排除 generic");
+        assert!(!css.contains(".late-specific"), "主机例外未排除 specific");
+    }
+
+    /// 大量主机交替查询（含不同豁免位）下，缓存与旧路径仍逐字节一致（重复查询稳定性）。
+    #[test]
+    fn cache_stable_across_repeated_mixed_queries() {
+        let inj = fixture_injector();
+        for round in 0..3 {
+            for host in hosts() {
+                for ex in exemptions() {
+                    let (want, want_len) = legacy_css(&inj, host, ex);
+                    let b = inj.assets_for_with_exemption(host, ex);
+                    assert_eq!(b.css, want, "round={round} host={host} ex={ex:?}");
+                    assert_eq!(b.css_selectors, want_len, "round={round} host={host} ex={ex:?}");
+                }
+            }
+        }
+    }
+
+    /// 预算判定：相同 generic 列表在小预算下应拒绝建缓存，在默认预算下应接受。
+    #[test]
+    fn cache_budget_gate_accepts_normal_and_rejects_tiny_budget() {
+        let generic: Vec<String> = (0..120).map(|i| format!(".g{i}")).collect();
+        let refs: Vec<&str> = generic.iter().map(|s| s.as_str()).collect();
+        assert!(
+            cache_within_budget(&refs, CSS_CACHE_MAX_BYTES).is_some(),
+            "120 条通用选择器远低于 4 MiB 预算，应缓存"
+        );
+        assert!(
+            cache_within_budget(&refs, 8).is_none(),
+            "8 B 预算不足以容纳缓存，应拒绝"
+        );
+    }
+
+    /// 超预算：通用部分不建缓存、每次走零克隆回退，结果仍与旧克隆路径逐字节一致。
+    /// 3,000 条、每条约 1.5 KB → 约 4.5 MiB > 4 MiB 预算。
+    #[test]
+    fn oversized_generic_cache_falls_back_without_caching() {
+        let inj = CosmeticInjector::new();
+        let pad = "a".repeat(1500);
+        for i in 0..3000 {
+            inj.add_rule(&format!("##.big{i}-{pad}"), true).unwrap();
+        }
+        inj.add_rule("example.com##.s", true).unwrap();
+        for host in ["example.com", "other.org"] {
+            let (want, want_len) = legacy_css(&inj, host, Exemption::NONE);
+            let b = inj.assets_for_with_exemption(host, Exemption::NONE);
+            assert_eq!(b.css, want, "oversized host={host}");
+            assert_eq!(b.css_selectors, want_len, "oversized host={host}");
+        }
+        let (hits, _, fallbacks, _) = cache_stats(&inj);
+        assert_eq!(hits, 0, "超预算不应命中缓存: hits={hits}");
+        assert!(
+            fallbacks > 0,
+            "超预算应走零克隆回退: fallbacks={fallbacks}"
+        );
+    }
 }
