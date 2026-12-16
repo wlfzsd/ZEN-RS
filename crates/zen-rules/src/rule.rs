@@ -483,11 +483,13 @@ impl Rule {
             if body.is_empty() {
                 return Err(RuleError::new(raw, "empty regexp rule"));
             }
-            // 2026-12-17：编译期一次性提取必要性门控（`contains`/`ends_with`/长度）；
-            // 只依赖 `body` 文本，与下面选哪个引擎无关；解析失败为 None（不门控）。
-            let hints = crate::regex_hints::RegexHints::analyze(body);
             match Regex::new(body) {
                 Ok(compiled) => {
+                    // 2026-12-17 B1 修复：必要性门控只在引擎成功编译之后提取——
+                    // 非法/超深度正则不会被 analyzer 看到（独立语义审计复现：无界递归
+                    // 在 `Regex::new` 之前分析 1450 层分组会栈溢出；`analyze` 现在另有
+                    // 深度上限 ≤250，超限返回 None 回退全量求值）。
+                    let hints = crate::regex_hints::RegexHints::analyze(body);
                     regex_data = Some(Box::new(RegexData {
                         primary: Some(compiled),
                         fallback: None,
@@ -503,6 +505,8 @@ impl Rule {
                     }
                     match fancy_regex::Regex::new(body) {
                         Ok(compiled) => {
+                            // 同上：编译成功后才提取，失败路径（fancy 也拒绝）不触发分析。
+                            let hints = crate::regex_hints::RegexHints::analyze(body);
                             regex_data = Some(Box::new(RegexData {
                                 primary: None,
                                 fallback: Some(compiled),
