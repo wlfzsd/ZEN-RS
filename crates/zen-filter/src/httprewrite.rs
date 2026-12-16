@@ -34,6 +34,7 @@
 //!   见 `rawbody.go:56-64`）。
 
 use std::io::{Read, Write};
+use std::sync::OnceLock;
 
 use zen_core::types::ResInfo;
 
@@ -52,6 +53,26 @@ const MAX_DECODED_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// | 依据: Go `internal/httprewrite/rawbody.go:110-111` 明确只解单层编码（多层是本移植扩展）
 /// | 移除: 实测出现合法站点使用超过 8 层 Content-Encoding 之后
 const MAX_ENCODING_LAYERS: usize = 8;
+
+/// 默认的 zstd 解码窗口上限（`window_log_max`，2^23 = 8 MiB），对齐 Go 原版 #882。
+///
+/// zstd 解码器自身默认允许 27（128 MiB）窗口；异常帧可声明大窗口放大解码内存。这里在
+/// zstd 分支显式设上限；超限帧按解码失败返回 [`RawBodyError::DecodeFailed`]，调用方
+/// （engine / injector）沿用现有 fail-open：原字节透传 / 跳过注入。
+/// 可用 `ZEN_ZSTD_WINDOW_LOG_MAX` 覆盖：`0` = 不限（旧行为），`10..=27` 按值。
+const DEFAULT_ZSTD_WINDOW_LOG_MAX: u32 = 23;
+
+/// zstd 解码窗口指数可配置的上界（zstd 帧格式上限 2^27，也是 zstd 解码器默认上限）。
+const MAX_ZSTD_WINDOW_LOG_MAX: u32 = 27;
+
+/// zstd 解码器 `window_log_max` 参数的最小合法指数（zstd `ZSTD_WINDOWLOG_ABSOLUTEMIN`）。
+///
+/// zstd 对 `window_log_max` 的合法区间是 `[10, 31]`；小于 10 会让 `set_parameter`
+/// 返回 out-of-bounds，因此与其它非法值一样回退默认值并告警，不把坏配置带进每次解码。
+const MIN_ZSTD_WINDOW_LOG_MAX: u32 = 10;
+
+/// 覆盖 zstd 解码窗口上限的环境变量名：`0` = 不限（旧行为），`10..=27` 按值，其他值非法。
+const ZSTD_WINDOW_LOG_MAX_ENV: &str = "ZEN_ZSTD_WINDOW_LOG_MAX";
 
 /// 单层 `Content-Encoding` 编码算法。
 ///
@@ -237,12 +258,24 @@ pub fn decode_body(res: &ResInfo) -> Result<DecodedBody, RawBodyError> {
                 ContentCoding::Brotli,
             ),
             CodingToken::Zstd => {
-                let decoder = zstd::stream::read::Decoder::new(data.as_slice()).map_err(|e| {
-                    RawBodyError::DecodeFailed {
-                        encoding: "zstd".to_string(),
-                        detail: e.to_string(),
-                    }
-                })?;
+                let mut decoder =
+                    zstd::stream::read::Decoder::new(data.as_slice()).map_err(|e| {
+                        RawBodyError::DecodeFailed {
+                            encoding: "zstd".to_string(),
+                            detail: e.to_string(),
+                        }
+                    })?;
+                // 对齐 Go 原版 #882：zstd 解码窗口上限默认 8 MiB；`=0` 时不设上限（旧行为）。
+                // `Decoder::new` 不读输入，`window_log_max` 必须在首读前设置（zstd 要求初始
+                // stage）；设置失败按解码失败处理（调用方 fail-open 原字节透传），不吞错。
+                if let Some(log) = zstd_window_setting().limit {
+                    decoder
+                        .window_log_max(log)
+                        .map_err(|e| RawBodyError::DecodeFailed {
+                            encoding: "zstd".to_string(),
+                            detail: format!("window_log_max({log}): {e}"),
+                        })?;
+                }
                 (read_with_limit(decoder, "zstd")?, ContentCoding::Zstd)
             }
         };
@@ -260,6 +293,122 @@ pub fn decode_body(res: &ResInfo) -> Result<DecodedBody, RawBodyError> {
         text,
         codings: applied,
         charset,
+    })
+}
+
+/// `ZEN_ZSTD_WINDOW_LOG_MAX` 的取值来源（首用自报与测试用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZstdWindowSource {
+    /// 未设置或非法回退：使用默认 23（8 MiB）。
+    Default,
+    /// 显式配置的 `10..=27`，按值生效。
+    Config,
+    /// 显式配置 `0`：不设上限（旧行为）。
+    Off,
+}
+
+impl ZstdWindowSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            ZstdWindowSource::Default => "default",
+            ZstdWindowSource::Config => "config",
+            ZstdWindowSource::Off => "off",
+        }
+    }
+}
+
+/// `ZEN_ZSTD_WINDOW_LOG_MAX` 的解析结果（来源 + 原始值，用于首用自报与单测）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ZstdWindowSetting {
+    /// 生效的 `window_log_max`；`None` 表示不设上限（旧行为）。
+    limit: Option<u32>,
+    /// 取值来源：`default` / `config` / `off`。
+    source: ZstdWindowSource,
+    /// 环境变量原始值（未设置时 `None`）；非法时保留原文便于告警。
+    raw: Option<String>,
+    /// 原始值非法、已回退默认值（仅用于告警/测试）。
+    invalid: bool,
+}
+
+impl ZstdWindowSetting {
+    /// 生效值文案（日志/测试用）：`23 (8 MiB)` / `off (unlimited)`。
+    fn effective_label(&self) -> String {
+        match self.limit {
+            Some(log) => {
+                let bytes = 1u64 << log;
+                if bytes >= 1 << 20 {
+                    format!("{log} ({} MiB)", bytes >> 20)
+                } else {
+                    format!("{log} ({} KiB)", bytes >> 10)
+                }
+            }
+            None => "off (unlimited)".to_string(),
+        }
+    }
+
+    /// 首用自报（生效值 + 来源 + 被提升的配置值）。
+    ///
+    /// 本实现**不夹紧**配置值：合法值按值生效、非法值回退默认并告警，因此不存在被提升的
+    /// 配置值，固定报告 `raised_config=none`。
+    fn self_report(&self) -> String {
+        format!(
+            "zstd window_log_max: effective={} source={} raised_config=none raw={:?}",
+            self.effective_label(),
+            self.source.as_str(),
+            self.raw.as_deref()
+        )
+    }
+}
+
+/// 解析 `ZEN_ZSTD_WINDOW_LOG_MAX`：未设置 → 默认 23；`0` → 不限（旧行为）；`10..=27` 按值；
+/// 其他（含 `1..=9`、`28+`、非数字、空串）→ 默认 23 并标记非法（由首用处告警）。
+fn parse_zstd_window_setting(raw: Option<&str>) -> ZstdWindowSetting {
+    let default = |raw: Option<&str>, invalid: bool| ZstdWindowSetting {
+        limit: Some(DEFAULT_ZSTD_WINDOW_LOG_MAX),
+        source: ZstdWindowSource::Default,
+        raw: raw.map(str::to_string),
+        invalid,
+    };
+    let Some(raw) = raw else {
+        return default(None, false);
+    };
+    match raw.parse::<u32>() {
+        Ok(0) => ZstdWindowSetting {
+            limit: None,
+            source: ZstdWindowSource::Off,
+            raw: Some(raw.to_string()),
+            invalid: false,
+        },
+        Ok(log) if (MIN_ZSTD_WINDOW_LOG_MAX..=MAX_ZSTD_WINDOW_LOG_MAX).contains(&log) => {
+            ZstdWindowSetting {
+                limit: Some(log),
+                source: ZstdWindowSource::Config,
+                raw: Some(raw.to_string()),
+                invalid: false,
+            }
+        }
+        _ => default(Some(raw), true),
+    }
+}
+
+/// 首次使用时解析环境变量并自报生效值；之后复用缓存（`OnceLock`）。
+fn zstd_window_setting() -> &'static ZstdWindowSetting {
+    static SETTING: OnceLock<ZstdWindowSetting> = OnceLock::new();
+    SETTING.get_or_init(|| {
+        let raw = std::env::var(ZSTD_WINDOW_LOG_MAX_ENV).ok();
+        let setting = parse_zstd_window_setting(raw.as_deref());
+        if setting.invalid {
+            zen_core::zlog_warn!(
+                "invalid {}={:?}: expected 0 (off/unlimited) or {}..={}; falling back to default {}",
+                ZSTD_WINDOW_LOG_MAX_ENV,
+                setting.raw.as_deref().unwrap_or(""),
+                MIN_ZSTD_WINDOW_LOG_MAX,
+                MAX_ZSTD_WINDOW_LOG_MAX,
+                DEFAULT_ZSTD_WINDOW_LOG_MAX
+            );
+        }
+        zen_core::zlog_info!("{}", setting.self_report());
+        setting
     })
 }
 
@@ -524,6 +673,67 @@ pub fn refresh_rewritten_validators(res: &mut ResInfo) {
                 "no-cache"
             };
             res.set_header("Cache-Control", new_cc);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zstd_window_setting_default_when_unset() {
+        let s = parse_zstd_window_setting(None);
+        assert_eq!(s.limit, Some(23));
+        assert_eq!(s.source, ZstdWindowSource::Default);
+        assert_eq!(s.raw, None);
+        assert!(!s.invalid);
+        assert_eq!(
+            s.self_report(),
+            "zstd window_log_max: effective=23 (8 MiB) source=default raised_config=none raw=None"
+        );
+    }
+
+    #[test]
+    fn zstd_window_setting_zero_means_off_legacy() {
+        let s = parse_zstd_window_setting(Some("0"));
+        assert_eq!(s.limit, None);
+        assert_eq!(s.source, ZstdWindowSource::Off);
+        assert!(!s.invalid);
+        assert_eq!(s.raw.as_deref(), Some("0"));
+        assert_eq!(
+            s.self_report(),
+            "zstd window_log_max: effective=off (unlimited) source=off raised_config=none raw=Some(\"0\")"
+        );
+    }
+
+    #[test]
+    fn zstd_window_setting_accepts_supported_range_by_value() {
+        for (raw, expected) in [("10", 10u32), ("23", 23), ("24", 24), ("27", 27)] {
+            let s = parse_zstd_window_setting(Some(raw));
+            assert_eq!(s.limit, Some(expected), "raw={raw}");
+            assert_eq!(s.source, ZstdWindowSource::Config, "raw={raw}");
+            assert!(!s.invalid, "raw={raw}");
+            assert_eq!(s.raw.as_deref(), Some(raw));
+            let report = s.self_report();
+            assert!(report.contains(&format!("effective={expected}")), "{report}");
+            assert!(report.contains("source=config"), "{report}");
+            assert!(report.contains("raised_config=none"), "{report}");
+        }
+    }
+
+    #[test]
+    fn zstd_window_setting_rejects_out_of_range_and_garbage() {
+        // 1..=9 低于 zstd 解码器 window_log_max 的最小合法值 10；28 起超过帧格式上限 27。
+        for raw in ["1", "9", "28", "31", "abc", "", "-1", "0x17", " 23 ", "23.0"] {
+            let s = parse_zstd_window_setting(Some(raw));
+            assert_eq!(s.limit, Some(23), "raw={raw:?}");
+            assert_eq!(s.source, ZstdWindowSource::Default, "raw={raw:?}");
+            assert!(s.invalid, "raw={raw:?}");
+            assert_eq!(s.raw.as_deref(), Some(raw), "raw={raw:?}");
+            let report = s.self_report();
+            assert!(report.contains("source=default"), "{report}");
+            assert!(report.contains("raised_config=none"), "{report}");
         }
     }
 }
