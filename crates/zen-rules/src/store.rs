@@ -24,10 +24,14 @@
 use std::sync::Arc;
 
 use zen_core::ruletree::{IdentityTreeScratch, Tree, TreeBuilder, TreeStats};
-use zen_core::types::ResInfo;
+use zen_core::types::{ReqInfo, ResInfo};
 
 use crate::exception::ExceptionRule;
 use crate::rule::{ReqCtx, Rule, RuleHandle};
+
+/// 2026-12-16 `$cookie` 精确名索引的可索引规则上限：超过即回退旧全扫（防病态配置让
+/// HashMap 装载/查询成本高于线性扫描；Go `actionindex.go` 亦有容量上限约束）。
+const COOKIE_INDEX_MAX_RULES: usize = 4096;
 
 /// 存储层需要的规则能力（`Rule` 与 `ExceptionRule` 各一份实现）。
 /// `primary_store` 区间四段计时/计分配（仅 `cfg(test)` 编译，供探针打印）。
@@ -306,6 +310,26 @@ pub trait PatternedRule: Clone + Eq + std::hash::Hash + Send + Sync + 'static {
         false
     }
 
+    /// 2026-12-16 `$cookie` 精确名反查键（Go `actionindex.go` 的 cookie 半）：
+    /// `true` ＋ `out` 非空 ⇒ 该规则可按 cookie 名直达候选。
+    ///
+    /// 仅对**"模式 match-all（空或 `*`）＋ 无查询修饰符 ＋ 动作修饰符非空且全部是 Exact
+    /// `$cookie=<name>`"**的规则返回 `true`（与 [`Self::removeparam_index_keys`] 同构）。
+    /// 安全性：这类规则请求侧能改动 ⇔ 请求 `Cookie` 头出现同名 cookie（`Cookie::matches_name`
+    /// 对 Exact 是精确比较）；响应侧能改写 ⇔ 响应 `Set-Cookie` 出现同名（`set_cookie_name` 同
+    /// 口径）。故按名取候选是超集、漏取不可能，多取由完整 `prefilter` 复核。
+    /// `$cookie` 混合了其它动作、带查询修饰符（如 `$cookie=a,removeparam=b`）、或 match-all
+    /// 但不纯（generic/regexp cookie）的规则返回 `false`，留在扫描面恒评（保守）。
+    fn cookie_index_keys<'a>(&'a self, _out: &mut Vec<&'a str>) -> bool {
+        false
+    }
+
+    /// 2026-12-16：规则是否含任意 `$cookie` 动作（供冻结期把不可精确索引的 cookie 规则
+    /// 归入 `cookie_any` 恒评面；仅与 [`Self::cookie_index_keys`] 配合使用）。
+    fn has_cookie_action(&self) -> bool {
+        false
+    }
+
     /// 该规则的正则是否走 fancy-regex 兜底（仅诊断用，默认 false）。
     fn is_fancy_regex(&self) -> bool {
         false
@@ -366,6 +390,38 @@ impl PatternedRule for RuleHandle {
             }
         }
         !out.is_empty()
+    }
+
+    fn cookie_index_keys<'a>(&'a self, out: &mut Vec<&'a str>) -> bool {
+        let pattern = Rule::pattern(self);
+        if !(pattern.is_empty() || pattern == "*") || Rule::is_regex_fallback(self) {
+            return false;
+        }
+        let actions = Rule::actions(self);
+        if actions.is_empty() || !Rule::queries(self).is_empty() {
+            return false;
+        }
+        out.clear();
+        for action in actions {
+            match action {
+                crate::modifier::Action::Cookie(cookie) => {
+                    if cookie.kind() != crate::modifier::cookie::CookieKind::Exact
+                        || cookie.name().is_empty()
+                    {
+                        return false;
+                    }
+                    out.push(cookie.name());
+                }
+                _ => return false,
+            }
+        }
+        !out.is_empty()
+    }
+
+    fn has_cookie_action(&self) -> bool {
+        Rule::actions(self)
+            .iter()
+            .any(|action| matches!(action, crate::modifier::Action::Cookie(_)))
     }
 
     fn matches_url(&self, url: &str) -> bool {
@@ -1025,8 +1081,25 @@ impl<T: PatternedRule> RuleStore<T> {
         // 请求期只按 query 里出现的参数名取候选（与 Go `actionindex.go` 的
         // `collectRemoveparamCandidates` 同构）。语料实测（corpus-app11）：generic_always
         // 1,664 条**全部**是 match-all，其中 1,103 条是纯 Exact `$removeparam`。
+        // 2026-12-16：同一循环里再按 cookie 名拆一层（Go `actionindex.go` 的 cookie 半）：
+        // - 纯 Exact `$cookie`（match-all、无查询修饰符、动作全是 `$cookie=<name>`）→
+        //   `cookie_by_name`，请求/响应期按 Cookie/Set-Cookie 头里出现的名字取候选；
+        // - 其余含 `$cookie` 动作的 generic_always 规则（generic/regexp `$cookie`、混合动作、
+        //   带查询修饰符）→ `cookie_any` 恒评面（保守，仍走完整 prefilter）；
+        // - 余下规则 → `always_rest`（原扫描面）。
+        // `ZEN_COOKIE_INDEX=0` 关闭索引（等价旧行为，供 ON/OFF 对拍）；可索引规则超过
+        // `COOKIE_INDEX_MAX_RULES` 时整体回退旧扫描面。
+        let cookie_index_enabled = match std::env::var_os("ZEN_COOKIE_INDEX") {
+            Some(v) => v != std::ffi::OsStr::new("0"),
+            None => true,
+        };
         let mut removeparam_by_param: std::collections::HashMap<Box<str>, Vec<u32>> =
             std::collections::HashMap::new();
+        let mut cookie_by_name: std::collections::HashMap<Box<str>, Vec<u32>> =
+            std::collections::HashMap::new();
+        let mut cookie_any: Vec<u32> = Vec::new();
+        let mut cookie_indexed: usize = 0;
+        let mut cookie_over_limit = false;
         let mut always_rest: Vec<u32> = Vec::with_capacity(generic_always.len());
         let mut keys: Vec<&str> = Vec::new();
         for &idx in generic_always.iter() {
@@ -1035,8 +1108,35 @@ impl<T: PatternedRule> RuleStore<T> {
                 for key in keys.drain(..) {
                     removeparam_by_param.entry(key.into()).or_default().push(idx);
                 }
+            } else if cookie_index_enabled
+                && !cookie_over_limit
+                && generic[idx as usize].cookie_index_keys(&mut keys)
+            {
+                for key in keys.drain(..) {
+                    cookie_by_name.entry(key.into()).or_default().push(idx);
+                }
+                cookie_indexed += 1;
+                if cookie_indexed > COOKIE_INDEX_MAX_RULES {
+                    cookie_over_limit = true;
+                }
+            } else if cookie_index_enabled && generic[idx as usize].has_cookie_action() {
+                cookie_any.push(idx);
             } else {
                 always_rest.push(idx);
+            }
+        }
+        if cookie_over_limit {
+            // 回退说明（>4096）：大索引的装载/查询成本可能高于全扫，宁可退回旧行为。
+            // 已建好的 removeparam_by_param 保留，仅重建扫描面。
+            cookie_by_name.clear();
+            cookie_any.clear();
+            cookie_indexed = 0;
+            always_rest.clear();
+            for &idx in generic_always.iter() {
+                keys.clear();
+                if !generic[idx as usize].removeparam_index_keys(&mut keys) {
+                    always_rest.push(idx);
+                }
             }
         }
         FrozenRuleStore {
@@ -1051,6 +1151,12 @@ impl<T: PatternedRule> RuleStore<T> {
                 .into_iter()
                 .map(|(k, v)| (k, v.into_boxed_slice()))
                 .collect(),
+            cookie_by_name: cookie_by_name
+                .into_iter()
+                .map(|(k, v)| (k, v.into_boxed_slice()))
+                .collect(),
+            cookie_any: cookie_any.into_boxed_slice(),
+            cookie_indexed,
             generic_by_suffix,
             generic_by_tld,
         }
@@ -1110,6 +1216,14 @@ pub struct FrozenRuleStore<T: PatternedRule> {
     ///
     /// 见 [`PatternedRule::removeparam_index_keys`]；请求期只按 query 里出现的参数名取候选。
     removeparam_by_param: std::collections::HashMap<Box<str>, Box<[u32]>>,
+    /// 2026-12-16 `$cookie` 精确名 → `generic` 下标（match-all＋纯 Exact `$cookie` 动作）。
+    /// 候选超集，命中仍由完整 prefilter 复核；见 [`PatternedRule::cookie_index_keys`]。
+    cookie_by_name: std::collections::HashMap<Box<str>, Box<[u32]>>,
+    /// 2026-12-16：不可精确索引的 `$cookie` 规则（generic/regexp/混合动作/带查询修饰符）
+    /// 恒评面；原在 `generic_always_rest` 中。
+    cookie_any: Box<[u32]>,
+    /// 2026-12-16：已进 `cookie_by_name` 的规则数（回退/关闭时为 0）。
+    cookie_indexed: usize,
     /// `$domain=foo.com` 桶：键为域名原文（小写）。
     generic_by_suffix: std::collections::HashMap<Box<str>, Box<[u32]>>,
     /// `$domain=foo.*` 桶：键为 TLD 前一段（小写）。
@@ -1219,6 +1333,47 @@ impl<T: PatternedRule> FrozenRuleStore<T> {
         out
     }
 
+    /// 2026-12-16 请求侧 `$cookie` 反查：把请求 `Cookie` 头里出现的名字命中的 `generic` 下标
+    /// 追加进 `out`（顺序未排序，由 [`Self::get_filtered_hosts_with_extra`] 统一排序去重）。
+    /// 索引关闭/为空时零开销直接返回。
+    pub fn request_cookie_candidates(&self, req: &ReqInfo, out: &mut Vec<u32>) {
+        if self.cookie_by_name.is_empty() {
+            return;
+        }
+        let mut names: Vec<&str> = Vec::new();
+        crate::modifier::cookie::request_cookie_names(req, &mut names);
+        for name in names {
+            if let Some(bucket) = self.cookie_by_name.get(name) {
+                out.extend_from_slice(bucket);
+            }
+        }
+    }
+
+    /// 2026-12-16 响应侧 `$cookie` 反查：遍历全部 `Set-Cookie` 行取名字，命中下标追加进 `out`。
+    pub fn response_cookie_candidates(&self, res: &ResInfo, out: &mut Vec<u32>) {
+        if self.cookie_by_name.is_empty() {
+            return;
+        }
+        let mut names: Vec<&str> = Vec::new();
+        crate::modifier::cookie::response_cookie_names(res, &mut names);
+        for name in names {
+            if let Some(bucket) = self.cookie_by_name.get(name) {
+                out.extend_from_slice(bucket);
+            }
+        }
+    }
+
+    /// 2026-12-16 `$cookie` 索引画像（诊断/测试/基准用）：
+    /// `(已索引规则数, 名字桶数, cookie_any 规则数, rest 规则数)`。
+    pub fn cookie_index_census(&self) -> (usize, usize, usize, usize) {
+        (
+            self.cookie_indexed,
+            self.cookie_by_name.len(),
+            self.cookie_any.len(),
+            self.generic_always_rest.len(),
+        )
+    }
+
     /// 带文档主机提示的 `get_filtered`：generic 段按 `$domain` 分片直达候选。
     ///
     /// `doc_host` 必须与 `$domain` 判定所用主机一致（`ReqCtx::request_domain_host`：
@@ -1230,6 +1385,28 @@ impl<T: PatternedRule> FrozenRuleStore<T> {
     where
         F: Fn(&T) -> bool,
     {
+        self.get_filtered_hosts_with_extra(url, doc_host, prefilter, &[])
+    }
+
+    /// 2026-12-16 `$cookie` 名字反查版：同 [`Self::get_filtered_hosts`]，并把 `extra`
+    /// （`cookie_by_name` 命中的 `generic` 下标）并入候选集。
+    ///
+    /// `extra` 在 `sort_unstable()+dedup()` 之前追加，因此候选仍按装载序升序、重复下标被
+    /// 去重，`prefilter` 逐条复核 ⇒ 结果集与顺序同全扫（见 `cookie_index_keys` 的超集论证）。
+    ///
+    /// 集成预演（B05 隔离版，2026-12-16）：本分支基于 d610294（不含 B05），故无
+    /// `target_host` 参数与 `generic_by_*_any` 目标域桶查询；若 B05 获批合入，需在此恢复
+    /// `target_host` 参数、`let target = ...` 与 any 桶查询（见 final/INTEGRATION_NEXT_TOPOLOGY.md）。
+    pub fn get_filtered_hosts_with_extra<F>(
+        &self,
+        url: &str,
+        doc_host: Option<&str>,
+        prefilter: F,
+        extra: &[u32],
+    ) -> Vec<T>
+    where
+        F: Fn(&T) -> bool,
+    {
         let Some(host) = doc_host else {
             return self.get_filtered(url, prefilter);
         };
@@ -1238,8 +1415,17 @@ impl<T: PatternedRule> FrozenRuleStore<T> {
         #[cfg(test)]
         let __seg_t0 = std::time::Instant::now();
         let host = host.to_ascii_lowercase();
-        let mut cand: Vec<u32> = Vec::with_capacity(self.generic_always.len() + 64);
+        let mut cand: Vec<u32> =
+            Vec::with_capacity(self.generic_always.len() + extra.len() + 64);
         cand.extend_from_slice(&self.generic_always_rest);
+        // 2026-12-16 `$cookie`：恒评面（generic/regexp/混合/带查询修饰符的 cookie 规则）＋
+        // 名字反查命中的精确 cookie 规则。二者与 `generic_always_rest` 的并集＝旧扫描面。
+        if !self.cookie_any.is_empty() {
+            cand.extend_from_slice(&self.cookie_any);
+        }
+        if !extra.is_empty() {
+            cand.extend_from_slice(extra);
+        }
 
         // 2026-12-12：match-all＋纯 Exact `$removeparam` 的 generic 规则按 query 参数名反查
         // （Go `actionindex.go` 的 `collectRemoveparamCandidates` 同构）。超集安全：这些规则

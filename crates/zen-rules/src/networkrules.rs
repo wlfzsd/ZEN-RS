@@ -1153,12 +1153,27 @@ impl NetworkRules {
         // `max_age` 的 `$cookie`）。它们在 `finish_modify_req` 中既不拦截、不改写请求也不
         // 重定向，只会被逐条空转（corpus-app11 实测 435 条候选/请求全部是通用 `$cookie`
         // 规则）；按 `rule.rs` 的 `may_affect_request` 说明，请求侧结果与保留全部候选时逐位相同。
-        let primary: Vec<RuleHandle> = snapshot.primary.get_filtered_hosts(&url, ctx.request_domain_host(), |rule| {
-            rule.may_affect_request(req)
-                && rule.may_modify_req(raw_query)
-                && rule.prefilter_req_ctx(&ctx)
-                && !disabled.is_some_and(|state| state.is_disabled(rule, ctx.document_host()))
-        });
+        // 2026-12-16 `$cookie` 精确名反查：仅当请求 `Cookie` 头出现同名 cookie 时才把
+        // `cookie_by_name` 命中的 generic 下标并入候选（`ZEN_COOKIE_INDEX=0` 时表为空、恒不
+        // 追加）；其余规则（非精确/混合/带查询修饰符的 `$cookie` 及非 cookie 规则）仍走原
+        // 候选面。候选仍走同一排序去重与完整 prefilter，结果集与全扫逐位一致。
+        let mut cookie_extra: Vec<u32> = Vec::new();
+        snapshot
+            .primary
+            .request_cookie_candidates(req, &mut cookie_extra);
+        let primary: Vec<RuleHandle> = snapshot
+            .primary
+            .get_filtered_hosts_with_extra(
+                &url,
+                ctx.request_domain_host(),
+                |rule| {
+                    rule.may_affect_request(req)
+                        && rule.may_modify_req(raw_query)
+                        && rule.prefilter_req_ctx(&ctx)
+                        && !disabled.is_some_and(|state| state.is_disabled(rule, ctx.document_host()))
+                },
+                &cookie_extra,
+            );
 
         if primary.is_empty() {
             return ApplyReqResult::default();
@@ -1493,11 +1508,24 @@ impl NetworkRules {
         // 上游 #851 的 action 前置闸门：响应侧只有动作修饰符能改响应，无 action 的主规则
         // 既不改写、也不会让 `finish_modify_res` 提前返回（取消逻辑在尾段），跳过它们等价。
         // 例外规则**不加**这道限制（`@@` 必须能取消任意主规则）。
-        let primary: Vec<RuleHandle> = snapshot.primary.get_filtered_hosts(&url, ctx.request_domain_host(), |rule| {
-            rule.may_modify_res()
-                && rule.prefilter_res_ctx(Some(&ctx), res)
-                && !disabled.is_some_and(|state| state.is_disabled(rule, ctx.document_host()))
-        });
+        // 2026-12-16 `$cookie` 精确名反查（响应侧）：遍历全部 `Set-Cookie` 取名字，命中
+        // `cookie_by_name` 的下标并入候选；非精确/混合的 `$cookie` 规则在 `cookie_any` 恒评。
+        let mut cookie_extra: Vec<u32> = Vec::new();
+        snapshot
+            .primary
+            .response_cookie_candidates(res, &mut cookie_extra);
+        let primary: Vec<RuleHandle> = snapshot
+            .primary
+            .get_filtered_hosts_with_extra(
+                &url,
+                ctx.request_domain_host(),
+                |rule| {
+                    rule.may_modify_res()
+                        && rule.prefilter_res_ctx(Some(&ctx), res)
+                        && !disabled.is_some_and(|state| state.is_disabled(rule, ctx.document_host()))
+                },
+                &cookie_extra,
+            );
 
         if primary.is_empty() {
             return Ok(Vec::new());
@@ -4423,6 +4451,13 @@ pub(crate) mod fastpath_probe {
                 crate::store::store_seg::GENERIC_CANDS
                     .load(std::sync::atomic::Ordering::Relaxed),
                 crate::store::store_seg::REQS.load(std::sync::atomic::Ordering::Relaxed),
+            );
+            // 2026-12-16 `$cookie` 反查索引画像：indexed=进名字表规则数、name_keys=名字桶数、
+            // cookie_any=恒评 cookie 规则数、rest=余下扫描面。
+            let cc = snapshot.primary.cookie_index_census();
+            println!(
+                "FASTPATH cookie_index_census {{\"indexed\":{},\"name_keys\":{},\"cookie_any\":{},\"rest\":{}}}",
+                cc.0, cc.1, cc.2, cc.3
             );
         }
         {

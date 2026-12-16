@@ -328,6 +328,50 @@ fn set_cookie_name(value: &str) -> Option<String> {
     Some(name.trim().to_string())
 }
 
+/// 2026-12-16 `$cookie` 名字反查索引（只读 helper）：收集请求 `Cookie` 头里出现的全部 cookie 名。
+///
+/// 口径与 [`Cookie::modify_req`] 完全一致：只读 `to_str()` 合法的 `Cookie` 头行；每行按 `;`
+/// 切段，名字取首个 `=` 之前（无 `=` 则整段）并 `trim()`；空名字不收集（精确名规则不会命中
+/// 空名，`parse` 也不接受空名字）。返回借用切片，零分配；是否真正应用仍由完整
+/// `prefilter`/`modify_req` 复核。
+pub(crate) fn request_cookie_names<'a>(req: &'a ReqInfo, out: &mut Vec<&'a str>) {
+    out.clear();
+    for value in req.headers.get_all("Cookie").iter() {
+        let Ok(line) = value.to_str() else {
+            continue;
+        };
+        for part in line.split(';') {
+            let name = match part.split_once('=') {
+                Some((name, _)) => name.trim(),
+                None => part.trim(),
+            };
+            if !name.is_empty() {
+                out.push(name);
+            }
+        }
+    }
+}
+
+/// 2026-12-16 `$cookie` 名字反查索引（只读 helper）：收集响应全部 `Set-Cookie` 行里的 cookie 名。
+///
+/// 与 [`Cookie::modify_res`] 的 `set_cookie_name` 同口径：只读 `to_str()` 合法的行；取分号前
+/// 首段、首个 `=` 之前的名字并 `trim()`；无 `=` 的行无名（`modify_res` 也不会改写它）。
+pub(crate) fn response_cookie_names<'a>(res: &'a ResInfo, out: &mut Vec<&'a str>) {
+    out.clear();
+    for value in res.headers.get_all("Set-Cookie").iter() {
+        let Ok(line) = value.to_str() else {
+            continue;
+        };
+        let before_semicolon = line.split(';').next().unwrap_or("");
+        if let Some((name, _)) = before_semicolon.split_once('=') {
+            let name = name.trim();
+            if !name.is_empty() {
+                out.push(name);
+            }
+        }
+    }
+}
+
 /// 生成 HTTP 日期格式（`Thu, 01 Jan 1970 00:00:00 GMT`）。
 fn format_http_date(value: OffsetDateTime) -> String {
     let weekday = match value.weekday() {
@@ -363,4 +407,77 @@ fn format_http_date(value: OffsetDateTime) -> String {
         value.minute(),
         value.second()
     )
+}
+
+#[cfg(test)]
+mod cookie_name_extract_tests {
+    use super::*;
+    use http::HeaderValue;
+    use zen_core::types::ReqInfo;
+
+    fn request_names(lines: &[&str]) -> Vec<String> {
+        let mut req = ReqInfo::new(http::Method::GET, "https://example.com/");
+        for line in lines {
+            req.headers
+                .append("Cookie", HeaderValue::from_str(line).unwrap());
+        }
+        let mut out = Vec::new();
+        request_cookie_names(&req, &mut out);
+        out.into_iter().map(str::to_string).collect()
+    }
+
+    fn response_names(lines: &[&str]) -> Vec<String> {
+        let mut res = ResInfo::new(200);
+        for line in lines {
+            res.headers
+                .append("Set-Cookie", HeaderValue::from_str(line).unwrap());
+        }
+        let mut out = Vec::new();
+        response_cookie_names(&res, &mut out);
+        out.into_iter().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn request_names_follow_modify_req_parsing() {
+        assert_eq!(
+            request_names(&["a=1; b=2; c; =x; d = 3; e=4=5"]),
+            vec!["a", "b", "c", "d", "e"]
+        );
+        assert_eq!(request_names(&["  a = 1 ;\tb=2"]), vec!["a", "b"]);
+        assert_eq!(request_names(&[]), Vec::<String>::new());
+        assert_eq!(request_names(&["; ;"]), Vec::<String>::new());
+        // 多行 Cookie：两行都收集（modify_req 也是逐行 `get_all` 处理）。
+        assert_eq!(request_names(&["a=1", "b=2; c=3"]), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn response_names_follow_set_cookie_name() {
+        let lines = [
+            "sid=abc; Path=/; HttpOnly",
+            "tracker=1; Domain=.example.com",
+            "noeq",
+            " lead =  x ; Secure",
+            "empty=",
+            "a=b=c; x=y",
+            "=novalue",
+        ];
+        let mut res = ResInfo::new(200);
+        for line in lines {
+            res.headers
+                .append("Set-Cookie", HeaderValue::from_str(line).unwrap());
+        }
+        let mut out = Vec::new();
+        response_cookie_names(&res, &mut out);
+        let expected: Vec<String> = lines
+            .iter()
+            .filter_map(|line| set_cookie_name(line))
+            .filter(|name| !name.is_empty())
+            .collect();
+        assert_eq!(out, expected);
+        assert_eq!(
+            out,
+            vec!["sid", "tracker", "lead", "empty", "a"],
+            "名字口径应与 modify_res 的 set_cookie_name 同源"
+        );
+    }
 }
