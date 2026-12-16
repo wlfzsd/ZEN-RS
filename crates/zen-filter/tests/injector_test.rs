@@ -290,7 +290,15 @@ fn extended_css_rule_is_served_as_asset() {
         .asset_bytes("example.com", "/extendedcss.js")
         .expect("扩展选择器必须产出 /extendedcss.js");
     let text = String::from_utf8(asset).unwrap();
-    assert!(text.contains("window.extendedCSS("), "资产必须调用运行时");
+    assert!(
+        text.starts_with("(()=>{var extendedCSS=function()"),
+        "bundle 必须在官方外层 IIFE 内（不暴露全局 var extendedCSS）"
+    );
+    assert!(
+        text.contains("\nextendedCSS("),
+        "资产必须在同一 IIFE 内直接调用 extendedCSS（官方 extendedcss/injector.go:88-95）"
+    );
+    assert!(!text.contains("window.extendedCSS("), "不得调用旧版 window.extendedCSS 全局");
     assert!(text.contains("div:has-text(Sponsored)"), "规则必须被转义进调用参数");
 }
 
@@ -509,11 +517,16 @@ fn extended_css_asset_wraps_bundle_with_json_rules() {
     inj.add_rule("example.com#?#div:has-text(ad)", true).unwrap();
     let bytes = inj.asset_bytes("example.com", EXTENDED_CSS_PATH).unwrap();
     let text = String::from_utf8(bytes).unwrap();
-    assert!(text.len() > 200_000, "必须包含 Go 的 extendedcss bundle");
+    assert!(text.len() > 200_000, "必须包含 Go 的 extendedcss bundle（master cda33d2，212,076 B）");
     assert!(
-        text.contains(r#"(()=>{window.extendedCSS("div:has-text(ad)")})();"#),
-        "规则串必须 JSON 转义后交给 window.extendedCSS"
+        text.starts_with("(()=>{var extendedCSS=function()"),
+        "bundle 必须在官方外层 IIFE 内"
     );
+    assert!(
+        text.ends_with("\nextendedCSS(\"div:has-text(ad)\")})();"),
+        "包络必须与官方 extendedcss/injector.go:88-95 一致（外层 IIFE + 直接调用 + JSON 转义规则）"
+    );
+    assert!(!text.contains("window.extendedCSS("), "不得调用旧版全局");
     assert!(inj
         .asset_bytes("other.com", EXTENDED_CSS_PATH)
         .is_none());
