@@ -1,12 +1,13 @@
 //! 配置迁移验收测试（独立集成测试，避免与 `src/migrations.rs` 内置单测双写）。
 //!
 //! 覆盖 lead 要求的三件事：
-//! 1. 16 条迁移**逐条幂等**：第一次按夹具迁移，第二次断言 `Config` 快照相等；
+//! 1. 18 条迁移**逐条幂等**：第一次按夹具迁移，第二次断言 `Config` 快照相等；
 //! 2. `last_migration` 版本门：旧版本只跑更新版本、等于/大于跳过、非法标记整轮跳过；
 //! 3. 未知字段原样保留 + 标记只升不降（对应 `docs/BUGS.md` BUG-19（P1 老配置丢规则）/
 //!    BUG-20（P2 marker 降级）/BUG-21（P3 未知字段丢失）；2026-12-09 实现已修，本文件常开验收）。
 //!
-//! 依据：`zen-desktop/internal/config/migrations.go:26-453`（16 条表与 RunMigrations）、
+//! 依据：`zen-desktop/internal/config/legacy_migrations.go`（18 条 legacy 表、
+//! `runLegacyMigrations` 与 `writeLastMigration`；v0.31.2/master 同）、
 //! `crates/zen-core/src/migrations.rs`（表/执行器/逐条实现）、
 //! `crates/zen-core/src/config.rs`（`run_startup_migrations`）。
 
@@ -82,7 +83,7 @@ const STALE_ANTI_ADBLOCK: &str =
     "https://raw.githubusercontent.com/olegwukr/polish-privacy-filters/master/anti-adblock.txt";
 
 // ---------------------------------------------------------------------------
-// 1) 16 条迁移逐条幂等
+// 1) 18 条迁移逐条幂等
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -257,6 +258,37 @@ fn v0_25_0_idempotent_windows_noop() {
     assert_second_run_no_change(&mut c, "v0.25.0");
 }
 
+#[test]
+fn v0_26_1_idempotent_noop() {
+    // 官方 v0.26.1 给缺 keyStorage 的配置补 "disk"；Rust 无该字段（硬件密钥未实现），
+    // 迁移条目保留为空操作，只推进版本门。
+    let mut c = Config::default();
+    assert!(apply_result(&mut c, "v0.26.1").is_ok(), "v0.26.1 应为 no-op");
+    assert_second_run_no_change(&mut c, "v0.26.1");
+}
+
+#[test]
+fn v0_27_0_idempotent_migrates_urls_and_dedupes() {
+    let mut c = Config::default();
+    c.filter.filter_lists = vec![
+        list(BASE, FilterListType::Ads, true),
+        list(SPYWARE, FilterListType::Privacy, true),
+        list("https://example.invalid/keep.txt", FilterListType::Custom, true),
+    ];
+    apply(&mut c, "v0.27.0");
+    assert_eq!(
+        c.filter.filter_lists[0].url,
+        "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/platforms/windows/filters/2.txt"
+    );
+    assert!(c.filter.filter_lists[0].enabled);
+    assert_eq!(
+        c.filter.filter_lists[1].url,
+        "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/platforms/windows/filters/3.txt"
+    );
+    assert_eq!(c.filter.filter_lists[2].url, "https://example.invalid/keep.txt");
+    assert_second_run_no_change(&mut c, "v0.27.0");
+}
+
 // ---------------------------------------------------------------------------
 // 2) last_migration 版本门
 // ---------------------------------------------------------------------------
@@ -266,7 +298,7 @@ fn gate_old_marker_runs_only_newer_versions() {
     let mut c = Config::default();
     let run = migrations::run_migrations(&mut c, "v0.19.0");
     assert!(run.parsed);
-    assert_eq!(run.applied, vec!["v0.21.0", "v0.22.0", "v0.25.0"]);
+    assert_eq!(run.applied, vec!["v0.21.0", "v0.22.0", "v0.25.0", "v0.26.1", "v0.27.0"]);
     assert!(run.failed.is_empty());
 }
 
@@ -298,10 +330,10 @@ fn gate_invalid_marker_skips_all() {
 }
 
 #[test]
-fn gate_pre_migration_version_runs_all_16() {
+fn gate_pre_migration_version_runs_all_18() {
     let mut c = Config::default();
     let run = migrations::run_migrations(&mut c, PRE_MIGRATION_VERSION);
-    assert_eq!(run.applied.len(), 16, "16 条迁移都应执行");
+    assert_eq!(run.applied.len(), 18, "18 条迁移都应执行");
     assert!(run.failed.is_empty(), "空配置上不应失败: {:?}", run.failed);
 }
 
@@ -445,9 +477,46 @@ fn newer_marker_is_not_downgraded_by_startup_migrations() {
     assert_eq!(
         std::fs::read_to_string(dir.join("last_migration")).unwrap().trim(),
         "v0.30.0",
-        "只升不降：更高版本 marker 不得被写回 v0.25.1"
+        "只升不降：更高版本 marker 不得被写回 v0.27.0"
     );
     assert_eq!(before, std::fs::read(dir.join("config.json")).unwrap());
+}
+
+/// 官方 v0.27.0 的升级路径验收：Go/官方 v0.25.x–v0.26.x 写出的 `last_migration=v0.26.0`
+/// 配置启动时必须经过 v0.26.1（no-op）与 v0.27.0（URL 迁移），且升级只发生一次。
+#[test]
+fn store_upgrade_from_v0260_replaces_adguard_urls_once() {
+    let dir = unique_dir("migrations-it-v0270-store");
+    let legacy = serde_json::json!({
+        "filter": {"filterLists": [
+            {"name": "AdGuard Base filter", "type": "ads", "url": BASE, "enabled": true, "trusted": true},
+            {"name": "AdGuard Spyware filter", "type": "privacy", "url": SPYWARE, "enabled": true}
+        ]}
+    });
+    std::fs::write(dir.join("config.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+    std::fs::write(dir.join("last_migration"), "v0.26.0").unwrap();
+
+    let store = ConfigStore::load_from(&dir).expect("load");
+    let run = store.run_startup_migrations();
+    assert_eq!(run.applied, vec!["v0.26.1", "v0.27.0"]);
+    assert!(run.failed.is_empty());
+    let cfg = store.snapshot();
+    assert_eq!(
+        cfg.filter.filter_lists[0].url,
+        "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/platforms/windows/filters/2.txt"
+    );
+    assert_eq!(cfg.filter.filter_lists[0].name, "AdGuard Base filter");
+    assert!(cfg.filter.filter_lists[0].trusted);
+    assert_eq!(
+        cfg.filter.filter_lists[1].url,
+        "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/platforms/windows/filters/3.txt"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("last_migration")).unwrap().trim(),
+        "v0.27.0"
+    );
+    let rerun = store.run_startup_migrations();
+    assert!(rerun.applied.is_empty(), "升级后不得二次迁移");
 }
 
 /// P3：`save_locked` 直接 `serde_json::to_vec(Config)`，加载文档里的未知键在迁移落盘时丢失。
@@ -499,7 +568,7 @@ fn unknown_fields_survive_migration_save() {
 // ---------------------------------------------------------------------------
 
 /// 真实形状的 v0.15 配置（`config.json` 存在但缺 `last_migration` ⇒ 从 `v0.0.0` 重放全部
-/// 16 条迁移），跑完必须：
+/// 18 条迁移），跑完必须：
 /// - `routing.apps` / `routing.mode` / `ignoredHosts` / 自定义端口 / `rules` /
 ///   `filterLists` / `regexFallback` / `upstream` 逐值不变；
 /// - 只有迁移新增的字段被填（`filter.assetPort`、新增列表）；

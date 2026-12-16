@@ -1230,7 +1230,7 @@ fn log_go_config_warnings(path: &Path, warnings: &[String]) {
 /// 历史上迁移曾改写字段（见 `docs/CONFIG_MIGRATION_FIX.md`），所以导入后必须置标记。
 ///
 /// **为什么不直接复制 Go 的 `last_migration`**：Go 版本号（实测 `v3.2.3`）与本移植的
-/// `CONFIG_COMPAT_VERSION`（`v0.25.1`）不是同一序列，复制过来会让「3.2.3 > 0.26.0」，
+/// `CONFIG_COMPAT_VERSION`（`v0.27.0`，官方 legacy 表末版）不是同一序列，复制过来会让「3.2.3 > 0.27.0」，
 /// 本程序后续迁移被永久跳过。导入的 Go 配置已经比本移植的迁移链新，正确语义是
 /// 「已处于当前兼容版本」——只写当前版本；目标标记更新时不降级。
 fn write_local_migration_marker(local_dir: &Path) {
@@ -2746,7 +2746,10 @@ mod tests {
         std::fs::write(t.join("last_migration"), b"v0.19.0").unwrap();
         let store2 = ConfigStore::load_from(&t).expect("reload");
         let run = store2.run_startup_migrations();
-        assert_eq!(run.applied, vec!["v0.21.0", "v0.22.0", "v0.25.0"]);
+        assert_eq!(
+            run.applied,
+            vec!["v0.21.0", "v0.22.0", "v0.25.0", "v0.26.1", "v0.27.0"]
+        );
         // v0.21.0 会把 Zen 列表域名换成 irbis-sh（当前默认值本来就是 irbis-sh，
         // 这里只断言迁移后标记被推进到兼容版本，幂等不再重复迁移）。
         assert_eq!(
