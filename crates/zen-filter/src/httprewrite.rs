@@ -23,8 +23,12 @@
 //!   解出**整条编码链**（右→左），改写后按**原链**（左→右）重编码并保留原
 //!   `Content-Encoding` 头；这样客户端拿到的仍是自己能解的同一编码。
 //!   同时补 `x-gzip` 别名与 `deflate` 的 zlib 包裹/裸流两形态（Go 只认裸流）。
-//! * 字符集仍只支持 UTF-8：Go 用 `charset.NewReader` 把 GBK 等转成 UTF-8
-//!   （`rawbody.go:95-99`），本实现不做转码，非 UTF-8 一律放弃改写、原样透传。
+//! * 字符集：对齐 Go zen-plus `internal/httprewrite/rawbody.go:224-323`
+//!   （`openRawBody` / `bodyCharsetCodec` / `newDecodedReader`）——GBK/Shift_JIS/
+//!   windows-125x/UTF-16 等非 UTF-8 响应按声明字符集（或嗅探结果）解码成 UTF-8 供改写，
+//!   写出时旧式编码重编码回原字符集并保留原 `Content-Type`，UTF-16/嗅探命中编码转
+//!   UTF-8 并改标 charset。实现见 [`crate::charset`]；与 Go 的安全边界差异（嗅探未检出
+//!   按严格 UTF-8、不可表示字符拒绝改写）见该模块头。
 //! * 解码失败（数据损坏/截断/超限）返回 `Err`，调用方（[`crate::injector::CosmeticInjector`]）
 //!   原样透传原始字节——绝不把半截内容发给客户端（Go 侧错误向上返回后同样跳过改写，
 //!   见 `rawbody.go:56-64`）。
@@ -32,6 +36,8 @@
 use std::io::{Read, Write};
 
 use zen_core::types::ResInfo;
+
+use crate::charset::CharsetPlan;
 
 /// 解压后正文上限（防压缩炸弹：几 KB 的压缩体可以膨胀成 GB 级内存）。
 ///
@@ -96,6 +102,8 @@ pub struct DecodedBody {
     pub text: String,
     /// 原响应的编码链（左→右）；空表示 identity。
     pub codings: Vec<ContentCoding>,
+    /// 字符集处理计划（解码来源 + 写出时要做的转码/改标），见 [`CharsetPlan`]。
+    pub charset: CharsetPlan,
 }
 
 impl DecodedBody {
@@ -106,8 +114,26 @@ impl DecodedBody {
     /// 直接原样返回（不再为整页多分配一份 1.5MB 的 `to_vec`），压缩时以入参为新缓冲起点。
     /// 调用方（`injector.rs`）在此之后不再使用 `RewrittenBody.bytes`，字节语义与旧实现相同。
     pub fn encode(&self, payload: Vec<u8>) -> Result<Vec<u8>, RawBodyError> {
-        encode_with_codings(&self.codings, payload)
+        encode_with_plan(&self.codings, self.charset, payload)
     }
+}
+
+/// 按显式「编码链 + 字符集计划」把改写后的 UTF-8 文本重编码成线上字节。
+///
+/// 顺序与 Go `rawBody` 一致：先字符集编码（旧式编码回原字符集；UTF-8/ToUtf8 原样），
+/// 再按 `Content-Encoding` 链（左→右）压缩。`Keep` 时零额外拷贝（沿用旧行为）。
+pub fn encode_with_plan(
+    codings: &[ContentCoding],
+    charset: CharsetPlan,
+    payload: Vec<u8>,
+) -> Result<Vec<u8>, RawBodyError> {
+    let transcoded = if charset == CharsetPlan::Keep {
+        payload
+    } else {
+        let text = String::from_utf8(payload).map_err(|_| RawBodyError::InvalidUtf8)?;
+        crate::charset::encode_from_utf8(charset, &text)?
+    };
+    encode_with_codings(codings, transcoded)
 }
 
 /// 按显式编码链（左→右）重编码正文。
@@ -141,7 +167,8 @@ pub enum RawBodyError {
     UnsupportedEncoding(String),
     /// `Content-Encoding` 层数超过 `MAX_ENCODING_LAYERS`。
     TooManyEncodings { count: usize },
-    /// `Content-Type` 的 charset 不是 UTF-8。
+    /// `Content-Type` 的 charset 不受支持（旧版本对一切非 UTF-8 charset 返回该错误；
+    /// 现由 [`crate::charset`] 转码/嗅探/严格 UTF-8 路径取代，保留变体以兼容外部匹配）。
     UnsupportedCharset(String),
     /// 正文不是合法 UTF-8。
     InvalidUtf8,
@@ -183,23 +210,18 @@ impl std::fmt::Display for RawBodyError {
 
 impl std::error::Error for RawBodyError {}
 
-/// 取可改写的 UTF-8 正文与「原编码链」。
+/// 取可改写的 UTF-8 正文、原编码链与字符集计划。
 ///
 /// 解码顺序与 HTTP 语义一致：`Content-Encoding: gzip, br` 表示先 gzip 后 br，
 /// 所以解码从右到左（先 br 再 gzip）；返回值里的 `codings` 已转回从左到右的顺序，
 /// 调用方改写后用 [`DecodedBody::encode`] 即可得到与原响应同编码的 body。
 ///
+/// 字符集：解压后按 [`crate::charset::resolve_plan`] 决定（声明旧式编码 → 解码供改写，
+/// 写出时重编码回原字符集；UTF-16/嗅探命中 → UTF-8 + 改标；其余严格 UTF-8）。
+///
 /// `Err` 表示应跳过注入并按原样转发——调用方**不得**修改响应体。
 pub fn decode_body(res: &ResInfo) -> Result<DecodedBody, RawBodyError> {
     let tokens = parse_encoding_header(res.header("Content-Encoding"))?;
-
-    // 先判字符集：非 UTF-8 页面即使解压成功也不能改写（转码不在本次范围），
-    // 提前失败可以避免对 GBK 大页面白做一次解压。
-    if let Some(charset) = content_type_charset(res) {
-        if !charset.eq_ignore_ascii_case("utf-8") && !charset.eq_ignore_ascii_case("utf8") {
-            return Err(RawBodyError::UnsupportedCharset(charset));
-        }
-    }
 
     let mut data = res.body.clone();
     let mut applied: Vec<ContentCoding> = Vec::with_capacity(tokens.len());
@@ -230,10 +252,14 @@ pub fn decode_body(res: &ResInfo) -> Result<DecodedBody, RawBodyError> {
     // 解码是右→左，重编码要左→右。
     applied.reverse();
 
-    let text = String::from_utf8(data).map_err(|_| RawBodyError::InvalidUtf8)?;
+    // 字符集判定必须在解压之后（缺失/未知 charset 的 `<meta>` 嗅探要读解压后的正文；
+    // Go `openRawBody` 同样先建解压 reader 再交给 `charset.NewReader` 嗅探）。
+    let charset = crate::charset::resolve_plan_for_response(res, &data);
+    let text = crate::charset::decode_to_utf8(charset, data)?;
     Ok(DecodedBody {
         text,
         codings: applied,
+        charset,
     })
 }
 
@@ -347,17 +373,6 @@ fn encode_error(coding: ContentCoding, e: std::io::Error) -> RawBodyError {
         encoding: coding.name().to_string(),
         detail: e.to_string(),
     }
-}
-
-fn content_type_charset(res: &ResInfo) -> Option<String> {
-    let ct = res.header("Content-Type")?;
-    for part in ct.split(';').skip(1) {
-        let (key, value) = part.trim().split_once('=')?;
-        if key.trim().eq_ignore_ascii_case("charset") {
-            return Some(value.trim().trim_matches('"').to_string());
-        }
-    }
-    None
 }
 
 /// ASCII 大小写不敏感地在 `haystack` 中找 `needle` 的字节位置。

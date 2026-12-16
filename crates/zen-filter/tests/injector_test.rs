@@ -453,10 +453,11 @@ fn inject_falls_back_to_html_then_body_then_prepend() {
 }
 
 #[test]
-fn injection_skipped_for_compressed_body_or_non_utf8_charset() {
+fn injection_skipped_for_compressed_body_and_transcodes_non_utf8_charsets() {
     let inj = injector();
     inj.add_rule("example.com##.ad", true).unwrap();
 
+    // 坏压缩体：解不开就放弃注入、原样透传（不碰 body/头）。
     let mut res = html_res("<html><head></head></html>");
     res.set_header("Content-Encoding", "gzip");
     let report = inj.inject_into_response("example.com", &mut res).unwrap();
@@ -467,15 +468,54 @@ fn injection_skipped_for_compressed_body_or_non_utf8_charset() {
         .unwrap()
         .contains("content-encoding"));
 
-    let mut res = html_res("<html><head></head></html>");
+    // 2026-12-16 Go zen-plus 对齐（873a144 `internal/httprewrite/rawbody.go:285-314`
+    // `bodyCharsetCodec`）：GBK 页面不再跳过注入——按 GBK 解码 → 注入 → 重编码回 GBK，
+    // 原 `Content-Type: ...; charset=gbk` 原样保留（旧实现会跳过或强标 utf-8 导致乱码）。
+    let original =
+        "<html><head><title>中文标题</title></head><body><p>广告内容</p></body></html>";
+    let gbk_plan = zen_filter::charset::resolve_plan(Some("text/html; charset=gbk"), b"");
+    let gbk_bytes = zen_filter::charset::encode_from_utf8(gbk_plan, original).expect("GBK 编码");
+    let mut res = ResInfo::new(200);
     res.set_header("Content-Type", "text/html; charset=gbk");
+    res.body = gbk_bytes.clone();
     let report = inj.inject_into_response("example.com", &mut res).unwrap();
-    assert!(!report.inserted);
-    assert!(report
-        .skipped_reason
-        .as_deref()
-        .unwrap()
-        .contains("charset"));
+    assert!(report.inserted, "GBK 页面应可注入: {report:?}");
+    assert_eq!(
+        res.header("Content-Type"),
+        Some("text/html; charset=gbk"),
+        "旧式编码必须保留原 Content-Type（不得改标 utf-8）"
+    );
+    let decoded = zen_filter::charset::decode_to_utf8(gbk_plan, res.body.clone())
+        .expect("注入后应仍是合法 GBK");
+    assert!(decoded.contains("<link"), "应插入样式资产标签: {decoded}");
+    assert!(
+        decoded.contains("中文标题") && decoded.contains("广告内容"),
+        "原中文内容不得损坏: {decoded}"
+    );
+    assert_ne!(res.body, gbk_bytes, "正文应有实际注入改动");
+
+    // UTF-16 声明：解码注入后写 UTF-8 并把 charset 改标成 utf-8
+    // （Go `bodyCharsetCodec` 的 `rewriteCharset="utf-8"` 分支）。
+    let original = "<html><head><title>中文</title></head><body>内容</body></html>";
+    let mut utf16 = vec![0xFFu8, 0xFE];
+    for unit in original.encode_utf16() {
+        utf16.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut res = ResInfo::new(200);
+    res.set_header("Content-Type", "text/html; charset=utf-16le");
+    res.body = utf16;
+    let report = inj.inject_into_response("example.com", &mut res).unwrap();
+    assert!(report.inserted, "UTF-16 页面应可注入: {report:?}");
+    assert_eq!(
+        res.header("Content-Type"),
+        Some("text/html; charset=utf-8"),
+        "UTF-16 转 UTF-8 后必须改标 charset=utf-8"
+    );
+    let body = String::from_utf8(res.body.clone()).expect("注入后应为 UTF-8");
+    assert!(
+        body.contains("<link") && body.contains("中文") && body.contains("内容"),
+        "body={body}"
+    );
 }
 
 #[test]

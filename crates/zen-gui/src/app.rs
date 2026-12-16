@@ -1171,11 +1171,17 @@ impl GuiApp {
         ctx.request_repaint();
     }
 
-    /// 导入配置后重启自身：先拉起一个延迟 2 秒的替换进程，再走正常退出（还原系统代理、撤托盘）。
+    /// 导入配置后重启自身：先拉起一个延迟 1.5 秒的替换进程，再走正常退出（还原系统代理、撤托盘）。
     ///
-    /// 延迟 2 秒的原因：单实例互斥——新进程若立刻启动会判定"已有实例"而只唤醒旧窗口；
+    /// 延迟 1.5 秒的原因：单实例互斥——新进程若立刻启动会判定"已有实例"而只唤醒旧窗口；
     /// 等旧进程退出后再启动才干净。
+    /// 参数口径对齐 Go `upstreamchain`/重启实现（官方 #799 / 1671b9f）：重启是用户发起的，
+    /// 新实例总是开窗可见（**不**沿用 `--hidden`）；仅在重启请求时代理正在运行才传
+    /// `--start`，让新实例恢复代理运行状态（Go `RunPendingRestart`：`if start { args =
+    /// []string{"--start"} }`；`--hidden` deliberately not carried over）。
     fn spawn_restart(&mut self, ctx: &egui::Context) {
+        // 代理是否在运行：与底栏启停按钮同一来源（`self.view.running()` ← `snap.running`）。
+        let proxy_on = self.view.running();
         match std::env::current_exe() {
             Ok(path) => {
                 // 防御: 旧实现把 `cmd /C "timeout … & start \"\" \"<exe>\""` 整串交给 cmd，
@@ -1184,7 +1190,7 @@ impl GuiApp {
                 // 不再依赖 cmd 的引号规则。
                 // | 依据: crates/zen-gui/src/open_url.rs:27-41（同一项目里已验证的 argv 分离写法）
                 // | 移除: 主程序支持「等旧实例退出再接管」的单实例握手后
-                let (program, args) = restart_command_line(&path);
+                let (program, args) = restart_command_line(&path, proxy_on);
                 let mut command = std::process::Command::new(&program);
                 command.args(&args);
                 #[cfg(windows)]
@@ -1195,7 +1201,7 @@ impl GuiApp {
                 }
                 match command.spawn() {
                     Ok(_) => zen_core::zlog_info!(
-                        "导入配置后重启：已在 1.5 秒后拉起新实例（{}）",
+                        "导入配置后重启：已在 1.5 秒后拉起新实例（{}，proxy_on={proxy_on}，参数口径对齐 Go 1671b9f：始终开窗可见，仅代理在跑时传 --start）",
                         path.display()
                     ),
                     Err(err) => {
@@ -1323,11 +1329,20 @@ pub(crate) fn test_view() -> AppView {
 /// 「导入配置后重启」用的命令行：argv 分离，不再让 cmd 处理引号。
 ///
 /// 结构＝`powershell -NoProfile -WindowStyle Hidden -Command "Start-Sleep -Milliseconds 1500;
-/// Start-Process -FilePath '<exe>'"`。需要"先等旧实例退出再拉起"（单实例互斥），
+/// Start-Process -FilePath '<exe>' [-ArgumentList '--start']"`。需要"先等旧实例退出再拉起"（单实例互斥），
 /// 而旧写法把整串交给 `cmd /C`，Rust 又对含引号的参数再转义一层 ⇒ cmd 收到被拆坏的路径，
 /// 用户实测弹「Windows 系统找不到 \\」（2026-12-13）。
-fn restart_command_line(exe: &std::path::Path) -> (String, Vec<String>) {
+///
+/// `proxy_on`（重启请求时代理是否在运行）对齐 Go 1671b9f / `RunPendingRestart`：
+/// 仅当为 `true` 时追加 `--start`，让新实例恢复代理运行；`--hidden` 一律不传（重启是
+/// 用户发起的，窗口必须可见）；其余旧 argv 一概不沿用。
+fn restart_command_line(exe: &std::path::Path, proxy_on: bool) -> (String, Vec<String>) {
     let quoted = exe.to_string_lossy().replace('\'', "''");
+    let start_arg = if proxy_on {
+        " -ArgumentList '--start'"
+    } else {
+        ""
+    };
     (
         "powershell".to_string(),
         vec![
@@ -1335,7 +1350,9 @@ fn restart_command_line(exe: &std::path::Path) -> (String, Vec<String>) {
             "-WindowStyle".to_string(),
             "Hidden".to_string(),
             "-Command".to_string(),
-            format!("Start-Sleep -Milliseconds 1500; Start-Process -FilePath '{quoted}'"),
+            format!(
+                "Start-Sleep -Milliseconds 1500; Start-Process -FilePath '{quoted}'{start_arg}"
+            ),
         ],
     )
 }
@@ -1546,15 +1563,32 @@ mod tests {
     #[test]
     fn restart_command_line_uses_powershell_and_keeps_path_intact() {
         let p = std::path::Path::new(r"E:\zen-target\release\zen-plus-rs.exe");
-        let (program, args) = super::restart_command_line(p);
+        let (program, args) = super::restart_command_line(p, false);
         assert_eq!(program, "powershell");
         assert_eq!(args[0], "-NoProfile");
         assert!(args[4].contains(r"E:\zen-target\release\zen-plus-rs.exe"), "{}", args[4]);
         assert!(!args[4].contains(r"\\\\"), "不得出现 cmd 式转义双反斜杠：{}", args[4]);
+        assert!(
+            !args[4].contains("--start"),
+            "重启时代理未运行 ⇒ 不传 --start（对齐 Go RunPendingRestart）: {}",
+            args[4]
+        );
+        assert!(
+            !args[4].contains("--hidden"),
+            "重启是用户发起的 ⇒ 不沿用 --hidden，窗口始终可见（Go 1671b9f）: {}",
+            args[4]
+        );
         // 带空格路径：PowerShell 单引号包住即可，不得再叠一层转义
         let p2 = std::path::Path::new(r"C:\Program Files\Zen\Zen.exe");
-        let (_, args2) = super::restart_command_line(p2);
+        let (_, args2) = super::restart_command_line(p2, false);
         assert!(args2[4].contains(r"'C:\Program Files\Zen\Zen.exe'"), "{}", args2[4]);
+        // 重启时代理在运行 ⇒ 追加 `-ArgumentList '--start'`，新实例开窗后自动恢复代理。
+        let (_, args3) = super::restart_command_line(p2, true);
+        assert!(
+            args3[4].contains(r"Start-Process -FilePath 'C:\Program Files\Zen\Zen.exe' -ArgumentList '--start'"),
+            "{}",
+            args3[4]
+        );
     }
 
     /// 2026-12-16 dup-ops L2a：运行日志只在主页二级入口「日志页」可见时才取

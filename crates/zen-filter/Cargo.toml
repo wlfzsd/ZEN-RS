@@ -39,6 +39,11 @@ getrandom = "0.2"
 flate2.workspace = true
 brotli.workspace = true
 zstd.workspace = true
+# 响应字符集调研/转码（GBK、Shift_JIS、windows-125x、UTF-16 等非 UTF-8 页面改写）：
+# WHATWG Encoding Standard 的纯 Rust 实现，vendor 在 third_party/encoding_rs-0.8.35。
+# Go 侧来源：zen-desktop/internal/httprewrite/rawbody.go:224-323（`openRawBody`/
+# `bodyCharsetCodec` 用 golang.org/x/net/html/charset 解码与回写原字符集）。
+encoding_rs.workspace = true
 
 [dev-dependencies]
 # 库本身不依赖 tokio（异步接口只要求 `Future`）；测试里的 `#[tokio::test]` 需要它。

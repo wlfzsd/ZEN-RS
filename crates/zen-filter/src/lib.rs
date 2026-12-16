@@ -37,6 +37,7 @@
 //!   单列表超过 [`list_store::MAX_LIST_BYTES`] 直接拒绝缓存。
 
 pub mod directives;
+pub mod charset;
 pub mod csp;
 pub mod engine;
 pub mod hostmatch;
@@ -54,6 +55,7 @@ pub use directives::{
     DirectiveState, ExpansionReport, ExpandedStream, IncludeError, IncludePlan, IncludeVisit,
     RuleLine, ScannedInclude, StreamScan, MAX_CONDITION_DEPTH, MAX_INCLUDE_DEPTH,
 };
+pub use charset::CharsetPlan;
 pub use csp::{new_nonce, patch_headers, patch_meta_html, CspKind, CspPatch};
 pub use engine::{
     list_cache_digests, list_sources_changed, BlockResponse, FilterEngine, FilterOutcome,

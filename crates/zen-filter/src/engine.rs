@@ -805,22 +805,32 @@ impl FilterEngine {
     /// （`injector.rs` 的 decode/re-encode）会解压，XHTML/JSON 等不走注入的压缩响应
     /// 因此正文规则空转（`filter_extra_steps.md` §14.4 第 3 条；`assert_h2_body.py` T2/T3）。
     ///
+    /// 2026-12-16 Go zen-plus 对齐：非 UTF-8 字符集（GBK/Shift_JIS/windows-125x/UTF-16）
+    /// 与压缩响应走同一条「解码 → `modify_res` → 仅正文变化才重编码」路径
+    /// （Go `internal/httprewrite/rawbody.go:224-323`；`decode_body`/`encode_with_plan`）。
+    ///
     /// 行为：
     /// * 无正文级规则候选（`may_modify_response` 为假）或空 body（流式路径）：直接
     ///   `modify_res`，不做任何解码/哈希，no-hit 零额外开销与零字节差异；
-    /// * identity 正文：`modify_res` 前后各算一次 sha256，**仅当正文变化**时刷新
+    /// * identity UTF-8 正文：`modify_res` 前后各算一次 sha256，**仅当正文变化**时刷新
     ///   ETag/Cache-Control（F-B6.5b）；
-    /// * 带非 identity `Content-Encoding`：按原编码链解码 → `modify_res` → 仅当正文
-    ///   变化时按原链重编码；未变化/解码失败/重编码失败一律保留线上原始字节
-    ///   （与 `httprewrite` 的「失败不替换响应」同口径）。
+    /// * 带非 identity `Content-Encoding` 或非 UTF-8 字符集：按原编码链/charset 解码 →
+    ///   `modify_res` → 仅当正文变化时按原链+字符集重编码（旧式编码保留原 Content-Type；
+    ///   UTF-16/嗅探转 UTF-8 改标 charset）；未变化/解码失败/重编码失败一律保留线上
+    ///   原始字节（与 `httprewrite` 的「失败不替换响应」同口径）。
     fn apply_response_rules(
         &self,
         req: &ReqInfo,
         res: &mut ResInfo,
     ) -> zen_core::Result<Vec<String>> {
         let body_rules_possible = self.backend.may_modify_response(req);
-        if body_rules_possible && !res.body.is_empty() && has_non_identity_content_encoding(res) {
-            return self.apply_response_rules_decoding(req, res);
+        if body_rules_possible && !res.body.is_empty() {
+            let charset = crate::charset::resolve_plan_for_response(res, &res.body);
+            if has_non_identity_content_encoding(res)
+                || charset != crate::charset::CharsetPlan::Keep
+            {
+                return self.apply_response_rules_decoding(req, res);
+            }
         }
         if !body_rules_possible || res.body.is_empty() {
             // 头级规则路径（含未被判定为正文改写候选的响应）：正文不会变，无需哈希。
@@ -840,14 +850,15 @@ impl FilterEngine {
         Ok(applied)
     }
 
-    /// 压缩响应正文规则路径（F-B6.4 T2/T3）：解码 → `modify_res` → 仅正文变化时重编码。
+    /// 压缩/非 UTF-8 响应正文规则路径（F-B6.4 T2/T3 + Go zen-plus 字符集对齐）：
+    /// 解码 → `modify_res` → 仅正文变化时重编码。
     ///
     /// 不变量：
-    /// * 正文未变：`res.body` 恢复为**线上原始压缩字节**（逐字节一致，不重编码）；
-    /// * 解码失败（不支持的编码/非 UTF-8 字符集/损坏/超限）：打 debug 日志后按原字节
+    /// * 正文未变：`res.body` 恢复为**线上原始字节**（逐字节一致，不重编码）；
+    /// * 解码失败（不支持的编码/损坏/超限/严格 UTF-8 校验失败）：打 debug 日志后按原字节
     ///   走 `modify_res`（与改造前一致——正文规则对压缩字节自然不命中；头级规则仍生效）；
-    /// * 重编码失败：打 warn 日志并恢复原始压缩字节（绝不让 `Content-Encoding` 与
-    ///   body 字节不匹配）。
+    /// * 重编码失败（含旧式字符集不可表示改写后文本）：打 warn 日志并恢复线上原始字节
+    ///   （绝不让 `Content-Encoding`/charset 与 body 字节不匹配）。
     fn apply_response_rules_decoding(
         &self,
         req: &ReqInfo,
@@ -863,47 +874,45 @@ impl FilterEngine {
                     .map_err(|err| err.wrap(format!("modify response for {}", req.full_url())));
             }
         };
-        if decoded.codings.is_empty() {
-            // 头里有 Content-Encoding 但全是 identity：按 identity 路径处理。
-            let before = crate::list_store::sha256_hex(&res.body);
-            let applied = self
-                .backend
-                .modify_res(req, res)
-                .map_err(|err| err.wrap(format!("modify response for {}", req.full_url())))?;
-            if crate::list_store::sha256_hex(&res.body) != before {
-                crate::httprewrite::refresh_rewritten_validators(res);
-            }
-            return Ok(applied);
-        }
-        let original_compressed = std::mem::replace(&mut res.body, decoded.text.into_bytes());
+        let crate::httprewrite::DecodedBody {
+            text,
+            codings,
+            charset,
+        } = decoded;
+        let original = std::mem::replace(&mut res.body, text.into_bytes());
         let before = crate::list_store::sha256_hex(&res.body);
         let applied = match self.backend.modify_res(req, res) {
             Ok(applied) => applied,
             Err(e) => {
-                res.body = original_compressed;
+                res.body = original;
                 return Err(e.wrap(format!("modify response for {}", req.full_url())));
             }
         };
         if crate::list_store::sha256_hex(&res.body) == before {
-            // 正文未变：保留线上原始压缩字节，不重编码（no-hit/T4/T5 字节级不变）。
-            res.body = original_compressed;
+            // 正文未变：恢复线上原始字节，逐字节一致（no-hit/T4/T5 字节级不变）。
+            res.body = original;
             return Ok(applied);
         }
-        match crate::httprewrite::encode_with_codings(&decoded.codings, std::mem::take(&mut res.body))
+        match crate::httprewrite::encode_with_plan(&codings, charset, std::mem::take(&mut res.body))
         {
             Ok(encoded) => {
                 res.body = encoded;
+                if let Some(ct) =
+                    crate::charset::relabeled_content_type(res.header("Content-Type"), charset)
+                {
+                    res.set_header("Content-Type", &ct);
+                }
                 crate::httprewrite::refresh_rewritten_validators(res);
             }
             Err(e) => {
-                // 防御: 重编码失败必须还原线上原始压缩字节，不能把未压缩内容配 Content-Encoding
+                // 防御: 重编码失败必须还原线上原始字节，不能把未压缩/未转码内容配原编码头
                 // | 依据: crates/zen-filter/src/httprewrite.rs:28-30（失败不替换响应）
                 // | 移除: 能证明 encode 只剩 OOM 一种失败之后
                 zen_core::zlog_warn!(
-                    "body-rule re-encode failed for {}: {e}; keeping original compressed body",
+                    "body-rule re-encode failed for {}: {e}; keeping original body",
                     req.full_url()
                 );
-                res.body = original_compressed;
+                res.body = original;
             }
         }
         Ok(applied)
@@ -980,9 +989,9 @@ pub fn is_document_navigation(req: &ReqInfo, res: &ResInfo) -> bool {
 
 /// 响应是否带非 identity 的 `Content-Encoding`（空 token / `identity` 忽略）。
 ///
-/// 2026-12-15 用户令：S-B6 F-B6.4——`apply_response_rules` 仅在确有压缩编码层时才走
-/// 解码/重编码路径；identity 响应保持原「直接 modify_res」时序与字节（不引入额外
-/// sha256 之外的任何行为变化）。
+/// 2026-12-15 用户令：S-B6 F-B6.4——`apply_response_rules` 仅在确有压缩编码层或
+/// 非 UTF-8 字符集时才走解码/重编码路径；identity UTF-8 响应保持原「直接 modify_res」
+/// 时序与字节（不引入额外 sha256 之外的任何行为变化）。
 fn has_non_identity_content_encoding(res: &ResInfo) -> bool {
     res.header("Content-Encoding")
         .map(|raw| {

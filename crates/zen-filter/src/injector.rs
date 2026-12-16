@@ -770,7 +770,7 @@ impl CosmeticInjector {
     ///
     /// 压缩体（`Content-Encoding: gzip/deflate/br/zstd`，含多层）先按原编码链解压，
     /// 改写后按**同一条编码链**重编码，并保留原 `Content-Encoding` 头。
-    /// 解不开（数据损坏/编码不支持/非 UTF-8）时返回 `Ok(report)` 且 `inserted=false`，
+    /// 解不开（数据损坏/编码不支持/字符集不可表示）时返回 `Ok(report)` 且 `inserted=false`，
     /// 响应体保持原始字节原样透传：注入失败是**可恢复**的，不能让它把整条响应搞坏
     /// （Go: `internal/filter/filter.go:378-384` 只记日志继续；解码错误在
     /// `internal/httprewrite/rawbody.go:56-64` 也是向上返回后跳过改写）。
@@ -923,8 +923,14 @@ impl CosmeticInjector {
         if let Some(encoding) = original_encoding {
             res.set_header("Content-Encoding", &encoding);
         }
-        // 注入后正文已是 UTF-8（原响应若声明了其它字符集会在 decode_body 里被跳过）。
-        res.set_header("Content-Type", "text/html; charset=utf-8");
+        // 字符集口径（Go zen-plus `internal/httprewrite/rawbody.go:285-314` `bodyCharsetCodec`）：
+        // * 旧式编码（GBK/Shift_JIS/windows-125x 等）：正文已按原字符集重编码（`encode`），
+        //   原 `Content-Type`（含 charset）**原样保留**；
+        // * UTF-8 / UTF-16 转 UTF-8 / 嗅探转 UTF-8：改写后正文是 UTF-8，头规范为
+        //   `text/html; charset=utf-8`（保持既有行为）。
+        if !decoded.charset.preserves_legacy() {
+            res.set_header("Content-Type", "text/html; charset=utf-8");
+        }
         // 只在响应确实注入成功后才放宽 CSP：注入失败时绝不留下"策略变宽但没内容"的状态。
         patch_headers(res, &ops);
         // 2026-12-15 用户令：S-B6 F-B6.5b——注入改写正文后同步更新 ETag/Cache-Control
