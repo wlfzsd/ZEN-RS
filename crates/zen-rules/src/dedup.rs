@@ -210,7 +210,7 @@ pub fn coverage_dedup_store<T: PatternedRule>(
     // 冻结之前，签名同步收紧为 `&mut RuleStore<T>`（只影响唯一调用方 NetworkRules::dedup）。
     store: &mut RuleStore<T>,
     info_of: impl Fn(&T) -> Option<CoverageInfoRef<'_>>,
-    identity_of: impl Fn(&T) -> usize,
+    identity_of: impl Fn(&T) -> usize + Send + Sync + 'static,
 ) -> usize {
     let profile = std::env::var_os("ZEN_DEDUP_PROFILE").is_some();
     let t0 = std::time::Instant::now();
@@ -285,7 +285,9 @@ pub fn coverage_dedup_store<T: PatternedRule>(
         return 0;
     }
     // retain 只按身份查待删集合：不解引用 `Rule`、不拼任何字符串。
-    let removed = store.retain_by_identity(identity_of, |id| !drop_ids.contains(&id));
+    // F（2026-12-16）：树剪枝由 store 延迟到 freeze（谓词须 `'static`，克隆小集合）。
+    let keep_set = drop_ids.clone();
+    let removed = store.retain_by_identity(identity_of, move |id| !keep_set.contains(&id));
     if profile {
         eprintln!(
             "[dedup.rs] rules={} eligible={} owners={} drop_ids={} removed={} collect={:?} pass1={:?} pass2={:?} retain={:?} total={:?}",

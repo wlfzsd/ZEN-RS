@@ -1741,13 +1741,17 @@ impl NetworkRules {
         //
         // 摘除按元素身份查 `drop_ids`：不解引用 `Rule`、不拼文本、不取锁。
         let removed = if disabled > 0 {
+            // F（2026-12-16）：树剪枝延迟到 freeze，保留谓词需 `'static` → 共享只读集合。
+            let drop_ids = std::sync::Arc::new(drop_ids);
+            let primary_ids = std::sync::Arc::clone(&drop_ids);
             let mut removed = build.primary.retain_by_identity(
                 |rule| Arc::as_ptr(rule) as usize,
-                |id| !drop_ids.contains(&id),
+                move |id| !primary_ids.contains(&id),
             );
+            let exception_ids = std::sync::Arc::clone(&drop_ids);
             removed += build.exceptions.retain_by_identity(
                 |exception| Arc::as_ptr(exception) as usize,
-                |id| !drop_ids.contains(&id),
+                move |id| !exception_ids.contains(&id),
             );
             removed
         } else {
@@ -2013,9 +2017,15 @@ impl NetworkRules {
                 snapshot.exceptions.tree_stats(),
             ),
             None => {
-                let guard = self.builder_lock();
-                match guard.as_ref() {
-                    Some(build) => (build.primary.tree_stats(), build.exceptions.tree_stats()),
+                let mut guard = self.builder_lock();
+                match guard.as_mut() {
+                    Some(build) => {
+                        // F（2026-12-16）：树剪枝延迟到 freeze；装载期诊断读结构统计前
+                        // 先把待剪枝谓词落成真实剪枝，保证 `store_stats` 口径与旧实现一致。
+                        build.primary.flush_pending_tree_prune();
+                        build.exceptions.flush_pending_tree_prune();
+                        (build.primary.tree_stats(), build.exceptions.tree_stats())
+                    }
                     None => Default::default(),
                 }
             }

@@ -130,6 +130,20 @@ impl<T: Data> Arena<T> {
         roots: [Node<T>; 3],
         exact: (usize, usize, usize, usize),
     ) -> (Self, [u32; 3], TreeStats) {
+        Self::from_roots_with(roots, exact, None)
+    }
+
+    /// F（2026-12-16）：与 [`Self::from_roots`] 相同，但拷贝叶值时用 `keep` 过滤。
+    ///
+    /// `RuleStore::retain_by_identity` 把树剪枝延迟到这里：被弃规则仍在盒装树里，
+    /// 摊平时不拷进 arena。`exact` 仍是未过滤的**上界**（`measure` 不做谓词判定）：
+    /// 节点/边/前缀数必须精确相等，叶值数只需 ≤ 上界（容量空余 = 弃置条数 × size_of::<T>()，
+    /// corpus-app11 约 1.2 万条 ≈ 96KB）。`stats.leaf_values`/`leaf_lists` 报过滤后的实数。
+    pub(crate) fn from_roots_with(
+        roots: [Node<T>; 3],
+        exact: (usize, usize, usize, usize),
+        keep: Option<&dyn Fn(&T) -> bool>,
+    ) -> (Self, [u32; 3], TreeStats) {
         let (exact_nodes, exact_edges, exact_prefix_bytes, exact_leaf_values) = exact;
         // 三张索引表各多 1 格哨兵（见模块文档不变量 2）。
         let mut arena = Arena {
@@ -184,9 +198,22 @@ impl<T: Data> Arena<T> {
             match leaf {
                 Some(values) => {
                     let values = values.into_vec();
-                    stats.leaf_lists += 1;
-                    stats.leaf_values += values.len();
-                    arena.leaf.extend(values);
+                    let before = arena.leaf.len();
+                    match keep {
+                        Some(keep) => {
+                            for value in values {
+                                if keep(&value) {
+                                    arena.leaf.push(value);
+                                }
+                            }
+                        }
+                        None => arena.leaf.extend(values),
+                    }
+                    let kept = arena.leaf.len() - before;
+                    if kept > 0 {
+                        stats.leaf_lists += 1;
+                        stats.leaf_values += kept;
+                    }
                 }
                 None => {}
             }
@@ -242,11 +269,18 @@ impl<T: Data> Arena<T> {
             exact_prefix_bytes,
             "摊平后的前缀字节数与摊平前计数不符"
         );
-        assert_eq!(
-            arena.leaf.len(),
-            exact_leaf_values,
-            "摊平后的叶值数与摊平前计数不符"
-        );
+        if keep.is_none() {
+            assert_eq!(
+                arena.leaf.len(),
+                exact_leaf_values,
+                "摊平后的叶值数与摊平前计数不符"
+            );
+        } else {
+            assert!(
+                arena.leaf.len() <= exact_leaf_values,
+                "过滤后叶值数超过摊平前上界（measure/from_roots 口径不一致）"
+            );
+        }
 
         // Box<[T]> 没有独立容量：队列里的叶数组长度即真实占用（与 TreeStats 旧口径一致）。
         stats.prefix_capacity = stats.prefix_tokens;
@@ -257,7 +291,7 @@ impl<T: Data> Arena<T> {
 
     /// 节点数。
     ///
-    /// A-fix（2026-12-16）：V2 把 `prefix_off` 改成带 1 个尾哨兵的 `nodes + 1` 长度
+    /// A 补丁（2026-12-16）：V2 把 `prefix_off` 改成带 1 个尾哨兵的 `nodes + 1` 长度
     /// （见 `from_roots` 的 `assert_eq!(arena.child_start.len(), exact_nodes + 1)`），
     /// 这里必须减 1 才与旧布局 `node_count()` 的语义（真实节点数）及
     /// `Tree::node_count()` 的文档/探针口径一致；否则调用方按 `0..node_count()`
