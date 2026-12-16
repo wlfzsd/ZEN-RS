@@ -1127,8 +1127,15 @@ impl NetworkRules {
         // 因此调用方不再重复 `matches_url`（原 `primary.retain(...)` 对每条候选恒真）。
         // 第一道闸门对齐上游 #887：只读规则自身修饰符集合（零分配、不碰 URL），把默认列表
         // 里那批"跑了也删不到参数的通用规则"挡在完整判定之外。
+        // `may_affect_request` 进一步剔除请求侧必然无改动的规则：纯响应侧动作
+        // （`$csp/$permissions/$replace/$remove-js-constant/$scramblejs/$jsonprune`）与
+        // 本请求上不可能生效的动作（请求无对应头的 `$removeheader`、无 `Cookie` 头或带
+        // `max_age` 的 `$cookie`）。它们在 `finish_modify_req` 中既不拦截、不改写请求也不
+        // 重定向，只会被逐条空转（corpus-app11 实测 435 条候选/请求全部是通用 `$cookie`
+        // 规则）；按 `rule.rs` 的 `may_affect_request` 说明，请求侧结果与保留全部候选时逐位相同。
         let primary: Vec<RuleHandle> = snapshot.primary.get_filtered_hosts(&url, ctx.request_domain_host(), |rule| {
-            rule.may_modify_req(raw_query)
+            rule.may_affect_request(req)
+                && rule.may_modify_req(raw_query)
                 && rule.prefilter_req_ctx(&ctx)
                 && !disabled.is_some_and(|state| state.is_disabled(rule, ctx.document_host()))
         });
@@ -1233,7 +1240,8 @@ impl NetworkRules {
         // URL 匹配同冻结态：tree/regexp 由 `RuleStore::get_filtered` 判（store.rs:698,713），
         // generic 空模式恒真；不再在调用方重复 `matches_url`。
         let primary: Vec<RuleHandle> = build.primary.get_filtered(&url, |rule| {
-            rule.may_modify_req(raw_query)
+            rule.may_affect_request(req)
+                && rule.may_modify_req(raw_query)
                 && rule.prefilter_req_ctx(&ctx)
                 && !disabled.is_some_and(|state| state.is_disabled(rule, ctx.document_host()))
         });

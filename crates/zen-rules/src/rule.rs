@@ -1210,6 +1210,47 @@ impl Rule {
             .any(|query| query.may_modify(raw.split('&')))
     }
 
+    /// 该规则在**请求侧**是否可能产生任何可观察结果：拦截、请求头/查询改写或重定向。
+    ///
+    /// [`Self::may_modify_req`] 是上游 `MayModifyReq` 的保守闸门（带任何动作修饰符都放行）。
+    /// 但动作修饰符里有一批只在**响应侧**生效：`$csp`/`$permissions`/`$replace`/
+    /// `$remove-js-constant`/`$scramblejs`（各自 `modify_req` 恒返回 false，见
+    /// `modifier/{csp,permissions,replace,removejsconstant,scramblejs}.rs`）与 `$jsonprune`
+    /// （`modifier/mod.rs:255`）。它们的规则若留在请求候选集里，会在 `finish_modify_req`
+    /// 中逐条空转；corpus-app11 实测 435 条候选/请求全部是通用 `$cookie=<name>` 规则
+    /// （请求无 `Cookie` 头时 `Cookie::modify_req` 恒 false），另有若干纯响应动作规则。
+    ///
+    /// 本判定是**精确**的"不可能"过滤，逐动作复用其 `modify_req` 的前置条件：
+    /// - `RemoveHeader`：仅请求侧且请求里存在该头才可能改动（[`RemoveHeader::may_modify_req`]）；
+    /// - `Cookie`：`max_age == 0` 且请求有合法 `Cookie` 头才可能改动（[`Cookie::may_modify_req`]）；
+    /// - `Redirect`：不改写 req，但产生重定向（`has_redirect`），保留；
+    /// - 其余动作的 `modify_req` 恒 false。
+    ///
+    /// 返回 false 的规则在 `finish_modify_req` 中既不会拦截（`should_block_req` 要求动作与
+    /// 查询均为空，而这里动作非空）、不会改写请求、不会重定向，也不进 `applied`；例外取消只
+    /// 决定该规则自身是否执行，故提前剔除与保留全部候选时请求侧结果逐位相同。
+    pub fn may_affect_request(&self, req: &ReqInfo) -> bool {
+        let actions = self.actions();
+        if actions.is_empty() {
+            // 无动作：拦截规则（actions 与 queries 皆空）或仅带查询修饰符的规则，均保留。
+            return true;
+        }
+        if !self.queries().is_empty() {
+            return true;
+        }
+        actions.iter().any(|action| match action {
+            Action::RemoveHeader(m) => m.may_modify_req(req),
+            Action::Cookie(m) => m.may_modify_req(req),
+            Action::Redirect(_) => true,
+            Action::RemoveJsConstant(_)
+            | Action::ScrambleJs(_)
+            | Action::JsonPrune(_)
+            | Action::Csp(_)
+            | Action::Permissions(_)
+            | Action::Replace(_) => false,
+        })
+    }
+
     /// 上游对齐：`rule.Rule.ModifyRes` 的 action 前置闸门（zen-desktop f655b88，#851）。
     ///
     /// 响应侧只有动作修饰符能改响应：[`Self::modify_res`] 只遍历 [`Self::actions`]。

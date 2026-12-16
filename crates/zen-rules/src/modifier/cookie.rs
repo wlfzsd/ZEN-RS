@@ -129,6 +129,18 @@ impl Cookie {
         &self.same_site
     }
 
+    /// 请求侧是否**有可能**改动（[`Self::modify_req`] 的零分配前置判定）：`max_age != 0` 恒不改
+    /// 请求；请求没有 `Cookie` 头（或头值非 ASCII 合法串）时 `cookie_lines` 为空、恒无改动。
+    /// 供请求候选集提前剔除无效规则；返回 true 只是"可能"，真正是否删到由 `modify_req` 判。
+    pub fn may_modify_req(&self, req: &ReqInfo) -> bool {
+        self.max_age == 0
+            && req
+                .headers
+                .get_all("Cookie")
+                .iter()
+                .any(|v| v.to_str().is_ok())
+    }
+
     /// Go: `CookieModifier.ModifyReq`（cookie.go:120）：按名过滤请求 `Cookie` 头。
     pub fn modify_req(&self, req: &mut ReqInfo) -> bool {
         if self.max_age != 0 {

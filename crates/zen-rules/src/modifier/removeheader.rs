@@ -121,6 +121,12 @@ impl RemoveHeader {
         self.side
     }
 
+    /// 请求侧是否**有可能**改动（[`Self::modify_req`] 的零分配前置判定，与其前两行逐字对应）：
+    /// 响应侧动作或请求里根本没有该头时恒无改动。供请求候选集提前剔除无效规则。
+    pub fn may_modify_req(&self, req: &ReqInfo) -> bool {
+        self.side == HeaderSide::Request && req.headers.get(&self.name).is_some()
+    }
+
     /// Go: `RemoveHeaderModifier.ModifyReq`（removeheader.go:130）。
     pub fn modify_req(&self, req: &mut ReqInfo) -> bool {
         if self.side != HeaderSide::Request {
