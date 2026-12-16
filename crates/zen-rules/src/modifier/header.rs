@@ -4,17 +4,19 @@
 //! 再加值约束（精确或 `/正则/`）。
 
 use regex::Regex;
+use std::sync::Arc;
 use zen_core::types::ResInfo;
 
 use crate::error::RuleError;
-use crate::modifier::parseregexp::parse_regexp;
+use crate::modifier::parseregexp::parse_regexp_shared;
 
 /// `$header=` 修饰符。
 #[derive(Debug, Clone, Default)]
 pub struct Header {
     name: String,
     exact: String,
-    regexp: Option<Regex>,
+    /// 编译体共享（`regex_intern`）：同正文多规则共用一份 `Regex`。
+    regexp: Option<Arc<Regex>>,
 }
 
 impl Header {
@@ -37,7 +39,9 @@ impl Header {
             }
             2 => {
                 header.name = canonical_header_name(parts[0]);
-                if let Some(re) = parse_regexp(parts[1]).map_err(|e| RuleError::new(modifier, e))? {
+                if let Some(re) =
+                    parse_regexp_shared(parts[1]).map_err(|e| RuleError::new(modifier, e))?
+                {
                     header.regexp = Some(re);
                 } else {
                     header.exact = parts[1].to_string();
@@ -63,7 +67,7 @@ impl Header {
     }
 
     pub fn regexp(&self) -> Option<&Regex> {
-        self.regexp.as_ref()
+        self.regexp.as_deref()
     }
 
     /// Go: `HeaderModifier.ShouldMatchReq`（header.go:68）恒 false。

@@ -4,6 +4,7 @@
 
 use once_cell::sync::Lazy;
 use regex::Regex;
+use std::sync::Arc;
 
 /// Go: `regexpRegexp = ^/(.+)/i?$`（parseregexp.go:10）。
 static REGEXP_RE: Lazy<Regex> =
@@ -26,6 +27,30 @@ pub fn parse_regexp(s: &str) -> Result<Option<Regex>, String> {
     };
 
     Regex::new(&body)
+        .map(Some)
+        .map_err(|e| format!("compile regexp: {}", e))
+}
+
+/// 与 [`parse_regexp`] 逐位等价，但编译体走 [`crate::regex_intern::compile_shared`] 共享。
+///
+/// 供 `$replace`/`$removeparam`/`$cookie`/`$header` 等修饰符使用：正文完全相同的正则
+/// （跨规则重复出现，见 `regex_intern.rs` 模块文档的实测数据）只保留一份编译体。
+/// 错误文本与 [`parse_regexp`] 逐字相同（`compile regexp: {e}`），解析失败时机不变。
+/// `$domain=` 仍用 [`parse_regexp`]（其值结构 `DomainEntryKind::Regexp(Regex)` 是可序列化
+/// 公开枚举，本轮不改公开类型）。
+pub fn parse_regexp_shared(s: &str) -> Result<Option<Arc<Regex>>, String> {
+    let Some(caps) = REGEXP_RE.captures(s) else {
+        return Ok(None);
+    };
+
+    let body = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+    let body = if s.ends_with('i') {
+        format!("(?i){}", body)
+    } else {
+        body.to_string()
+    };
+
+    crate::regex_intern::compile_shared(&body)
         .map(Some)
         .map_err(|e| format!("compile regexp: {}", e))
 }

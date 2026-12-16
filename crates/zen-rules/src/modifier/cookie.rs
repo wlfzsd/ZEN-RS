@@ -7,11 +7,12 @@
 //! - 属性 `maxage=<秒>`、`samesite=<值>` 控制响应侧重写（`maxage=0` 表示只删不改）。
 
 use regex::Regex;
+use std::sync::Arc;
 use time::{Duration, OffsetDateTime};
 use zen_core::types::{ReqInfo, ResInfo};
 
 use crate::error::RuleError;
-use crate::modifier::parseregexp::parse_regexp;
+use crate::modifier::parseregexp::parse_regexp_shared;
 
 /// 匹配形态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -30,7 +31,8 @@ pub struct Cookie {
     max_age: i64,
     same_site: String,
     name: String,
-    pattern: Option<Regex>,
+    /// 编译体共享（`regex_intern`）：同正文多规则共用一份 `Regex`。
+    pattern: Option<Arc<Regex>>,
 }
 
 impl Cookie {
@@ -101,7 +103,7 @@ impl Cookie {
             return Err(RuleError::new(modifier, "empty cookie name"));
         }
 
-        if let Some(re) = parse_regexp(name_spec).map_err(|e| RuleError::new(modifier, e))? {
+        if let Some(re) = parse_regexp_shared(name_spec).map_err(|e| RuleError::new(modifier, e))? {
             modifier_value.kind = CookieKind::Regexp;
             modifier_value.name = re.as_str().to_string();
             modifier_value.pattern = Some(re);

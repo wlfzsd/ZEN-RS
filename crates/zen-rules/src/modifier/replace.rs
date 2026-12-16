@@ -5,6 +5,7 @@
 //! `${n}` 模板（Go 侧转成 `text/template`/`Expand` 模板，见 replace.go:180+）。
 
 use regex::Regex;
+use std::sync::Arc;
 
 use crate::error::RuleError;
 
@@ -16,7 +17,8 @@ pub const MAX_BODY: usize = 10 << 20;
 pub struct Replace {
     value: String,
     cancel_all: bool,
-    regexp: Option<Regex>,
+    /// 编译体共享（`regex_intern`）：同正文多规则共用一份 `Regex`，`Arc` 只是引用计数。
+    regexp: Option<Arc<Regex>>,
     template: String,
 }
 
@@ -68,7 +70,7 @@ impl Replace {
             prefix.push_str(fragment);
         }
 
-        let regexp = Regex::new(&format!("{}{}", prefix, pattern))
+        let regexp = crate::regex_intern::compile_shared(&format!("{}{}", prefix, pattern))
             .map_err(|e| RuleError::new(modifier, format!("compile replace regexp: {}", e)))?;
         let template = replace_template_to_rust(&replacement, regexp.captures_len() - 1)
             .map_err(|e| RuleError::new(modifier, e))?;

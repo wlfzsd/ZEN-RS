@@ -11,9 +11,10 @@
 //! `QueryState` 语义；语义对齐判据与对拍数据见 `docs/REMOVEPARAM_PARITY.md`。
 
 use regex::Regex;
+use std::sync::Arc;
 
 use crate::error::RuleError;
-use crate::modifier::parseregexp::parse_regexp;
+use crate::modifier::parseregexp::parse_regexp_shared;
 
 /// `$removeparam=` 的形态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,7 +31,8 @@ pub enum RemoveParamKind {
 pub struct RemoveParam {
     kind: RemoveParamKind,
     param: String,
-    regexp: Option<Regex>,
+    /// 编译体共享（`regex_intern`）：同正文多规则共用一份 `Regex`。
+    regexp: Option<Arc<Regex>>,
 }
 
 impl RemoveParam {
@@ -57,7 +59,7 @@ impl RemoveParam {
             value = &value[1..];
         }
 
-        if let Some(re) = parse_regexp(value).map_err(|e| RuleError::new(modifier, e))? {
+        if let Some(re) = parse_regexp_shared(value).map_err(|e| RuleError::new(modifier, e))? {
             return Ok(Self {
                 kind: if inverse {
                     RemoveParamKind::RegexpInverse
