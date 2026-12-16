@@ -607,7 +607,11 @@ pub(crate) async fn start(
 // 做法：缓存 miss 时在浏览器握手**之前**，用浏览器 ClientHello 的镜像 spec 向源站做
 // 一次 TLS 预检握手（只握手读源站选中的 ALPN，**不发送任何 HTTP 请求字节**），按结果
 // 把服务端 ALPN 收窄为源站选中的那一种；预检成功的 TLS 流留给本连接首个真实请求复用
-// （不浪费这条握手）。结论按「域名:端口」放内存 LRU（不落盘、不跨进程）。
+// （不浪费这条握手）。结论按「域名:端口 + 入站 offered ALPN」放内存 LRU
+// （不落盘、不跨进程）：2026-12-17 fidelity 审计修复——原先只按域名:端口缓存，h1-only
+// 客户端先访问 h2 源站会把「http/1.1」弱结论写进缓存并收窄后续 Chrome 形态客户端；
+// 不同 offered 画像也会合流同一 singleflight。键不含 JA3：源站 ALPN 选择只取决于 offered，
+// 且 rustls/Chrome 每连接随机化扩展顺序会让 JA3 漂移（实测同一测试客户端两次 JA3 不同）。
 // 缓存命中：浏览器 offered 含缓存协议 → 只留它；不含 → 回退固定 [h2,http/1.1]。
 // 失败/超时/无交集：回退固定列表 + 日志，不写负缓存，不 502/断连。
 // 同域名并发：singleflight（同时只 1 次预检握手，其余等结论；只共享结论不共享流）。
@@ -745,7 +749,12 @@ impl AlpnFlight {
     }
 }
 
-/// S-B3 按「域名:端口」缓存的源站 ALPN 结论 + singleflight 合流（纯内存、不落盘）。
+/// S-B3 按「域名:端口 + offered ALPN 画像」缓存的源站 ALPN 结论 + singleflight 合流
+/// （纯内存、不落盘；键含 offered 列表后不同客户端画像互不污染）。
+///
+/// 不放 JA3：源站按 offered 列表选 ALPN，与扩展顺序/套件无关；rustls 客户端每次握手都会
+/// 随机化扩展顺序（实测同一测试客户端两次连接 JA3 不同），把 JA3 纳入键会让缓存恒 miss
+/// 并把 singleflight 拆散。同一 offered 列表的客户端对 ALPN 的能力声明等价，共享结论安全。
 pub(crate) struct AlpnCache {
     inner: Mutex<AlpnCacheInner>,
     /// 2026-12-16 用户令（m02490 动态化收尾）：启动时按 env 解析的 TTL / 条数上限（0=不缓存）。
@@ -782,9 +791,19 @@ impl AlpnCache {
         }
     }
 
-    fn key(host: &str, port: u16) -> String {
+    fn key(host: &str, port: u16, offered: &[Vec<u8>]) -> String {
         // 与透明列表/忽略主机同一套主机归一化（去尾点、小写）。
-        format!("{}:{}", server::host_key(host), port)
+        // offered 用带长度前缀的 SHA-256：ALPN 值任意字节且长度不受域名约束，避免键膨胀/分隔符歧义。
+        use sha2::Digest as _;
+        let mut hasher = sha2::Sha256::new();
+        hasher.update((offered.len() as u32).to_le_bytes());
+        for protocol in offered {
+            hasher.update((protocol.len() as u32).to_le_bytes());
+            hasher.update(protocol);
+        }
+        let offered_digest = hasher.finalize();
+        let offered_hex: String = offered_digest.iter().map(|b| format!("{b:02x}")).collect();
+        format!("{}:{}|alpn={}", server::host_key(host), port, offered_hex)
     }
 
     fn next_clock(inner: &mut AlpnCacheInner) -> u64 {
@@ -839,7 +858,13 @@ impl AlpnCache {
         port: u16,
         origin_selected: Option<&[u8]>,
     ) {
-        self.put(&Self::key(host, port), origin_selected.map(|p| p.to_vec()));
+        let Some(spec) = super::server::tls_mimic::current_spec() else {
+            return;
+        };
+        self.put(
+            &Self::key(host, port, spec.alpn()),
+            origin_selected.map(|p| p.to_vec()),
+        );
     }
 
     /// 查缓存或加入 singleflight（一次加锁完成，避免"刚 miss 完别人已写完"的重复预检）。
@@ -940,7 +965,7 @@ async fn decide_inbound_alpn(
     }
 
     let offered_text = alpn_label(offered);
-    let key = AlpnCache::key(host, port);
+    let key = AlpnCache::key(host, port, offered);
     match ctx.alpn_cache.lookup_or_join(&key) {
         AlpnLookup::Hit(selected) => match decision_from_selected(selected.as_deref(), offered) {
             Some(decision) => {
@@ -1244,6 +1269,14 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for InboundRecordingIo<S> {
 mod alpn_cache_unit_tests {
     use super::*;
 
+    fn offered_h2_h1() -> Vec<Vec<u8>> {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    }
+
+    fn key(host: &str, port: u16) -> String {
+        AlpnCache::key(host, port, &offered_h2_h1())
+    }
+
     fn test_limits(ttl_ms: u64, max_entries: usize) -> AlpnCacheLimits {
         AlpnCacheLimits {
             ttl: Duration::from_millis(ttl_ms),
@@ -1257,7 +1290,7 @@ mod alpn_cache_unit_tests {
     }
 
     fn lookup_hit(cache: &AlpnCache, host: &str, port: u16) -> Option<Option<Vec<u8>>> {
-        let key = AlpnCache::key(host, port);
+        let key = key(host, port);
         match cache.lookup_or_join(&key) {
             AlpnLookup::Hit(selected) => Some(selected),
             _ => None,
@@ -1267,7 +1300,7 @@ mod alpn_cache_unit_tests {
     #[test]
     fn ttl_zero_never_caches() {
         let cache = AlpnCache::with_limits(test_limits(0, 16));
-        let key = AlpnCache::key("localhost", 443);
+        let key = key("localhost", 443);
         assert!(!cache.put(&key, Some(b"http/1.1".to_vec())), "TTL=0 时 put 应不写入");
         assert!(lookup_hit(&cache, "localhost", 443).is_none(), "TTL=0 时不得命中缓存");
         cache.record_from_origin_handshake("localhost", 443, Some(&b"http/1.1"[..]));
@@ -1277,7 +1310,7 @@ mod alpn_cache_unit_tests {
     #[test]
     fn max_zero_never_caches() {
         let cache = AlpnCache::with_limits(test_limits(300_000, 0));
-        let key = AlpnCache::key("localhost", 443);
+        let key = key("localhost", 443);
         assert!(!cache.put(&key, Some(b"h2".to_vec())), "上限=0 时 put 应不写入");
         assert!(lookup_hit(&cache, "localhost", 443).is_none(), "上限=0 时不得命中缓存");
     }
@@ -1285,7 +1318,7 @@ mod alpn_cache_unit_tests {
     #[test]
     fn short_ttl_hits_before_expiry_and_misses_after() {
         let cache = AlpnCache::with_limits(test_limits(40, 16));
-        let key = AlpnCache::key("localhost", 443);
+        let key = key("localhost", 443);
         assert!(cache.put(&key, Some(b"h2".to_vec())), "TTL>0 且上限>0 应写入");
         assert_eq!(
             lookup_hit(&cache, "localhost", 443),
@@ -1302,8 +1335,8 @@ mod alpn_cache_unit_tests {
     #[test]
     fn max_one_evicts_oldest_entry() {
         let cache = AlpnCache::with_limits(test_limits(300_000, 1));
-        let key_a = AlpnCache::key("a.example", 443);
-        let key_b = AlpnCache::key("b.example", 443);
+        let key_a = key("a.example", 443);
+        let key_b = key("b.example", 443);
         assert!(cache.put(&key_a, Some(b"http/1.1".to_vec())));
         assert!(cache.put(&key_b, Some(b"h2".to_vec())));
         assert!(
@@ -1320,9 +1353,9 @@ mod alpn_cache_unit_tests {
     #[test]
     fn max_two_evicts_least_recently_used() {
         let cache = AlpnCache::with_limits(test_limits(300_000, 2));
-        let key_a = AlpnCache::key("a.example", 443);
-        let key_b = AlpnCache::key("b.example", 443);
-        let key_c = AlpnCache::key("c.example", 443);
+        let key_a = key("a.example", 443);
+        let key_b = key("b.example", 443);
+        let key_c = key("c.example", 443);
         assert!(cache.put(&key_a, Some(b"h2".to_vec())));
         assert!(cache.put(&key_b, Some(b"http/1.1".to_vec())));
         // 访问 A 刷新 last_used → 满员时应淘汰 B（最久未用）而不是 A。
@@ -1351,19 +1384,41 @@ mod alpn_cache_unit_tests {
     #[test]
     fn key_normalizes_case_trailing_dot_and_ipv6_brackets() {
         assert_eq!(
-            AlpnCache::key("LOCALHOST.", 443),
-            AlpnCache::key("localhost", 443),
+            key("LOCALHOST.", 443),
+            key("localhost", 443),
             "大写与尾点域名应归一化为同一个键"
         );
         assert_eq!(
-            AlpnCache::key("[::1]", 8443),
-            AlpnCache::key("::1", 8443),
+            key("[::1]", 8443),
+            key("::1", 8443),
             "IPv6 方括号与裸地址应归一化为同一个键"
         );
         assert_ne!(
-            AlpnCache::key("localhost", 443),
-            AlpnCache::key("localhost", 8443),
+            key("localhost", 443),
+            key("localhost", 8443),
             "不同端口必须隔离"
+        );
+    }
+
+    #[test]
+    fn key_includes_offered_profile_and_preserves_order() {
+        let h1_only = vec![b"http/1.1".to_vec()];
+        let h2_h1 = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let h1_h2 = vec![b"http/1.1".to_vec(), b"h2".to_vec()];
+        assert_ne!(
+            AlpnCache::key("example.com", 443, &h1_only),
+            AlpnCache::key("example.com", 443, &h2_h1),
+            "h1-only 与 h2+http/1.1 画像必须隔离（否则 h1 弱结论污染 h2 客户端）"
+        );
+        assert_ne!(
+            AlpnCache::key("example.com", 443, &h2_h1),
+            AlpnCache::key("example.com", 443, &h1_h2),
+            "offered 顺序不同可能改变源站选择，必须隔离"
+        );
+        assert_eq!(
+            AlpnCache::key("example.com", 443, &h2_h1),
+            AlpnCache::key("EXAMPLE.COM.", 443, &h2_h1),
+            "同一画像 + 归一化主机应共用缓存键"
         );
     }
 }

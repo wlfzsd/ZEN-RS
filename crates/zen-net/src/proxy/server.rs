@@ -4476,6 +4476,22 @@ fn ordered_h2_headers(
     Ok((host_value, out))
 }
 
+/// 2026-12-17 fidelity 审计修复：池复用/回退重建时，若入站 `Connection` 是单一且语义纯的
+/// `keep-alive`/`close`（大小写不敏感），保留其原值字节（如 `Keep-Alive`），不再统一改写成
+/// 小写；复合令牌/多行/策略不一致仍走策略合成值。仅作用于 h1 入站重建路径。
+fn preserved_connection_value(info: &ReqInfo, policy: ConnPolicy) -> Option<HeaderValue> {
+    let values: Vec<&HeaderValue> = info.headers.get_all(CONNECTION).iter().collect();
+    let [value] = values.as_slice() else {
+        return None;
+    };
+    let text = value.to_str().ok()?.trim();
+    match policy {
+        ConnPolicy::KeepAlive if text.eq_ignore_ascii_case("keep-alive") => Some((*value).clone()),
+        ConnPolicy::Close if text.eq_ignore_ascii_case("close") => Some((*value).clone()),
+        _ => None,
+    }
+}
+
 /// 2026-12-16 用户令（m02490 动态化收尾）：有入站原始头序（h1 入站）时重建出站 h1 头列表——
 /// Host/Connection 与其余头按原始行序摆（Host 在原来的位置，不再强制首行）；`Connection` 行
 /// 由 `ConnPolicy` 重生成（`Omit` 时不写），其余行沿用当前 headers 的值（过滤器改后的值就地
@@ -4499,6 +4515,7 @@ fn ordered_h1_headers(
     let mut out: Vec<(HeaderName, HeaderValue)> = Vec::with_capacity(info.headers.len() + 2);
     let is_hop = |name: &HeaderName| -> bool { HOP_HEADERS.iter().any(|h| name.as_str() == *h) };
     let conn_value = HeaderValue::from_static(policy.as_str().unwrap_or("keep-alive"));
+    let preserved_conn = preserved_connection_value(info, policy);
     for entry in order {
         match entry.as_str() {
             "host" => {
@@ -4520,7 +4537,10 @@ fn ordered_h1_headers(
                 if !used_conn {
                     used_conn = true;
                     if policy.as_str().is_some() {
-                        out.push((CONNECTION, conn_value.clone()));
+                        let value = preserved_conn
+                            .clone()
+                            .unwrap_or_else(|| conn_value.clone());
+                        out.push((CONNECTION, value));
                     }
                 }
             }
@@ -4569,7 +4589,8 @@ fn ordered_h1_headers(
     }
     if policy.as_str().is_some() && !used_conn {
         // 原请求没有 Connection 行但策略要求显式写（池关闭 close / 无 RawHead 兜底等）：补在末尾。
-        out.push((CONNECTION, conn_value));
+        let value = preserved_conn.unwrap_or(conn_value);
+        out.push((CONNECTION, value));
     }
     // 过滤器新增的头（原始行序里没有）：追加在末尾，保证过滤结果生效。
     for name in info.headers.keys() {
