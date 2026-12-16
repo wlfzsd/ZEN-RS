@@ -29,6 +29,8 @@ mod tokenize;
 mod compact;
 /// 冻结态扁平 arena（节点/边/前缀/叶值四个池 + u32 索引）。
 mod arena;
+/// A2-full（2026-12-17）：池化构建器，直接产出冻结 arena（跳过盒装树）。
+mod poolbuild;
 
 pub use node::{Data, LitEdge, Node};
 /// 冻结态 arena 的节点/边结构宽度（探针按此算真实占用）。
@@ -688,6 +690,32 @@ impl<T: Data> TreeBuilder<T> {
             stats,
             compat_root: Node::default(),
         }
+    }
+}
+
+/// A2-full（2026-12-17）：直落冻结 [`Tree`] 的池化构建入口（跳过盒装树）。
+///
+/// 与 `RuleStore::ensure_tree` + `Tree::freeze` 的插入集合/顺序同构：`pattern_of(item)`
+/// 返回 `None` 的条目不进树（空模式、正则模式由调用方在此过滤）；返回 `Some(pattern)`
+/// 的条目按 `items` 顺序插入（重复模式叶值保持插入顺序）。输出 arena 的节点布局与
+/// 盒装树摊平逐项一致（BFS 编号、`child_id = ROOT_COUNT + 边下标`、三哨兵）。
+///
+/// 仅用于无逐叶过滤（`keep = None`）的冻结；`freeze_filtered` 仍走盒装树。
+/// 是否由池化构建器接管（`flat && tree_keep.is_empty()`），以及线程数由
+/// `poolbuild::pool_threads()`（`ZEN_POOL_THREADS`）决定；构建失败/小输入走串行同构路径。
+#[doc(hidden)]
+pub fn build_tree_pooled<T, F>(items: &[T], pattern_of: F) -> Tree<T>
+where
+    T: Data + Send + Sync,
+    F: Fn(&T) -> Option<&str> + Sync,
+{
+    let threads = poolbuild::pool_threads();
+    let (arena, stats) = poolbuild::build(items, &pattern_of, threads);
+    Tree {
+        arena,
+        root_ids: [0, 1, 2],
+        stats,
+        compat_root: Node::default(),
     }
 }
 

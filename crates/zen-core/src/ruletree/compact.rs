@@ -44,6 +44,14 @@ pub const PACK_MAX_LITERAL: u8 = 0xF9;
 /// 把 token 序列打包成 1 字节编码（分配一次）。
 pub fn pack(tokens: &[Token]) -> Box<[u8]> {
     let mut out = Vec::with_capacity(tokens.len());
+    pack_into(tokens, &mut out);
+    out.into_boxed_slice()
+}
+
+/// A2-full（2026-12-17）：与 [`pack`] 相同，但写进调用方复用缓冲区（省每条规则一次堆分配）。
+pub fn pack_into(tokens: &[Token], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(tokens.len());
     for &t in tokens {
         match t {
             x if x == TOKEN_WILDCARD => out.push(PACK_WILDCARD),
@@ -58,7 +66,6 @@ pub fn pack(tokens: &[Token]) -> Box<[u8]> {
             }
         }
     }
-    out.into_boxed_slice()
 }
 
 /// 读 `off` 处的 token（调用方保证 `off` 落在 token 起点且不越界）。

@@ -76,19 +76,19 @@ const SP_ANCHOR: usize = (TOKEN_ANCHOR - 256) as usize; // `|`
 /// 冻结态前缀树的三棵根 + 全部节点/边/前缀/叶值。
 pub(crate) struct Arena<T> {
     /// 节点行的前缀起点（`prefix` 池下标）；长度＝节点数+1，末项＝池长。
-    prefix_off: Vec<u32>,
+    pub(super) prefix_off: Vec<u32>,
     /// 节点行的子边段起点（边表下标）；长度＝节点数+1，末项＝边数。
-    child_start: Vec<u32>,
+    pub(super) child_start: Vec<u32>,
     /// 节点行的叶值起点（`leaf` 池下标）；长度＝节点数+1，末项＝叶值总数。
     /// 按节点 id 单调（无叶节点与下一节点同起点）⇒ 条数＝相邻两项之差。
-    leaf_off: Vec<u32>,
+    pub(super) leaf_off: Vec<u32>,
     /// 边标签（字面 0..=255，特殊 256..=259；每节点内升序）。
     /// 第 `e` 条边的子节点 id 恒为 `ROOT_COUNT + e`。
-    edge_label: Vec<Token>,
+    pub(super) edge_label: Vec<Token>,
     /// 打包前缀池（1 字节/token，0xFA-0xFF 转义成 2 字节）。
-    prefix: Vec<u8>,
+    pub(super) prefix: Vec<u8>,
     /// 叶值池（三棵树共用；同一节点的值连续）。
-    leaf: Vec<T>,
+    pub(super) leaf: Vec<T>,
 }
 
 impl<T: Data> Arena<T> {
