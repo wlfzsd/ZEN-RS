@@ -590,13 +590,20 @@ impl ListStore {
         // 先读缓存：新鲜判定、条件请求验证器、失败回退都基于同一份副本快照
         // （Go 的 staleEntry 也是先打开缓存内容再发条件请求，保证 304 有内容可服务，
         //   filterliststore.go:216-222）。
-        let cached = self.load_cached(url);
+        let mut cached = self.load_cached(url);
 
         if !force {
-            if let Some((bytes, meta)) = &cached {
-                if meta.is_fresh(self.now()) {
+            // 2026-12-16 dup-ops L1c：新鲜缓存直接 move 出 `bytes`（旧实现 `bytes.clone()`
+            // 每次整列表复制一份）；非新鲜路径与 `force` 路径不取走 `cached`，下方 validators/
+            // 304/失败回退逻辑完全不变。`take()` 后立即 return，无残留引用。
+            let fresh = match &cached {
+                Some((_, meta)) => meta.is_fresh(self.now()),
+                None => false,
+            };
+            if fresh {
+                if let Some((bytes, _meta)) = cached.take() {
                     return Ok(ListSource {
-                        bytes: bytes.clone(),
+                        bytes,
                         stale: false,
                         changed: false,
                     });
@@ -1763,5 +1770,54 @@ mod tests {
             0,
             "fresh legacy cache must not hit the network"
         );
+    }
+
+    /// 2026-12-16 dup-ops L1c 回归：fresh 路径改为 move 出 `bytes` 后，
+    /// 并发 `get` 仍各自拿到完整正文且不联网；`force=true` 仍绕过新鲜度走网络（旧语义不变）。
+    #[tokio::test]
+    async fn dup_ops_fresh_cache_concurrent_gets_are_complete_and_never_fetch() {
+        let clock: TestClock = Arc::new(Mutex::new(1000));
+        let store = Arc::new(test_store("dup-ops-fresh-concurrent", &clock));
+        let server = FakeHttpServer::spawn(vec![
+            ScriptedResponse::ok(LIST, Some(ETAG_V1), Some(LAST_MODIFIED)),
+            ScriptedResponse::ok(LIST, Some(ETAG_V1), Some(LAST_MODIFIED)),
+        ])
+        .await;
+        let url = server.url();
+        let fetcher = HttpListFetcher;
+        // 先写一份新鲜缓存（走网络一次）。
+        let first = store.get(&fetcher, &url, false).await.unwrap();
+        assert_eq!(first.bytes, LIST);
+
+        // 并发 8 次 fresh get：全部拿到完整 LIST，且不再联网。
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let store = Arc::clone(&store);
+            let url = url.clone();
+            handles.push(tokio::spawn(async move {
+                let fetcher = CountingFetcher {
+                    calls: AtomicUsize::new(0),
+                };
+                let got = store.get(&fetcher, &url, false).await.unwrap();
+                (
+                    got.bytes,
+                    got.stale,
+                    got.changed,
+                    fetcher.calls.load(Ordering::SeqCst),
+                )
+            }));
+        }
+        for h in handles {
+            let (bytes, stale, changed, calls) = h.await.expect("并发 get 任务失败");
+            assert_eq!(bytes, LIST, "fresh move 后并发 get 必须各自拿到完整正文");
+            assert!(!stale && !changed, "fresh 命中语义不变");
+            assert_eq!(calls, 0, "fresh 命中不得触发联网");
+        }
+        assert_eq!(server.requests().len(), 1, "并发 fresh get 不得新增网络请求");
+
+        // force=true 仍绕过新鲜度走网络（旧语义不变）。
+        let forced = store.get(&fetcher, &url, true).await.unwrap();
+        assert_eq!(forced.bytes, LIST);
+        assert_eq!(server.requests().len(), 2, "force=true 必须绕过 fresh 缓存");
     }
 }
