@@ -591,9 +591,17 @@ pub struct RuleStore<T: PatternedRule> {
     /// 还有直接 `insert`（暂存区已落地，如装载中途被物化后再补规则），先按 `all`
     /// 重建 `seen`，语义与旧路径逐位一致（见 `rebuild_seen`）。
     seen_stale: bool,
+    /// F（2026-12-16）：延迟到 `freeze()` 摊平时执行的"保留谓词"。
+    ///
+    /// `retain_by_identity` 不再立刻全树 `prune_values`（1.24M 个盒装节点随机访存，
+    /// 装载期 badfilter + 覆盖去重各一次）；谓词记在这里，由 [`Self::freeze`] 在
+    /// `Arena::from_roots` 拷贝叶值时过滤。`all`/`generic`/`regexp` 仍立即收缩，
+    /// 故 `len`/`collect_all`/`rule_views`/`insert` 所见与旧实现逐位一致；
+    /// freeze 前的读取路径（`get_filtered`/`store_stats`）按同一谓词过滤/提前剪枝。
+    tree_keep: Vec<Box<dyn Fn(&T) -> bool + Send + Sync>>,
 }
 
-/// B 诊断计数：`rebuild_seen` 被触发的次数（`ZEN_SEEN_PROFILE=1` 时随 freeze 打印）。
+/// B/F 诊断计数：`rebuild_seen` 被触发的次数（`ZEN_SEEN_PROFILE=1` 时随 freeze 打印）。
 ///
 /// 生产语料装载应恒为 0（暂存区灌入后不再直接 `insert`）；非 0 说明走了"publish 后
 /// 追加"的低频路径，`seen` 重建保持了旧语义但会多一次 O(n) 扫描。
@@ -640,6 +648,7 @@ impl<T: PatternedRule> RuleStore<T> {
             seen: std::collections::HashSet::new(),
             duplicates: 0,
             seen_stale: false,
+            tree_keep: Vec::new(),
         }
     }
 
@@ -753,6 +762,14 @@ impl<T: PatternedRule> RuleStore<T> {
         }
 
         for item in self.tree.get(url) {
+            // F（2026-12-16）：`retain_by_identity` 把树剪枝延迟到 freeze；freeze 之前
+            // 树里仍留着已摘除的叶值（`active_exemptions` 等装载期读路径会经过这里）。
+            // 用同一份保留谓词在读取结果上过滤，保证"`all` 里没有的规则查不到"。
+            if !self.tree_keep.is_empty()
+                && !self.tree_keep.iter().all(|keep| keep(&item))
+            {
+                continue;
+            }
             if !prefilter(&item) {
                 continue;
             }
@@ -803,21 +820,44 @@ impl<T: PatternedRule> RuleStore<T> {
     ///
     /// 语义约束：`identity` 必须在同一 [`RuleStore`] 内对"同一条已装载规则的所有克隆"返回
     /// 相同的值，且对"不同的规则"返回不同的值；`keep` 只按身份决定去留。
+    /// F（2026-12-16）：**树剪枝延迟到 freeze**。旧实现先 `tree.prune_values`（全树
+    /// 1.24M 节点随机访存，实测 140ms/次，装载期两次）；这里改为：
+    /// - `all`/`generic`/`regexp`/`seen` 立即 `retain`（判定与旧实现同源）；
+    /// - 树值不动，把"保留谓词"压进 `tree_keep`，`freeze()` 摊平 arena 时逐叶值过滤；
+    /// - 返回的移除数 = `all` 的减少量（`all` 恰是树+generic+regexp 的不相交并，
+    ///   等于旧实现 `tree_pruned + generic_removed + regexp_removed`）。
     pub fn retain_by_identity<I, F>(&mut self, identity: I, keep: F) -> usize
     where
-        I: Fn(&T) -> usize,
-        F: Fn(usize) -> bool,
+        I: Fn(&T) -> usize + Send + Sync + 'static,
+        F: Fn(usize) -> bool + Send + Sync + 'static,
     {
-        let mut removed = self.tree.prune_values(|item| !keep(identity(item)));
+        let all_before = self.all.len();
+        self.all.retain(|item| keep(identity(item)));
+        let removed = all_before - self.all.len();
         let before = self.generic.len();
         self.generic.retain(|item| keep(identity(item)));
-        removed += before - self.generic.len();
+        debug_assert!(before >= self.generic.len());
         let before = self.regexp.len();
         self.regexp.retain(|slot| keep(identity(&slot.item)));
-        removed += before - self.regexp.len();
-        self.all.retain(|item| keep(identity(item)));
+        debug_assert!(before >= self.regexp.len());
         self.seen.retain(|item| keep(identity(item)));
+        // 谓词按元素身份判：`identity` + `keep` 都只依赖值本身，跨集合一致。
+        self.tree_keep
+            .push(Box::new(move |item: &T| keep(identity(item))));
         removed
+    }
+
+    /// F（2026-12-16）：把延迟的树剪枝提前执行（仅装载期诊断读 `tree_stats` 需要
+    /// 精确结构计数时调用；请求热路径不经过）。执行后 `tree_keep` 清空，`freeze()`
+    /// 走普通路径；之后若再有 `retain_by_identity` 会重新记谓词。
+    pub fn flush_pending_tree_prune(&mut self) {
+        if self.tree_keep.is_empty() {
+            return;
+        }
+        let keeps = std::mem::take(&mut self.tree_keep);
+        let _ = self
+            .tree
+            .prune_values(|item| !keeps.iter().all(|keep| keep(item)));
     }
 
     /// Go: `ruleStore.Compact`（rulestore.go:96）：树收缩 + 列表收缩。
@@ -868,15 +908,21 @@ impl<T: PatternedRule> RuleStore<T> {
             seen: _seen,
             duplicates,
             seen_stale: _seen_stale,
+            tree_keep,
         } = self;
         if std::env::var_os("ZEN_SEEN_PROFILE").is_some() {
             eprintln!(
-                "[freeze-store] all={} seen_rebuilds={}",
+                "[freeze-store] all={} tree_keep={} seen_rebuilds={}",
                 all.len(),
+                tree_keep.len(),
                 SEEN_REBUILDS.load(std::sync::atomic::Ordering::Relaxed)
             );
         }
-        let tree = tree.freeze();
+        let tree = if tree_keep.is_empty() {
+            tree.freeze()
+        } else {
+            tree.freeze_filtered(move |item: &T| tree_keep.iter().all(|keep| keep(item)))
+        };
         let generic = generic.into_boxed_slice();
         let (generic_always, generic_by_suffix, generic_by_tld) = build_generic_index(&generic);
         // 2026-12-12：把"match-all＋纯 Exact `$removeparam`"的 generic 规则按参数名建反查表，

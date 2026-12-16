@@ -660,6 +660,15 @@ impl<T: Data> TreeBuilder<T> {
     ///
     /// 冻结后对 [`Tree`] 的匹配调用不会触碰任何锁/原子写；需要再装载时构建新的 builder。
     pub fn freeze(self) -> Tree<T> {
+        self.freeze_inner(None)
+    }
+
+    /// F（2026-12-16）：冻结时用 `keep` 过滤叶值（`retain_by_identity` 延迟剪枝的落点）。
+    pub fn freeze_filtered<K: Fn(&T) -> bool>(self, keep: K) -> Tree<T> {
+        self.freeze_inner(Some(&keep))
+    }
+
+    fn freeze_inner(self, keep: Option<&dyn Fn(&T) -> bool>) -> Tree<T> {
         let Roots {
             root,
             domain_boundary_root,
@@ -668,9 +677,10 @@ impl<T: Data> TreeBuilder<T> {
         // 摊平前先数一遍精确规模（约 10 ms/130 万节点）：arena 的 8 个 `Vec` 一次性
         // `with_capacity` 到位，避免倍增扩容留下的空余（不预分配实测多占 39.7 MB）。
         let measured = arena::Arena::<T>::measure(&[&root, &domain_boundary_root, &anchor_root]);
-        let (arena, root_ids, stats) = arena::Arena::from_roots(
+        let (arena, root_ids, stats) = arena::Arena::from_roots_with(
             [root, domain_boundary_root, anchor_root],
             measured,
+            keep,
         );
         Tree {
             arena,
