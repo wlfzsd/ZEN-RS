@@ -25,6 +25,7 @@ use crate::badfilter::BadfilterRegistry;
 use crate::dedup::{coverage_dedup_store, coverage_info_ref, FnvBuild};
 use crate::error::RuleError;
 use crate::exception::ExceptionRule;
+use crate::modifier::cookie::CookieBatch;
 use crate::modifier::{Condition, Domain};
 use crate::rule::{join_pattern_modifiers, ReqCtx, Rule, RuleHandle};
 use crate::store::{FrozenRuleStore, RuleStore};
@@ -1514,9 +1515,13 @@ impl NetworkRules {
         snapshot
             .primary
             .response_cookie_candidates(res, &mut cookie_extra);
+        // 2026-12-17 响应路径优化（P2）：响应侧跳过纯查询候选（`removeparam_by_param` 桶
+        // 只含 `actions.is_empty()` 的规则，见 `store.rs` `removeparam_index_keys`）；
+        // 无 `Set-Cookie` 时 `cookie_any` 中纯 cookie 规则不必恒评（混合动作仍保留）。
+        let has_set_cookie = res.headers.contains_key("Set-Cookie");
         let primary: Vec<RuleHandle> = snapshot
             .primary
-            .get_filtered_hosts_with_extra(
+            .get_filtered_hosts_response(
                 &url,
                 ctx.request_domain_host(),
                 |rule| {
@@ -1525,6 +1530,7 @@ impl NetworkRules {
                         && !disabled.is_some_and(|state| state.is_disabled(rule, ctx.document_host()))
                 },
                 &cookie_extra,
+                has_set_cookie,
             );
 
         if primary.is_empty() {
@@ -1597,9 +1603,24 @@ impl NetworkRules {
         // 响应侧例外取消同样走按请求阶梯（参考 Go `ModifyRes` 的 CancelsRes 前置门；
         // 这里用请求侧 `cancels_ctx`，`$document`/裸例外/条件型例外同样生效）。
         let ctx = ReqCtx::new(req);
+        // 2026-12-17 响应路径优化（P1）：连续/相邻的纯 `$cookie` 规则合并成一次
+        // Set-Cookie 快照 + 逐条串行重写 + 一次回写。遇到任何非纯 cookie 规则先把批次
+        // 物化回 `res`，保证该规则看到与逐条 `modify_res` 相同的头状态（如
+        // `$removeheader=set-cookie`）；顺序、applied 列表与最终字节一致。
+        let mut cookie_batch: Option<CookieBatch> = None;
         for rule in primary {
             if exceptions.iter().any(|e| e.cancels_ctx(&rule, &ctx, false)) {
                 continue;
+            }
+            if let Some(cookie) = rule.pure_cookie_action() {
+                let batch = cookie_batch.get_or_insert_with(|| CookieBatch::capture(res));
+                if batch.apply(cookie) {
+                    applied.push(rule);
+                }
+                continue;
+            }
+            if let Some(batch) = cookie_batch.take() {
+                batch.flush(res);
             }
             let modified = rule
                 .modify_res(req, res)
@@ -1609,6 +1630,9 @@ impl NetworkRules {
             if modified {
                 applied.push(rule);
             }
+        }
+        if let Some(batch) = cookie_batch.take() {
+            batch.flush(res);
         }
         // 2026-12-13（用户令）：响应级命中的来源列表名随结果带下去（详情面板用）。
         res.rule_sources = applied.iter().map(|rule| rule_source_of(rule)).collect();
