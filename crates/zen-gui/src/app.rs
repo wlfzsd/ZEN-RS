@@ -706,10 +706,13 @@ impl GuiApp {
                 UiMsg::UpdateChecked(check) => {
                     // 更新检查结果同时留在设置页（下帧仍可见）与 toast。
                     let text = check.status_text();
-                    let kind = if check.error.is_some() {
+                    // 失败（网络/无资产/无摘要/SHA 不符/磁盘）必须红色可见；已暂存/有新版不算失败。
+                    let kind = if check.has_failure() {
                         ToastKind::Error
-                    } else {
+                    } else if check.is_staged() || check.update_available {
                         ToastKind::Success
+                    } else {
+                        ToastKind::Info
                     };
                     self.settings.update_result = Some(check);
                     self.message = None;
@@ -821,7 +824,9 @@ impl GuiApp {
         }
     }
 
-    /// 「更新策略」的启动检查：延迟 10 秒在后台跑一次只读检查，不拦启动。
+    /// 「更新策略」的启动检查：延迟 10 秒在后台跑一次，不拦启动。
+    /// `Prompt`：只报告有新版；`Automatic`：有新版且校验凭据可得时下载+校验+暂存（不替换/不重启）；
+    /// 与 zen-net 定时检查共用单飞锁 + 60s 短窗合并，同时到点也只发一轮请求、只下载一次。
     fn spawn_startup_update_check(&mut self, ctx: &egui::Context) {
         if !startup_update_check_enabled(self.view.config.update_policy) {
             return;
@@ -1250,9 +1255,9 @@ impl GuiApp {
     }
 }
 
-/// 启动检查开关：GUI 只做**只读**检查（不下载、不替换 exe），所以「自动」与「提示」
-/// 两种策略都在启动时检查一次；「手动」不随启动检查。发行版禁用自更新
-/// （`no_self_update`）时同样不跑。配置值仍沿用三态枚举，不改默认值。
+/// 启动检查开关：「自动」与「提示」两种策略都在启动时检查一次（自动=检查+下载校验暂存；
+/// 提示=只报告不下载），「关闭」不检查。发行版禁用自更新（`no_self_update`）时同样不跑。
+/// 配置值仍沿用三态枚举，不改默认值。
 pub(crate) fn startup_update_check_enabled(policy: zen_core::config::UpdatePolicy) -> bool {
     use zen_core::config::UpdatePolicy as P;
     policy != P::Disabled && !zen_core::update::no_self_update()

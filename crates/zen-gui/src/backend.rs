@@ -90,11 +90,16 @@ pub trait Backend: Send + Sync {
     /// 打开/关闭系统代理。
     fn set_system_proxy(&self, enable: bool) -> BoxFut<'_, zen_core::Result<()>>;
 
-    /// 只读检查更新（对齐 Go `selfupdate` 的检查侧：不下载、不校验资产、不替换 exe）。
+    /// 检查更新。`Automatic`：默认源（GitHub Releases）有新版时下载 + SHA-256 校验 + 暂存；
+    /// `Prompt`：只报告有新版；`Disabled`：不联网。`update.manifestUrl` 非空时只读 manifest（不下载）。
+    /// 不替换 exe、不重启（暂存 ≠ 已安装）。
     fn check_for_update(&self) -> BoxFut<'_, zen_core::Result<zen_core::update::UpdateCheck>>;
 
     /// 最近一次检查结果（含失败文案；未检查为 `None`）。
     fn update_status(&self) -> Option<zen_core::update::UpdateCheck>;
+
+    /// 更新策略切到 `Automatic` 后确保后台调度器已启动（默认空实现；Mock 不做事）。
+    fn on_update_policy_changed(&self) {}
 
     /// 过滤列表联网更新状态（真实后端实现；Mock 返回 `None`＝状态页不展示进度）。
     fn list_update_state(&self) -> Option<ListUpdateState> {
@@ -487,6 +492,10 @@ mod real {
 
         fn update_status(&self) -> Option<zen_core::update::UpdateCheck> {
             self.app.update_status()
+        }
+
+        fn on_update_policy_changed(&self) {
+            self.app.ensure_update_scheduler();
         }
 
         fn list_update_state(&self) -> Option<ListUpdateState> {

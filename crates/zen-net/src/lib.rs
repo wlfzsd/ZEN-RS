@@ -7,6 +7,8 @@ pub mod cert;
 pub mod clientinfo;
 pub mod pac;
 pub mod proxy;
+// 2026-12-17：自更新网络层（默认源 GitHub Releases：检查 + 自动下载 + SHA-256 校验 + 暂存）。
+pub mod selfupdate;
 pub mod single_instance;
 // rustls 的显式 `CryptoProvider` 与配置构建器：全 crate 的 rustls 配置都从这里构建
 // （rustls 0.23.49 起 `builder()` 系列隐式依赖进程默认 provider，已 deprecated）。
