@@ -181,3 +181,33 @@ fn response_side_method_and_third_party_conditions_delegate_to_request() {
     same.set_header("Sec-Fetch-Site", "same-origin");
     assert!(!third_party_rule.should_match_res_with_req(Some(&same), &res));
 }
+
+#[test]
+fn negated_all_is_rejected() {
+    // 2026-12-16 Go zen-plus 对齐（873a144 `internal/networkrules/rule/rule.go:312-315`）：
+    // Go 只接受正向 `$all`，`$~all` 报错并整条丢弃。旧实现 `cut_modifier_name` 剥掉 `~`
+    // 后照样命中 `all`，`||example.com^$~all` 被当成 `$all` 误拦一切（含无 Fetch Metadata 流量）。
+    assert!(
+        Rule::parse("||example.com^$~all", None).is_err(),
+        "$~all 必须解析失败（Go rule.go:312-315）"
+    );
+
+    let net = NetworkRules::new();
+    assert!(
+        net.parse_rule("||example.com^$~all", Some("test")).is_err(),
+        "装载期也必须拒绝 $~all（整条丢弃）"
+    );
+    assert!(
+        !blocked(&net, "https://example.com/native", &[]),
+        "$~all 不得被当成 $all 拦截无 Fetch Metadata 流量"
+    );
+    assert!(
+        !blocked(&net, "https://example.com/page", &nav_headers()),
+        "$~all 不得拦截导航"
+    );
+
+    // 防误伤：正向 `$all` 仍保持「拦一切」。
+    let net = engine(&["||example.com^$all"]);
+    assert!(blocked(&net, "https://example.com/native", &[]));
+    assert!(blocked(&net, "https://example.com/page", &nav_headers()));
+}

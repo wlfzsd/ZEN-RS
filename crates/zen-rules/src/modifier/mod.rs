@@ -438,7 +438,15 @@ pub fn parse_modifier(modifier: &str) -> Result<ParsedModifier, RuleError> {
         match name {
             "important" => return Ok(ParsedModifier::Important),
             // `$all` = 全部内容类型 + `$popup`（Go rule.go:316-321），不参与 URL/条件筛选。
-            "all" => return Ok(ParsedModifier::All),
+            // 2026-12-16 Go zen-plus 对齐（873a144 `rule.go:312-315`）：Go 只接受正向 `all`，
+            // `$~all` 报错并整条丢弃；Rust 旧实现剥掉 `~` 后照样归 All（`$~all` 被当成 `$all`
+            // 误拦一切），这里显式拒绝取反形态。
+            "all" => {
+                if modifier.starts_with('~') {
+                    return Err(RuleError::new(modifier, "negated $all is not supported"));
+                }
+                return Ok(ParsedModifier::All);
+            }
             // `$badfilter` 是装载期指令（Go badfilter.go:16-21），不参与匹配；
             // `Rule::parse` 扫描原文置 `badfilter` 标志，这里只放行不报错。
             "badfilter" => return Ok(ParsedModifier::Noop),
