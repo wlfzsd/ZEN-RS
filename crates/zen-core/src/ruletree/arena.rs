@@ -256,9 +256,15 @@ impl<T: Data> Arena<T> {
     }
 
     /// 节点数。
+    ///
+    /// A-fix（2026-12-16）：V2 把 `prefix_off` 改成带 1 个尾哨兵的 `nodes + 1` 长度
+    /// （见 `from_roots` 的 `assert_eq!(arena.child_start.len(), exact_nodes + 1)`），
+    /// 这里必须减 1 才与旧布局 `node_count()` 的语义（真实节点数）及
+    /// `Tree::node_count()` 的文档/探针口径一致；否则调用方按 `0..node_count()`
+    /// 遍历节点会越界到哨兵槽（`arena_v2_limits` 回归测试即由此暴露）。
     #[inline]
     pub(crate) fn node_count(&self) -> usize {
-        self.prefix_off.len()
+        self.prefix_off.len().saturating_sub(1)
     }
 
     /// 边数。
