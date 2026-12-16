@@ -987,3 +987,40 @@ async fn dyn_filter_url_rewrite_keeps_raw_headers() {
         "URL 改写 + 新增头 → 回退重建：请求行用改写后目标、Host/Connection 保持入站原序、新增头附末尾"
     );
 }
+
+/// ⑨ 2026-12-17 fidelity 审计：`Connection: Keep-Alive` 是纯语义值（`raw_requires_passthrough`
+/// 判 false，允许出站池复用），池复用第 2 请求不能把入站原值大小写规范化成 `keep-alive`。
+#[tokio::test]
+async fn fidelity_connection_value_case_preserved_on_pool_reuse() {
+    let _ = local_ca();
+    let origin = spawn_h1_origin().await;
+    let p = start_proxy().await;
+    let tcp = connect_tunnel_to(p.handle.port(), "localhost", origin.port).await;
+    let mut tls = tls_handshake_to(tcp, p.ca_der.clone(), "localhost", &[b"http/1.1"]).await;
+
+    let req1: &[u8] =
+        b"GET /fid_conn_case_a HTTP/1.1\r\nHost: localhost\r\nConnection: Keep-Alive\r\nUser-Agent: u1\r\n\r\n";
+    tls.write_all(req1).await.expect("写 req1 失败");
+    let r1 = read_h1_response(&mut tls).await;
+    assert!(r1.starts_with("HTTP/1.1 200"), "req1 应 200: {r1}");
+
+    let req2: &[u8] =
+        b"GET /fid_conn_case_b HTTP/1.1\r\nHost: localhost\r\nUser-Agent: u2\r\nConnection: Keep-Alive\r\n\r\n";
+    tls.write_all(req2).await.expect("写 req2 失败");
+    let r2 = read_h1_response(&mut tls).await;
+    assert!(r2.starts_with("HTTP/1.1 200"), "req2 应 200: {r2}");
+
+    assert_eq!(origin.requests.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        origin.connections.load(Ordering::SeqCst),
+        1,
+        "req2 必须走池复用才是本测试要覆盖的重建路径"
+    );
+    let recs = origin.records.lock().unwrap().clone();
+    assert_eq!(recs.len(), 2);
+    assert_eq!(
+        String::from_utf8_lossy(&recs[1].head),
+        String::from_utf8_lossy(req2),
+        "池复用重建路径也必须保留 Connection 原值大小写（keep-alive → Keep-Alive 属改写）"
+    );
+}

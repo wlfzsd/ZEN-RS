@@ -947,7 +947,9 @@ async fn preflight_timeout_falls_back_to_fixed_alpn() {
     p.proxy.shutdown().await;
 }
 
-/// 缓存协议不在本次浏览器 offered 里：不收窄（否则握手无交集），回退固定列表且不新拨源站。
+/// 缓存按 offered 画像隔离（2026-12-17 fidelity 审计修复）：第二个只 offered `[h2]` 的客户端
+/// 不会命中 `[h2,http/1.1]` 画像的 h1 缓存，也不会被收窄成 http/1.1；它会先独立预检
+/// （H1Only 源站与其无交集 → 预检失败、不计成功 accept），再回退固定列表由客户端选 h2。
 #[tokio::test]
 async fn cache_hit_offer_mismatch_does_not_narrow() {
     let _ = local_ca();
@@ -965,7 +967,7 @@ async fn cache_hit_offer_mismatch_does_not_narrow() {
     .await;
     assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
 
-    // 第二次：浏览器只 offered [h2] → 与缓存 http/1.1 不相交 → 固定回退 → 客户端选 h2。
+    // 第二次：浏览器只 offered [h2] → 另一画像 → 重新预检失败（无交集）→ 固定回退 → 客户端选 h2。
     let tcp = connect_tunnel_to(p.proxy.port(), "localhost", origin.port).await;
     let tls = tls_handshake_to(tcp, p.ca_der.clone(), "localhost", &[b"h2"]).await;
     assert_eq!(
@@ -976,7 +978,16 @@ async fn cache_hit_offer_mismatch_does_not_narrow() {
     assert_eq!(
         origin.stats.tls_accepts.load(Ordering::SeqCst),
         1,
-        "第二次连接是缓存命中（offered 不匹配）→ 不新拨源站（源站 TLS accept 仍=1）"
+        "H1Only 源站只成功接受第一画像的预检；第二画像 [h2] 的预检因无交集被拒，不计成功 accept"
+    );
+    let logs = zen_core::log::recent(2000);
+    assert!(
+        logs.iter().any(|l| {
+            l.contains("event=alpn_preflight_failed")
+                && l.contains(&format!("host=localhost:{}", origin.port))
+        }),
+        "第二画像必须独立发起预检并如实记录失败（不能命中第一画像的 h1 缓存）；日志尾部={:#?}",
+        logs.iter().rev().take(8).collect::<Vec<_>>()
     );
     p.proxy.shutdown().await;
 }
@@ -1040,6 +1051,69 @@ async fn preflight_disabled_keeps_fixed_alpn_and_no_dial() {
         origin.stats.tls_accepts.load(Ordering::SeqCst),
         0,
         "预检关闭时不应向源站发起任何预检握手"
+    );
+    p.proxy.shutdown().await;
+}
+
+/// 2026-12-17 fidelity 审计：ALPN 结论缓存不能跨浏览器 offered 画像复用。
+/// h1-only 客户端先访问支持 h2 的源站时，只探测到 http/1.1；随后 Chrome 形态客户端
+/// offered `[h2, http/1.1]` 必须重新预检并拿到 h2，不能命中弱结论被收窄成 h1。
+#[tokio::test]
+async fn profile_scoped_cache_h1_only_client_does_not_narrow_h2_browser() {
+    let _ = local_ca();
+    let origin = spawn_origin(OriginKind::H2Capable).await;
+    let p = start_preflight_proxy(Some(Duration::from_millis(500))).await;
+
+    // 第一连接：只 offered http/1.1 的客户端。预检/转发只能得到 h1。
+    let tcp = connect_tunnel_to(p.proxy.port(), "localhost", origin.port).await;
+    let mut tls = tls_handshake_to(tcp, p.ca_der.clone(), "localhost", &[b"http/1.1"]).await;
+    assert_eq!(
+        tls.get_ref().1.alpn_protocol(),
+        Some(&b"http/1.1"[..]),
+        "h1-only 客户端只能协商 http/1.1"
+    );
+    tls.write_all(b"GET /h1-profile HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("写 h1 请求失败");
+    let resp = read_h1_response(&mut tls).await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "h1 请求应返回 200: {resp}");
+    assert_eq!(
+        origin.stats.tls_accepts.load(Ordering::SeqCst),
+        1,
+        "首连接只应有一次源站预检握手（并被真实请求复用）"
+    );
+
+    // 第二连接：Chrome 形态 offered [h2, http/1.1]。源站支持 h2 → 必须重新预检并收窄到 h2。
+    let tcp = connect_tunnel_to(p.proxy.port(), "localhost", origin.port).await;
+    let tls = tls_handshake_to(
+        tcp,
+        p.ca_der.clone(),
+        "localhost",
+        &[b"h2", b"http/1.1"],
+    )
+    .await;
+    assert_eq!(
+        tls.get_ref().1.alpn_protocol(),
+        Some(&b"h2"[..]),
+        "h1-only 客户端探出的 http/1.1 弱结论不得收窄 Chrome 形态客户端；应重新预检得到 h2"
+    );
+    // 源站 accept 计数在 TLS 1.3 服务端收到 client Finished 后才自增；浏览器侧握手完成
+    // 可能早于源站任务落计数，给一个短等待窗口再断言（不是放宽预期，最终必须为 2）。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while origin.stats.tls_accepts.load(Ordering::SeqCst) < 2
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        origin.stats.tls_accepts.load(Ordering::SeqCst),
+        2,
+        "不同 offered 画像应各自预检一次（h1-only 一次 + Chrome 一次）"
+    );
+    assert_eq!(
+        origin.stats.alpns.lock().unwrap().as_slice(),
+        &["http/1.1".to_string(), "h2".to_string()],
+        "源站应按画像如实协商：先 h1，后 h2"
     );
     p.proxy.shutdown().await;
 }
