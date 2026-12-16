@@ -256,6 +256,10 @@ struct InjectorState {
     cosmetic_cache_hits: AtomicU64,
     /// 诊断：命中主机特定例外、但例外只删特定条目（未动 generic）仍复用缓存的次数。
     cosmetic_cache_specific_exc_hits: AtomicU64,
+    /// 诊断：主机特定例外删掉了 generic 条目、但走「缓存布局精确切片重组」的次数。
+    cosmetic_cache_splice_hits: AtomicU64,
+    /// 诊断：主机特定例外删掉了 generic 条目、且走旧「重新生成」回退的次数
+    /// （缓存未建/超预算、或精确扫描与缓存对账不一致时的保守路径）。
     cosmetic_cache_host_exc_fallbacks: AtomicU64,
     cosmetic_cache_bypass_no_generic: AtomicU64,
 }
@@ -281,15 +285,26 @@ struct GenericCosmeticCssCache {
     plain_len: usize,
     /// 缓存覆盖的 generic 有效选择器条数（已扣除 generic 例外）。
     count: usize,
-    /// generic 有效条目（已扣 generic 例外）的 FNV-1a 哈希（升序）。
-    /// 用于 O(log n) 判断“主机特定例外是否删掉了某条 generic”。
-    /// 哈希碰撞只会让判断保守地走回退路径（结果仍由完整引用生成），不影响语义。
-    generic_hashes: Vec<u64>,
+    /// 有效 generic 条目 `(FNV-1a 哈希, 有效下标)` 按 `(哈希, 下标)` 升序排列。
+    /// 主机例外先用哈希定位候选，再与 [`Self::effective_entry_text`] 逐字节比对，
+    /// 碰撞不会误删；先于缓存构建按原列表算好。
+    hash_index: Vec<(u64, u32)>,
+    /// 普通条目在输出里的字节切片：`(offset, len)`，下标即普通条目序号。
+    /// 序号 `< plain_len - plain_len % 100` 的 offset 相对 `complete_plain`；
+    /// 其余（尾批）相对 `tail_plain`。主机例外删 generic 时按切片重组，免重解码。
+    plain_spans: Vec<(u32, u32)>,
+    /// `:style` 条目在 base generic 列表中的下标（升序），与 `style_spans` 一一对应。
+    style_base_indices: Vec<u32>,
+    /// `:style` 条目在 `style_prefix` 中的字节切片。
+    style_spans: Vec<(u32, u32)>,
+    /// `:style` 条目的原始编码文本（用于主机例外精确比对），与 `style_orig_spans` 一一对应。
+    style_orig: String,
+    style_orig_spans: Vec<(u32, u32)>,
 }
 
 /// 单个 `InjectorState` 的通用 CSS 缓存字节预算（超出则不建缓存，退回零克隆生成）。
 ///
-/// 预算口径：`style_prefix + complete_plain + tail_plain + generic_hashes` 的字节数
+/// 预算口径：`style_prefix + complete_plain + tail_plain + hash_index + spans` 的字节数
 /// （另加 ~64 B 结构体固定开销）；当前 12 列表实测 28,498 条 generic 约 0.72 MiB，
 /// 4 MiB 留约 5.5× 余量，同时把极端列表的缓存常驻上限钉在单状态 ≤ 4 MiB。
 /// 缓存挂在 `InjectorState`（每个 `CosmeticInjector` 一份）；正常只有一个活动状态，
@@ -301,42 +316,117 @@ impl GenericCosmeticCssCache {
         const BATCH_SIZE: usize = 100;
         const SUFFIX: &str = "{display:none!important;}";
         let mut style_prefix = String::new();
+        let mut style_base_indices: Vec<u32> = Vec::new();
+        let mut style_spans: Vec<(u32, u32)> = Vec::new();
+        let mut style_orig = String::new();
+        let mut style_orig_spans: Vec<(u32, u32)> = Vec::new();
         let mut plain: Vec<&str> = Vec::with_capacity(generic.len());
-        for entry in generic {
+        for (base_idx, entry) in generic.iter().enumerate() {
             match decode_style_entry(entry) {
                 Some((base, decls)) => {
+                    let orig_off = style_orig.len() as u32;
+                    style_orig.push_str(entry);
+                    style_orig_spans.push((orig_off, style_orig.len() as u32 - orig_off));
+                    let off = style_prefix.len() as u32;
                     style_prefix.push_str(base);
                     style_prefix.push('{');
                     style_prefix.push_str(decls);
                     style_prefix.push('}');
+                    style_base_indices.push(base_idx as u32);
+                    style_spans.push((off, style_prefix.len() as u32 - off));
                 }
                 None => plain.push(entry),
             }
         }
         let full = plain.len() / BATCH_SIZE * BATCH_SIZE;
         let mut complete_plain = String::new();
+        let mut plain_spans: Vec<(u32, u32)> = Vec::with_capacity(plain.len());
         for chunk in plain[..full].chunks(BATCH_SIZE) {
-            complete_plain.push_str(&chunk.join(","));
+            for (k, entry) in chunk.iter().enumerate() {
+                if k > 0 {
+                    complete_plain.push(',');
+                }
+                let off = complete_plain.len() as u32;
+                complete_plain.push_str(entry);
+                plain_spans.push((off, entry.len() as u32));
+            }
             complete_plain.push_str(SUFFIX);
         }
-        let tail_plain = plain[full..].join(",");
-        let mut generic_hashes: Vec<u64> = generic.iter().map(|s| fnv64_str(s)).collect();
-        generic_hashes.sort_unstable();
+        let mut tail_plain = String::new();
+        for (k, entry) in plain[full..].iter().enumerate() {
+            if k > 0 {
+                tail_plain.push(',');
+            }
+            let off = tail_plain.len() as u32;
+            tail_plain.push_str(entry);
+            plain_spans.push((off, entry.len() as u32));
+        }
+        let mut hash_index: Vec<(u64, u32)> = generic
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (fnv64_str(s), i as u32))
+            .collect();
+        hash_index.sort_unstable();
         Self {
             style_prefix,
             complete_plain,
             tail_plain,
             plain_len: plain.len(),
             count: generic.len(),
-            generic_hashes,
+            hash_index,
+            plain_spans,
+            style_base_indices,
+            style_spans,
+            style_orig,
+            style_orig_spans,
         }
     }
 
     /// 主机例外 `entry` 是否删掉了某条 generic 有效条目。
     fn removes_generic(&self, entry: &str) -> bool {
-        self.generic_hashes
-            .binary_search(&fnv64_str(entry))
+        self.hash_index
+            .binary_search_by_key(&fnv64_str(entry), |&(h, _)| h)
             .is_ok()
+    }
+
+    /// 有效下标 `idx` 对应的原始条目文本（普通条目取输出切片，`:style` 条目取原始编码文本）。
+    fn effective_entry_text(&self, idx: u32) -> &str {
+        let i = idx as usize;
+        let s = self.style_base_indices.partition_point(|&x| (x as usize) < i);
+        if self.style_base_indices.get(s) == Some(&idx) {
+            let (off, len) = self.style_orig_spans[s];
+            &self.style_orig[off as usize..(off + len) as usize]
+        } else {
+            let p = i - s;
+            let (off, len) = self.plain_spans[p];
+            let base = if p < self.plain_len / 100 * 100 {
+                &self.complete_plain
+            } else {
+                &self.tail_plain
+            };
+            &base[off as usize..(off + len) as usize]
+        }
+    }
+
+    /// 与 `needles` 逐字节相等的有效 generic 条目下标（升序、去重）。
+    /// 先用哈希定位候选，再精确比对；主机例外通常只有 1–2 条命中，开销与命中数成正比。
+    fn removed_effective_indices(&self, needles: &[&str]) -> Vec<u32> {
+        let mut out: Vec<u32> = Vec::new();
+        for needle in needles {
+            let h = fnv64_str(needle);
+            let lo = self.hash_index.partition_point(|&(hh, _)| hh < h);
+            for &(hh, idx) in &self.hash_index[lo..] {
+                if hh != h {
+                    break;
+                }
+                if self.effective_entry_text(idx) == *needle {
+                    out.push(idx);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// 缓存载荷估算字节（容量口径见 [`CSS_CACHE_MAX_BYTES`]）。
@@ -344,7 +434,12 @@ impl GenericCosmeticCssCache {
         self.style_prefix.len()
             + self.complete_plain.len()
             + self.tail_plain.len()
-            + self.generic_hashes.len() * std::mem::size_of::<u64>()
+            + self.hash_index.len() * std::mem::size_of::<(u64, u32)>()
+            + self.plain_spans.len() * std::mem::size_of::<(u32, u32)>()
+            + self.style_base_indices.len() * std::mem::size_of::<u32>()
+            + self.style_spans.len() * std::mem::size_of::<(u32, u32)>()
+            + self.style_orig.len()
+            + self.style_orig_spans.len() * std::mem::size_of::<(u32, u32)>()
             + 64
     }
 
@@ -392,6 +487,137 @@ impl GenericCosmeticCssCache {
             out.push_str(SUFFIX);
         }
         out
+    }
+
+    /// 拼出「缓存 generic 扣除 `removed` 后 + 主机特定选择器」的 CSS。
+    ///
+    /// `removed` 是按升序排列的 generic 有效条目下标（值相等才可删，由
+    /// [`Self::removed_effective_indices`] 精确比对得出）。输出与
+    /// `generate_batched_css(&[generic 删掉 removed..., specific...])` 逐字节一致：
+    /// 样式块按原顺序跳过被删条目；普通选择器仍每 100 条一批，尾批与 specific 合并。
+    /// 这里只按 [`Self::plain_spans`] 做字节切片 + 批次拼接，不再解码 generic 条目。
+    fn append_filtered(&self, specific: &[&str], removed: &[u32]) -> String {
+        const BATCH_SIZE: usize = 100;
+        if removed.is_empty() {
+            return self.append_specific(specific);
+        }
+        debug_assert!(removed.windows(2).all(|w| w[0] < w[1]));
+        let mut out = String::with_capacity(
+            self.style_prefix.len()
+                + self.complete_plain.len()
+                + self.tail_plain.len()
+                + specific.iter().map(|s| s.len() + 26).sum::<usize>()
+                + 64,
+        );
+        // 1) generic 样式块：按 base 序跳过被删的样式条目（base 下标在 removed 中）。
+        for (si, &base_idx) in self.style_base_indices.iter().enumerate() {
+            if removed.binary_search(&base_idx).is_ok() {
+                continue;
+            }
+            let (off, len) = self.style_spans[si];
+            out.push_str(&self.style_prefix[off as usize..(off + len) as usize]);
+        }
+        // 2) 主机特定样式块（与原 append_specific 相同，紧随 generic 样式之后）。
+        let mut specific_plain: Vec<&str> = Vec::new();
+        for entry in specific {
+            match decode_style_entry(entry) {
+                Some((base, decls)) => {
+                    out.push_str(base);
+                    out.push('{');
+                    out.push_str(decls);
+                    out.push('}');
+                }
+                None => specific_plain.push(entry),
+            }
+        }
+        // 3) 被删的 base 下标换算成普通条目下标（base 值分区：style / plain）。
+        let mut removed_plain: Vec<u32> = Vec::with_capacity(removed.len());
+        for &b in removed {
+            let style_before = self.style_base_indices.partition_point(|&s| s < b);
+            if self.style_base_indices.get(style_before) == Some(&b) {
+                continue; // 样式条目，已在第 1 步跳过
+            }
+            removed_plain.push(b - style_before as u32);
+        }
+        // 4) 普通条目：未受删除影响的连续区间整段拷贝 `complete_plain` 原始字节
+        //（含区间内部逗号）；只有被删条目所在的原始批次才分两段发出。批次按「保留后的
+        // 条数」每 100 条一组（与 generate_batched_css 的逐条 push 一致），所以删除会让
+        // 后续批次边界前移，不能按原始批次整块拷贝；跨输出批次边界时由 emit_plain_run 切分。
+        let full = self.plain_len / BATCH_SIZE * BATCH_SIZE;
+        let mut rp = 0usize;
+        let mut in_batch = 0usize;
+        for b in 0..(full / BATCH_SIZE) {
+            let s = b * BATCH_SIZE;
+            let e = s + BATCH_SIZE;
+            // 快速路径：本原始批次没有任何被删条目 ⇒ 整批 100 条一次发出，
+            // 不逐条扫描（25%→不到 2% 的批次会走到下面的逐条分支）。
+            if rp >= removed_plain.len() || removed_plain[rp] as usize >= e {
+                self.emit_plain_run(&mut out, &mut in_batch, s, e - 1);
+                continue;
+            }
+            let mut run: Option<(usize, usize)> = None;
+            for i in s..e {
+                if rp < removed_plain.len() && removed_plain[rp] as usize == i {
+                    rp += 1;
+                    if let Some((a, z)) = run.take() {
+                        self.emit_plain_run(&mut out, &mut in_batch, a, z);
+                    }
+                } else {
+                    run = Some(match run {
+                        Some((a, _)) => (a, i),
+                        None => (i, i),
+                    });
+                }
+            }
+            if let Some((a, z)) = run.take() {
+                self.emit_plain_run(&mut out, &mut in_batch, a, z);
+            }
+        }
+        // 尾批（<100 条）与主机特定普通条目接着当前批次续写（PlainBatchWriter 的
+        // in_batch 计数跨两段延续，保证删除后批次边界仍与逐条重建一致）。
+        let mut writer = PlainBatchWriter::with_in_batch(&mut out, in_batch);
+        for i in full..self.plain_len {
+            if rp < removed_plain.len() && removed_plain[rp] as usize == i {
+                rp += 1;
+                continue;
+            }
+            let (off, len) = self.plain_spans[i];
+            writer.push(&self.tail_plain[off as usize..(off + len) as usize]);
+        }
+        for entry in &specific_plain {
+            writer.push(entry);
+        }
+        writer.finish();
+        debug_assert_eq!(rp, removed_plain.len());
+        out
+    }
+
+    /// 把同一原始批次内的一段连续保留条目 `first..=last` 写入 `out`：整段字节切片
+    /// 一次拷贝（区间内部逗号已含在 `complete_plain` 里），仅在跨输出 100 条批次
+    /// 边界时切分并在批次末尾补 `{display:none!important;}`。进入时若当前输出批次
+    /// 未满（`*in_batch > 0`）先补区间前逗号。
+    fn emit_plain_run(&self, out: &mut String, in_batch: &mut usize, first: usize, last: usize) {
+        const BATCH_SIZE: usize = 100;
+        const SUFFIX: &str = "{display:none!important;}";
+        let mut i = first;
+        loop {
+            if *in_batch > 0 {
+                out.push(',');
+            }
+            let take = (BATCH_SIZE - *in_batch).min(last - i + 1);
+            let (off, _) = self.plain_spans[i];
+            let (last_off, last_len) = self.plain_spans[i + take - 1];
+            out.push_str(&self.complete_plain[off as usize..last_off as usize + last_len as usize]);
+            *in_batch += take;
+            if *in_batch == BATCH_SIZE {
+                out.push_str(SUFFIX);
+                *in_batch = 0;
+            }
+            i += take;
+            if i > last {
+                break;
+            }
+        }
     }
 }
 
@@ -596,10 +822,11 @@ impl CosmeticInjector {
     ///
     /// 输出与旧路径 `generate_batched_css(&state.cosmetic.get_filtered(host, g, s))`
     /// 逐字节一致。通用部分与主机无关，懒预生成在 [`GenericCosmeticCssCache`]；
-    /// 仅当主机特定例外没有删掉任何 generic 条目时才复用缓存。以下两种情况退回
-    /// 零克隆全量生成（不克隆数据、语义不变）：
-    /// * 主机例外 `#@#` 删掉了某条通用选择器；
-    /// * 通用部分缓存载荷超过 [`CSS_CACHE_MAX_BYTES`]（此时不建缓存）。
+    /// 主机特定例外没有删掉任何 generic 条目时直接复用缓存；删掉了 generic 条目时
+    /// 优先走缓存布局的精确切片重组（[`GenericCosmeticCssCache::append_filtered`]）。
+    /// 以下两种情况退回零克隆全量生成（不克隆数据、语义不变）：
+    /// * 通用部分缓存载荷超过 [`CSS_CACHE_MAX_BYTES`]（此时不建缓存）；
+    /// * 精确扫描与缓存条数对账不一致（理论上不会发生，保底走旧路径）。
     fn cosmetic_css_with_exemption(
         &self,
         state: &InjectorState,
@@ -640,8 +867,24 @@ impl CosmeticInjector {
                     let css = cache.append_specific(&specific);
                     return (css, cache.count + specific.len());
                 }
+                // 2026-12-17 回退降本：主机例外确实删掉了 generic 条目（语料里几乎都只删
+                // 1–2 条）。不重新解码 2.8 万条 generic、也不重建整包：先按哈希定位候选并
+                // 逐字节精确比对出有效下标（碰撞不会误删），再按缓存布局做字节切片重组。
+                // 仅当其实一条都没删（哈希碰撞的保守后果）时才落到下面的旧回退路径。
+                let exc_strs: Vec<&str> = refs
+                    .host_exceptions
+                    .iter()
+                    .map(|e| e.as_str())
+                    .collect();
+                let removed = cache.removed_effective_indices(&exc_strs);
+                if !removed.is_empty() {
+                    state.cosmetic_cache_splice_hits.fetch_add(1, Ordering::Relaxed);
+                    let css = cache.append_filtered(&specific, &removed);
+                    return (css, cache.count - removed.len() + specific.len());
+                }
             }
-            // 主机例外删掉了 generic 条目，或通用缓存超预算未建 → 零克隆重建 generic 部分。
+            // 主机例外删掉了 generic 条目但缓存不可用/对账不一致，或通用缓存超预算未建
+            // → 零克隆重建 generic 部分（旧路径，保底）。
             state
                 .cosmetic_cache_host_exc_fallbacks
                 .fetch_add(1, Ordering::Relaxed);
@@ -949,6 +1192,21 @@ impl CosmeticInjector {
     /// 已存储的元素隐藏主规则数（含 generic）。
     pub fn cosmetic_rule_count(&self) -> usize {
         self.inner.read().cosmetic_rules
+    }
+
+    /// 诊断/测试：通用 CSS 缓存各路径计数：
+    /// `(快速命中, 仅特定例外命中, 删除 generic 的精确切片重组, 删除 generic 的旧回退, 未请求 generic)`。
+    /// 供探针、基准与回归断言读取；不改变任何业务语义，生产热路径不调用。
+    #[doc(hidden)]
+    pub fn cosmetic_css_cache_counts(&self) -> (u64, u64, u64, u64, u64) {
+        let state = self.inner.read();
+        (
+            state.cosmetic_cache_hits.load(Ordering::Relaxed),
+            state.cosmetic_cache_specific_exc_hits.load(Ordering::Relaxed),
+            state.cosmetic_cache_splice_hits.load(Ordering::Relaxed),
+            state.cosmetic_cache_host_exc_fallbacks.load(Ordering::Relaxed),
+            state.cosmetic_cache_bypass_no_generic.load(Ordering::Relaxed),
+        )
     }
 
     /// 已存储的 scriptlet 规则数。
@@ -1308,7 +1566,11 @@ struct PlainBatchWriter<'a> {
 
 impl<'a> PlainBatchWriter<'a> {
     fn new(out: &'a mut String) -> Self {
-        Self { out, in_batch: 0 }
+        Self::with_in_batch(out, 0)
+    }
+
+    fn with_in_batch(out: &'a mut String, in_batch: usize) -> Self {
+        Self { out, in_batch }
     }
 
     #[inline]
@@ -2019,15 +2281,20 @@ mod cosmetic_css_cache_tests {
             let (want_css, _) = legacy_css(&inj, host, Exemption::NONE);
             assert_eq!(inj.css_for(host), want_css, "css_for mismatch host={host}");
         }
-        let (hits, specific_exc_hits, fallbacks, bypass) = cache_stats(&inj);
+        let (hits, specific_exc_hits, splice_hits, fallbacks, bypass) =
+            inj.cosmetic_css_cache_counts();
         assert!(hits > 0, "默认应走通用 CSS 缓存: hits={hits}");
         assert!(
             specific_exc_hits > 0,
             "other.org 只有特定例外（未删 generic），应仍复用缓存: specific_exc_hits={specific_exc_hits}"
         );
         assert!(
-            fallbacks > 0,
-            "example.com 的例外删掉 generic .g4，应走回退: fallbacks={fallbacks}"
+            splice_hits > 0,
+            "example.com 的例外删掉 generic .g4，应走切片重组: splice_hits={splice_hits}"
+        );
+        assert_eq!(
+            fallbacks, 0,
+            "缓存未超预算且对账一致时不应走旧回退路径: fallbacks={fallbacks}"
         );
         assert!(
             bypass > 0,
@@ -2134,6 +2401,134 @@ mod cosmetic_css_cache_tests {
         assert!(
             fallbacks > 0,
             "超预算应走零克隆回退: fallbacks={fallbacks}"
+        );
+    }
+
+    /// `append_filtered`（主机例外删 generic 的切片重组）与全量重建逐字节一致：
+    /// 覆盖批边界（99/100/101/199/200/201）、样式条目、删除首/尾/多条/全部。
+    #[test]
+    fn append_filtered_matches_full_rebuild_for_removals() {
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = |m: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed as usize) % m.max(1)
+        };
+        for case in 0..200 {
+            let generic_plain = [0usize, 1, 2, 99, 100, 101, 199, 200, 201, 250][next(10)];
+            let generic_styles = [0usize, 1, 2, 3][next(4)];
+            let specific_plain = [0usize, 1, 2, 50, 99, 100, 101, 180][next(8)];
+            let specific_styles = [0usize, 1, 2][next(3)];
+            // 样式与普通条目交错，模拟真实 generic 列表（样式先写出、普通按原序分批）。
+            let mut generic: Vec<String> = Vec::new();
+            let mut plain_i = 0usize;
+            let mut style_i = 0usize;
+            while plain_i < generic_plain || style_i < generic_styles {
+                if style_i < generic_styles && (plain_i >= generic_plain || next(3) == 0) {
+                    generic.push(style_entry(&format!(".gs{style_i}"), "color: red"));
+                    style_i += 1;
+                } else {
+                    generic.push(format!(".g{plain_i}"));
+                    plain_i += 1;
+                }
+            }
+            let mut specific: Vec<String> = Vec::new();
+            for i in 0..specific_plain {
+                specific.push(format!(".s{i}"));
+                if i < specific_styles {
+                    specific.push(style_entry(&format!(".ss{i}"), "opacity: 0"));
+                }
+            }
+            for i in specific.len()..specific_styles {
+                specific.push(style_entry(&format!(".ss{i}"), "opacity: 0"));
+            }
+            let generic_strs: Vec<&str> = generic.iter().map(|s| s.as_str()).collect();
+            let specific_strs: Vec<&str> = specific.iter().map(|s| s.as_str()).collect();
+            let cache = GenericCosmeticCssCache::build(&generic_strs);
+            let mut removed: Vec<u32> = Vec::new();
+            if !generic.is_empty() {
+                let k = 1 + next(generic.len().min(6));
+                for _ in 0..k {
+                    let i = next(generic.len()) as u32;
+                    if !removed.contains(&i) {
+                        removed.push(i);
+                    }
+                }
+                // 每 7 个 case 强制包含最后一个 base 下标（覆盖尾批/尾样式）。
+                if case % 7 == 6 {
+                    let last = generic.len() as u32 - 1;
+                    if !removed.contains(&last) {
+                        removed.push(last);
+                    }
+                }
+            }
+            removed.sort_unstable();
+            let got = cache.append_filtered(&specific_strs, &removed);
+            let mut all: Vec<String> = Vec::new();
+            for (i, g) in generic.iter().enumerate() {
+                if removed.binary_search(&(i as u32)).is_err() {
+                    all.push(g.clone());
+                }
+            }
+            all.extend(specific.iter().cloned());
+            let want = generate_batched_css(&all);
+            assert_eq!(
+                got, want,
+                "case={case} generic_plain={generic_plain} generic_styles={generic_styles} specific_plain={specific_plain} specific_styles={specific_styles} removed={removed:?}"
+            );
+        }
+        // 全部 generic 被删（含样式条目）→ 等价于只拼 specific。
+        let generic = ["x0", "x1", "x2"];
+        let cache = GenericCosmeticCssCache::build(&generic);
+        let got = cache.append_filtered(&[".s0", ".s1"], &[0, 1, 2]);
+        assert_eq!(got, generate_batched_css(&[".s0", ".s1"]));
+    }
+
+    /// 集成路径：主机例外删 generic（1 条 / 跨批多条 / 尾批 / 不存在的条目）时，
+    /// CSS/条数与旧克隆路径一致，且走切片重组而非旧回退；哈希未命中仍走快速路径。
+    #[test]
+    fn splice_path_matches_legacy_and_counts() {
+        let inj = CosmeticInjector::new();
+        for i in 0..250 {
+            inj.add_rule(&format!("##.g{i}"), true).unwrap();
+        }
+        inj.add_rule("##.gs0:style(color: red)", true).unwrap();
+        for i in 0..130 {
+            inj.add_rule(&format!("example.com##.s{i}"), true).unwrap();
+        }
+        inj.add_rule("example.com##.ss0:style(display: block)", true)
+            .unwrap();
+        inj.add_rule("sub.example.com##.sub0", true).unwrap();
+        for e in [
+            "example.com#@#.g0",
+            "example.com#@#.g99",
+            "example.com#@#.g100",
+            "example.com#@#.g149",
+        ] {
+            inj.add_rule(e, true).unwrap();
+        }
+        inj.add_rule("sub.example.com#@#.g249", true).unwrap();
+        // 不存在的 generic：removes_generic 不命中 → 快速路径（仅特定例外命中计数）。
+        inj.add_rule("other.org#@#.not-a-generic", true).unwrap();
+        let mut splice_total = 0u64;
+        for host in ["example.com", "sub.example.com", "other.org", "a.b.example.com"] {
+            let (want, want_len) = legacy_css(&inj, host, Exemption::NONE);
+            let b = inj.assets_for_with_exemption(host, Exemption::NONE);
+            assert_eq!(b.css, want, "host={host}");
+            assert_eq!(b.css_selectors, want_len, "host={host}");
+            let (_, _, splice, fallbacks, _) = inj.cosmetic_css_cache_counts();
+            assert_eq!(fallbacks, 0, "host={host} 不应走旧回退");
+            splice_total = splice;
+        }
+        assert!(
+            splice_total >= 2,
+            "example.com 与 sub.example.com 应走切片重组: splice={splice_total}"
+        );
+        let (_, specific_exc_hits, _, _, _) = inj.cosmetic_css_cache_counts();
+        assert!(
+            specific_exc_hits > 0,
+            "other.org 只删不存在的 generic 条目，应走快速路径: specific_exc_hits={specific_exc_hits}"
         );
     }
 }
