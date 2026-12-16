@@ -781,7 +781,14 @@ impl GuiApp {
                 Action::OpenUrl(url) => self.open_url(url),
                 Action::SetLang(lang) => match self.backend.config().set_locale(lang.locale().to_string()) {
                     Ok(()) => {
-                        self.message = Some(Message::ok(format!("界面语言已切换：{}", lang.display_name())));
+                        // 提示文案用官方 settings.language.label 词条（12 语种均译）拼语言自称，
+                        // 避免切到新语种后状态栏仍固定中文。
+                        let switched = match crate::i18n::tr_key(lang, "settings.language.label") {
+                            Some(label) => format!("{label}: {}", lang.display_name()),
+                            // 防御: 官方词表若缺语言名 key，退回旧中文提示而不是显示空串｜依据: 官方 v0.31.2 该 key 12 语种齐备（crates/zen-gui/src/i18n.rs 单测断言）｜移除: 官方词表校验改在编译期后
+                            None => format!("界面语言已切换：{}", lang.display_name()),
+                        };
+                        self.message = Some(Message::ok(switched));
                         self.dirty = true;
                     }
                     Err(e) => {
@@ -1528,6 +1535,28 @@ mod tests {
         assert_eq!(app.view.lang, Lang::EnUs);
         assert_eq!(Tab::Home.label(app.view.lang), "Home");
         assert_eq!(Tab::ALL.len(), 4);
+    }
+
+    #[test]
+    fn language_switch_to_new_locales_is_persisted_and_applied() {
+        for lang in [Lang::JaJp, Lang::DeDe, Lang::ZhTw, Lang::HuHu, Lang::RuRu] {
+            let (mut app, backend, _runtime, ctx) = app_with_backend();
+            app.run_ops(vec![Action::SetLang(lang)], &ctx);
+            assert_eq!(backend.config().locale(), lang.locale());
+            app.dirty = true;
+            run_frame(&ctx, &mut app);
+            assert_eq!(app.view.lang, lang);
+            assert_eq!(
+                Tab::Settings.label(app.view.lang),
+                crate::i18n::tr_key(lang, "app.tabs.settings").unwrap()
+            );
+            assert_ne!(Tab::Settings.label(lang), "设置", "{lang:?} 页签应已本地化");
+            assert_eq!(Lang::from_locale(&backend.config().locale()), lang);
+            // 状态栏提示随目标语言（官方 settings.language.label + 语言自称）
+            let label = crate::i18n::tr_key(lang, "settings.language.label").unwrap();
+            let expected_message = format!("{label}: {}", lang.display_name());
+            assert_eq!(app.message_text(), Some(expected_message.as_str()));
+        }
     }
 
     #[test]

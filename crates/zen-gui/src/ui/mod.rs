@@ -4,7 +4,7 @@
 //! 写自己的 `Page` 状态，把需要 tokio 运行时/阻塞调用的操作 push 进 `ops: &mut Vec<Action>`；
 //! 由 `crate::app::GuiApp` 统一执行。这样页面可以脱离窗口做离屏渲染测试。
 
-use crate::i18n::Lang;
+use crate::i18n::{tr_key, Lang};
 
 pub mod filters;
 pub mod logs;
@@ -135,11 +135,15 @@ pub fn short_text(text: &str, max_chars: usize) -> String {
 
 /// 底部通栏启动/停止按钮文案（Go `StartStopButton` 的 `t('start')/t('stop')`）。
 pub fn start_stop_label(lang: Lang, running: bool) -> &'static str {
-    match (lang, running) {
-        (Lang::ZhCn, false) => "启动",
-        (Lang::ZhCn, true) => "停止",
-        (Lang::EnUs, false) => "Start",
-        (Lang::EnUs, true) => "Stop",
+    let (zh, key) = if running {
+        ("停止", "startStopButton.stop")
+    } else {
+        ("启动", "startStopButton.start")
+    };
+    if lang == Lang::ZhCn {
+        zh
+    } else {
+        tr_key(lang, key).unwrap_or(zh)
     }
 }
 
@@ -172,17 +176,22 @@ pub fn start_button_label(lang: Lang, state: StartButton) -> &'static str {
     }
 }
 
-/// 过滤列表类型 → 中文名（对齐 Go 侧 `zh-CN.json:76-84` 的 filterTypes 节）。
-pub fn filter_type_label(kind: &zen_core::config::FilterListType) -> &'static str {
+/// 过滤列表类型 → 当前语言名（官方 `filterTypes.*` 词条；zh-CN 用界面原中文）。
+pub fn filter_type_label(lang: Lang, kind: &zen_core::config::FilterListType) -> &'static str {
     use zen_core::config::FilterListType as T;
-    match kind {
-        T::General => "通用",
-        T::Ads => "广告",
-        T::Privacy => "隐私",
-        T::Malware => "恶意软件",
-        T::Regional => "地区性",
-        T::DigitalWellbeing => "数字健康",
-        T::Custom => "自定义",
+    let (zh, key) = match kind {
+        T::General => ("通用", "filterTypes.general"),
+        T::Ads => ("广告", "filterTypes.ads"),
+        T::Privacy => ("隐私", "filterTypes.privacy"),
+        T::Malware => ("恶意软件", "filterTypes.malware"),
+        T::Regional => ("地区性", "filterTypes.regional"),
+        T::DigitalWellbeing => ("数字健康", "filterTypes.digitalWellbeing"),
+        T::Custom => ("自定义", "filterTypes.custom"),
+    };
+    if lang == Lang::ZhCn {
+        zh
+    } else {
+        tr_key(lang, key).unwrap_or(zh)
     }
 }
 
@@ -620,10 +629,23 @@ mod tests {
             T::DigitalWellbeing,
             T::Custom,
         ] {
-            assert!(!filter_type_label(&kind).is_empty(), "{kind:?}");
+            assert!(!filter_type_label(Lang::ZhCn, &kind).is_empty(), "{kind:?}");
         }
-        assert_eq!(filter_type_label(&T::Ads), "广告");
-        assert_eq!(filter_type_label(&T::Custom), "自定义");
+        assert_eq!(filter_type_label(Lang::ZhCn, &T::Ads), "广告");
+        assert_eq!(filter_type_label(Lang::ZhCn, &T::Custom), "自定义");
+        assert_eq!(filter_type_label(Lang::EnUs, &T::Ads), "Ads");
+        assert_eq!(
+            filter_type_label(Lang::DeDe, &T::Ads),
+            tr_key(Lang::DeDe, "filterTypes.ads").unwrap()
+        );
+        assert_eq!(
+            filter_type_label(Lang::JaJp, &T::Custom),
+            tr_key(Lang::JaJp, "filterTypes.custom").unwrap()
+        );
+        assert_eq!(
+            filter_type_label(Lang::ZhTw, &T::Privacy),
+            tr_key(Lang::ZhTw, "filterTypes.privacy").unwrap()
+        );
     }
 
     #[test]
@@ -632,6 +654,12 @@ mod tests {
         assert_eq!(start_stop_label(Lang::ZhCn, true), "停止");
         assert_eq!(start_stop_label(Lang::EnUs, false), "Start");
         assert_eq!(start_stop_label(Lang::EnUs, true), "Stop");
+        assert_eq!(start_stop_label(Lang::DeDe, false), "Starten");
+        assert_eq!(start_stop_label(Lang::JaJp, true), "停止");
+        for lang in Lang::all() {
+            assert!(!start_stop_label(lang, false).is_empty(), "{lang:?}");
+            assert!(!start_stop_label(lang, true).is_empty(), "{lang:?}");
+        }
     }
 
     /// 2026-12-15 用户令 m00001：按钮只有两态，未运行时**恒为可点启动**。

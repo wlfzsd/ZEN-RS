@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{filter_type_label, note, Action, AppView, Message};
+use crate::i18n::tr;
 use crate::backend::Backend;
 use zen_core::config::{FilterList, FilterListType};
 
@@ -469,13 +470,16 @@ fn header(
         let mut selected = page.type_filter.clone();
         egui::ComboBox::from_id_salt("filter_type_select")
             .width(78.0)
-            .selected_text(filter_type_label(&page.type_filter))
+            .selected_text(filter_type_label(view.lang, &page.type_filter))
             .show_ui(ui, |ui| {
                 for kind in all_types() {
                     let (enabled, total) = type_counts(view, &kind);
                     // 菜单项文案＝类型名 + (enabled/total)（原版 `index.tsx:52-60` 的
                     // `.filter-lists__select-count`）
-                    let label = format!("{}（{enabled}/{total}）", filter_type_label(&kind));
+                    let label = format!(
+                        "{}（{enabled}/{total}）",
+                        filter_type_label(view.lang, &kind)
+                    );
                     ui.selectable_value(&mut selected, kind.clone(), label);
                 }
             });
@@ -487,7 +491,7 @@ fn header(
 
         // 原版只在「数字健康」类型显示「这是什么」（`index.tsx:101-110`）
         if page.type_filter == FilterListType::DigitalWellbeing
-            && icon_button(ui, Icon::Help, "这是什么", 0.0).clicked()
+            && icon_button(ui, Icon::Help, tr(view.lang, "这是什么"), 0.0).clicked()
         {
             ops.push(Action::OpenLink(NO_DOOMSCROLL_URL.to_string()));
         }
@@ -516,10 +520,10 @@ fn more_menu(
     ops: &mut Vec<Action>,
     backend: &Arc<dyn Backend>,
 ) {
-    ui.menu_button("更多", |ui| {
+    ui.menu_button(tr(view.lang, "更多"), |ui| {
         let running = view.running();
         if ui
-            .button("导出")
+            .button(tr(view.lang, "导出"))
             .on_hover_text("把自定义列表写成 JSON（对应 Go 的“导出自定义过滤器列表”）")
             .clicked()
         {
@@ -543,9 +547,9 @@ fn more_menu(
             ui.close();
         }
         if ui
-            .add_enabled(!running, egui::Button::new("导入"))
+            .add_enabled(!running, egui::Button::new(tr(view.lang, "导入")))
             .on_hover_text("从 JSON 文件追加自定义列表；重复 URL 自动跳过")
-            .on_disabled_hover_text("请停止代理以修改此设置")
+            .on_disabled_hover_text(tr(view.lang, "请停止代理以修改此设置"))
             .clicked()
         {
             let path = transfer_file_path("");
@@ -630,7 +634,7 @@ fn list_item(
                         .add_enabled_ui(!running, |ui| super::switch(ui, &mut on))
                         .inner
                         .on_hover_text("启用/禁用该列表")
-                        .on_disabled_hover_text("请停止代理以修改此设置")
+                        .on_disabled_hover_text(tr(view.lang, "请停止代理以修改此设置"))
                         .clicked()
                     {
                         match backend.config().toggle_filter_list(&list.url, on) {
@@ -667,7 +671,7 @@ fn list_item(
                         bottom: 1,
                     })
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new("受信任").small().color(success));
+                        ui.label(egui::RichText::new(tr(view.lang, "受信任")).small().color(success));
                     });
             }
 
@@ -686,11 +690,11 @@ fn list_item(
             let btn_w = ((ui.available_width() - gap) * 0.5).max(60.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                if icon_button(ui, Icon::Copy, "复制链接", btn_w).clicked() {
+                if icon_button(ui, Icon::Copy, tr(view.lang, "复制链接"), btn_w).clicked() {
                     ui.ctx().copy_text(list.url.clone());
                     page.message = Some(Message::ok("已复制链接"));
                 }
-                if icon_button(ui, Icon::Globe, "在浏览器中打开", btn_w).clicked() {
+                if icon_button(ui, Icon::Globe, tr(view.lang, "在浏览器中打开"), btn_w).clicked() {
                     ops.push(Action::OpenLink(list.url.clone()));
                 }
             });
@@ -725,13 +729,13 @@ fn add_filter_list_section(
             egui::Button::new("+ 添加过滤列表").min_size(egui::vec2(full, 0.0)),
         );
         ui.label(
-            egui::RichText::new("请停止代理以修改此设置")
+            egui::RichText::new(tr(view.lang, "请停止代理以修改此设置"))
                 .small()
                 .color(crate::theme::palette_of(ui).muted),
         );
         return;
     }
-    if primary_button(ui, Icon::Plus, "添加过滤列表", full).clicked() {
+    if primary_button(ui, Icon::Plus, tr(view.lang, "添加过滤列表"), full).clicked() {
         page.add_open = !page.add_open;
     }
     if !page.add_open {
@@ -746,7 +750,7 @@ fn add_filter_list_section(
             .desired_width(f32::INFINITY),
     );
     ui.add_space(6.0);
-    ui.label(egui::RichText::new("名称").small());
+    ui.label(egui::RichText::new(tr(view.lang, "名称")).small());
     ui.add(
         egui::TextEdit::singleline(&mut page.new_name)
             .hint_text("可留空（默认用 URL）")
@@ -758,7 +762,7 @@ fn add_filter_list_section(
         let _ = super::switch(ui, &mut trusted)
             .on_hover_text("受信任列表可使用 trusted- 脚本等强能力，恶意来源请勿开启。");
         page.new_trusted = trusted;
-        ui.label("受信任");
+        ui.label(tr(view.lang, "受信任"));
     });
     ui.add_space(8.0);
     if primary_button(ui, Icon::Plus, "添加", full).clicked() {
@@ -832,7 +836,7 @@ mod tests {
         assert_eq!(kinds.len(), 7);
         assert_eq!(kinds[0], FilterListType::General);
         assert_eq!(kinds[6], FilterListType::Custom);
-        assert!(kinds.iter().all(|k| !filter_type_label(k).is_empty()));
+        assert!(kinds.iter().all(|k| !filter_type_label(crate::i18n::Lang::ZhCn, k).is_empty()));
         assert_eq!(FiltersPage::new().type_filter, FilterListType::General);
         assert!(!FiltersPage::new().add_open, "新增表单默认收起");
     }

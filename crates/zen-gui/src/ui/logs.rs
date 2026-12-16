@@ -7,6 +7,7 @@
 //! 计数器不清零（与 Go 侧一致：清空列表不等于重置统计）。
 
 use super::{format_age_ms, note, now_ms, short_text, Action, AppView, Message};
+use crate::i18n::tr;
 
 /// 日志页本地状态。
 #[derive(Default)]
@@ -151,7 +152,14 @@ pub fn show(ui: &mut egui::Ui, view: &AppView, page: &mut LogsPage, ops: &mut Ve
                 .spacing([8.0, 3.0])
                 .striped(true)
                 .show(ui, |ui| {
-                    for header in ["动作", "方法", "网址", "规则", "客户端", "时间"] {
+                    for header in [
+                        "动作",
+                        tr(view.lang, "方法"),
+                        tr(view.lang, "网址"),
+                        tr(view.lang, "规则"),
+                        "客户端",
+                        "时间",
+                    ] {
                         ui.label(egui::RichText::new(header).color(crate::theme::palette_of(ui).muted).small());
                     }
                     ui.end_row();

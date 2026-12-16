@@ -18,6 +18,7 @@ use std::sync::Arc;
 use super::filters::{icon_button, Icon};
 use super::{Action, AppView, Message};
 use crate::backend::Backend;
+use crate::i18n::tr;
 
 /// 规则语法文档（与 Go 版 `Rules/index.tsx:11` 的 `HELP_URL` 同一目标）。
 pub const RULES_SYNTAX_URL: &str = "https://docs.irbis.sh/docs/zen/reference/filter-list-synax/";
@@ -125,7 +126,7 @@ pub fn show(
         .show(ui, |ui| {
             // 顶部左「? 帮助」（go-ref `Rules/index.tsx:42-47`；实测按钮高≈30、左边 x≈21）
             ui.horizontal(|ui| {
-                if icon_button(ui, Icon::Help, "帮助", 0.0).clicked() {
+                if icon_button(ui, Icon::Help, tr(view.lang, "帮助"), 0.0).clicked() {
                     ops.push(Action::OpenLink(RULES_SYNTAX_URL.to_string()));
                 }
             });
@@ -145,7 +146,7 @@ pub fn show(
             let rules_running = view.running();
             if rules_running {
                 ui.label(
-                    egui::RichText::new("请停止代理以修改规则")
+                    egui::RichText::new(tr(view.lang, "请停止代理以修改规则"))
                         .small()
                         .color(crate::theme::palette_of(ui).muted),
                 );
@@ -175,7 +176,7 @@ pub fn show(
                                 ui.available_width(),
                                 (editor_h - 2.0).max(MIN_EDITOR_H),
                             ))
-                            .hint_text("在此添加您的自定义规则..."),
+                            .hint_text(tr(view.lang, "在此添加您的自定义规则...")),
                     );
                     editor_resp = Some(resp);
                 });

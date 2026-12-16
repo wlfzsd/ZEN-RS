@@ -488,7 +488,8 @@ const UNKNOWN_PROCESS_EN: &str = "Unknown (probably a system process)";
 fn unknown_process_label(lang: Lang) -> &'static str {
     match lang {
         Lang::ZhCn => UNKNOWN_PROCESS_ZH,
-        Lang::EnUs => UNKNOWN_PROCESS_EN,
+        // 防御: 官方 v0.31.2 词表没有「未知进程」key，新增 10 语种回退英文而非留中文/空串｜依据: 官方 zh-CN 词表 162 key 无该文案（crates/zen-gui/src/i18n.rs 单测逐 key 断言）｜移除: 官方词表或自建词表接入该文案后
+        _ => UNKNOWN_PROCESS_EN,
     }
 }
 
@@ -670,7 +671,8 @@ fn list_update_label(lang: Lang, state: &Option<ListUpdateState>) -> String {
         }
         Some(ListUpdateState::Updated { rules }) => match lang {
             Lang::ZhCn => format!("列表更新：已更新 {rules} 条规则"),
-            Lang::EnUs => format!("List update: updated {rules} rules"),
+            // 防御: 官方词表无「列表更新结果」带参句式，非中文语种回退英文｜依据: 官方 zh-CN 词表 162 key 无该句式（crates/zen-gui/src/i18n.rs 单测逐 key 断言）｜移除: 该句式进入词表后
+            _ => format!("List update: updated {rules} rules"),
         },
         Some(ListUpdateState::Failed { .. }) => t(
             lang,
@@ -696,7 +698,8 @@ fn sync_label(lang: Lang, state: &crate::backend::SubscriptionSyncState) -> Opti
                 "订阅核对：正在核对 {} 条（后台进行，不影响启动）",
                 state.due
             ),
-            Lang::EnUs => format!(
+            // 防御: 官方词表无「订阅核对」带参句式，非中文语种回退英文｜依据: 官方 zh-CN 词表 162 key 无该句式（crates/zen-gui/src/i18n.rs 单测逐 key 断言）｜移除: 该句式进入词表后
+            _ => format!(
                 "Subscription check: checking {} list(s) in background",
                 state.due
             ),
@@ -707,7 +710,8 @@ fn sync_label(lang: Lang, state: &crate::backend::SubscriptionSyncState) -> Opti
                 "订阅核对：已更新 {} 条（核对 {} 条，{} ms）",
                 state.updated, state.checked, ms
             ),
-            Lang::EnUs => format!(
+            // 防御: 官方词表无「订阅核对」带参句式，非中文语种回退英文｜依据: 官方 zh-CN 词表 162 key 无该句式（crates/zen-gui/src/i18n.rs 单测逐 key 断言）｜移除: 该句式进入词表后
+            _ => format!(
                 "Subscription check: {} updated ({} checked, {} ms)",
                 state.updated, state.checked, ms
             ),
@@ -718,7 +722,8 @@ fn sync_label(lang: Lang, state: &crate::backend::SubscriptionSyncState) -> Opti
                 "订阅核对：本轮无变化（失败 {} 条，下轮重试）",
                 state.failed
             ),
-            Lang::EnUs => format!(
+            // 防御: 官方词表无「订阅核对」带参句式，非中文语种回退英文｜依据: 官方 zh-CN 词表 162 key 无该句式（crates/zen-gui/src/i18n.rs 单测逐 key 断言）｜移除: 该句式进入词表后
+            _ => format!(
                 "Subscription check: no changes ({} failed, retried next round)",
                 state.failed
             ),
@@ -726,7 +731,8 @@ fn sync_label(lang: Lang, state: &crate::backend::SubscriptionSyncState) -> Opti
     } else {
         match lang {
             Lang::ZhCn => format!("订阅核对：本轮无变化（核对 {} 条，{} ms）", state.checked, ms),
-            Lang::EnUs => format!(
+            // 防御: 官方词表无「订阅核对」带参句式，非中文语种回退英文｜依据: 官方 zh-CN 词表 162 key 无该句式（crates/zen-gui/src/i18n.rs 单测逐 key 断言）｜移除: 该句式进入词表后
+            _ => format!(
                 "Subscription check: no changes ({} checked, {} ms)",
                 state.checked, ms
             ),
