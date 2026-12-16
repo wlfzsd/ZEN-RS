@@ -1596,7 +1596,9 @@ pub(crate) async fn handle_mitm_request(
 }
 
 fn build_req_info(parts: &http::request::Parts, url: &Url, client: &ClientInfo) -> ReqInfo {
-    let mut info = ReqInfo::new(parts.method.clone(), url.as_str());
+    // 这里的 `url` 已由调用方解析（绝对 URI / CONNECT 目标）；直接复用解析结果，
+    // 不再经 `ReqInfo::new(.., url.as_str())` 二次 `Url::parse`。
+    let mut info = ReqInfo::new_with_url(parts.method.clone(), url.clone());
     info.headers = parts.headers.clone();
     info.req_type = infer_request_type(&parts.headers);
     // 请求详情面板：把连接建立时反查到的客户端进程信息（pid/名称/路径）带进本次请求，
@@ -3284,20 +3286,18 @@ fn response_media_type_may_need_body(headers: &HeaderMap) -> bool {
 ///
 /// 只保留 `scheme://host[:port]/path`：去掉 query（可能含 token 等敏感值）与 fragment，
 /// 也不输出 userinfo（用户名/密码）；IPv6 主机的 `Url::host_str` 自带方括号。
-/// 解析失败时退化为截到 `?`/`#` 之前，仍保证不落 query。只影响日志文本，不改请求转发
-/// （源站仍收到完整 query，见 `crates/zen-net/tests/log_redaction_test.rs`）。
-fn redact_url_for_log(url: &str) -> String {
-    match Url::parse(url) {
-        Ok(parsed) => {
-            let mut out = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
-            if let Some(port) = parsed.port() {
-                out.push_str(&format!(":{port}"));
-            }
-            out.push_str(parsed.path());
-            out
-        }
-        Err(_) => url.split(['?', '#']).next().unwrap_or("").to_string(),
+/// 入参直接复用 `ReqInfo` 里**已解析**的 `Url`：旧实现收字符串并 `Url::parse` 一遍，
+/// 而同一请求在构建 `ReqInfo` 时已经解析过（`ReqInfo::new_with_url`），日志这里再解析
+/// 一次纯属重复。只影响日志文本，不改请求转发（源站仍收到完整 query，见
+/// `crates/zen-net/tests/log_redaction_test.rs`）；脱敏输出与原实现逐字符一致
+/// （`ReqInfo::url` 必来自成功解析，旧实现的"解析失败退化"分支不可达）。
+fn redact_url_for_log(parsed: &Url) -> String {
+    let mut out = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
+    if let Some(port) = parsed.port() {
+        out.push_str(&format!(":{port}"));
     }
+    out.push_str(parsed.path());
+    out
 }
 
 /// 请求阶段计时日志（诊断旁路，lead 2026-12-11 裁决②授权）：只写日志，不改变任何控制流。
@@ -3335,7 +3335,7 @@ fn log_req_timing(
         ttfb_ms,
         u8::from(uses_close),
         err_kind,
-        redact_url_for_log(&info.full_url())
+        redact_url_for_log(&info.url)
     );
 }
 
@@ -5561,5 +5561,89 @@ mod h2_fallback_tests {
             .headers
             .insert(CONNECTION, HeaderValue::from_static("close"));
         assert_eq!(choose_conn_policy(&h2_in, true), ConnPolicy::KeepAlive);
+    }
+}
+
+/// H1（重复操作审计）：`redact_url_for_log` 改为直接复用 `ReqInfo.url` 解析结果后，
+/// 脱敏输出必须与旧实现（`Url::parse(&info.full_url())` + 同格式）逐字符一致。
+#[cfg(test)]
+mod dup_ops_redact_tests {
+    use super::*;
+
+    /// 改动前 `redact_url_for_log` 的逐字实现副本（仅作对照基线）。
+    fn legacy_redact_url_for_log(url: &str) -> String {
+        match Url::parse(url) {
+            Ok(parsed) => {
+                let mut out = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
+                if let Some(port) = parsed.port() {
+                    out.push_str(&format!(":{port}"));
+                }
+                out.push_str(parsed.path());
+                out
+            }
+            Err(_) => url.split(['?', '#']).next().unwrap_or("").to_string(),
+        }
+    }
+
+    #[test]
+    fn redact_url_for_log_matches_legacy_and_drops_query_fragment_userinfo() {
+        // 边界语料（Lead 16:57 批准要求）：空 query、空 path、IPv6 无端口、默认/显式端口、
+        // 非 ASCII path、仅 user、多值 query、`@` 在 path、http 空 path。
+        for raw in [
+            "https://example.com/path?token=secret#frag",
+            "http://user:pw@example.com:8080/a/b?x=1#y",
+            "https://[::1]:8443/x?y=2",
+            "http://example.com/",
+            "https://example.com/%E4%B8%AD?q=%22",
+            "https://example.com/path?",
+            "http://example.com/a?b=1&c=2",
+            "https://example.com/path?",
+            "https://[::1]/x?y=2",
+            "https://example.com:443/a?b=1",
+            "http://example.com:80/a?b=1",
+            "https://example.com:8443/a?b=1",
+            "https://example.com/%E4%B8%AD%E6%96%87?q=1",
+            "https://example.com/中文?q=1",
+            "http://user@example.com/a?x=1",
+            "https://example.com/a?b=1&c=2&d=3",
+            "https://example.com/a@b?x=1",
+            "https://example.com",
+            "https://example.com?x=1",
+            "http://example.com",
+        ] {
+            let info = ReqInfo::new(Method::GET, raw);
+            // 旧实现：字符串重新解析；新实现：复用 info.url。
+            let legacy = legacy_redact_url_for_log(&info.full_url());
+            let now = redact_url_for_log(&info.url);
+            assert_eq!(now, legacy, "raw={raw}");
+            // 脱敏性质不变：query/fragment/userinfo 一个都不落。
+            assert!(!now.contains('?'), "raw={raw} out={now}");
+            assert!(!now.contains('#'), "raw={raw} out={now}");
+            assert!(!now.contains("secret"), "raw={raw} out={now}");
+            assert!(!now.contains("user"), "raw={raw} out={now}");
+        }
+        // 关键边界的具体期望值（逐字符钉住"源站仍收完整 query、日志只留 scheme://host[:port]/path"）。
+        for (raw, expected) in [
+            ("https://example.com", "https://example.com/"),
+            ("https://example.com?x=1", "https://example.com/"),
+            ("http://example.com", "http://example.com/"),
+            ("https://example.com/path?", "https://example.com/path"),
+            ("https://[::1]/x?y=2", "https://[::1]/x"),
+            ("https://example.com:443/a?b=1", "https://example.com/a"),
+            ("http://example.com:80/a?b=1", "http://example.com/a"),
+            ("https://example.com:8443/a?b=1", "https://example.com:8443/a"),
+            ("http://user@example.com/a?x=1", "http://example.com/a"),
+            ("https://example.com/a?b=1&c=2&d=3", "https://example.com/a"),
+            ("https://example.com/a@b?x=1", "https://example.com/a@b"),
+            ("https://example.com/%E4%B8%AD%E6%96%87?q=1", "https://example.com/%E4%B8%AD%E6%96%87"),
+        ] {
+            let info = ReqInfo::new(Method::GET, raw);
+            assert_eq!(redact_url_for_log(&info.url), expected, "raw={raw}");
+            assert_eq!(
+                redact_url_for_log(&info.url),
+                legacy_redact_url_for_log(&info.full_url()),
+                "raw={raw}"
+            );
+        }
     }
 }
