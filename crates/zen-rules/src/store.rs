@@ -1140,22 +1140,23 @@ impl<T: PatternedRule> FrozenRuleStore<T> {
             for item in scratch.items() {
                 #[cfg(test)]
                 crate::store::store_seg::count_tree_item();
-                // 2026-12-12 顺序对调（实测驱动，两谓词都是纯函数 ⇒ 结果集与输出顺序不变）：
-                // 树候选先跑 `matches_url`（纯字面/域名比较，实测 7.99ns/条），过 URL 匹配的
-                // 才进 `prefilter`（含 `may_modify_req` 的 query 逐段扫描，实测 ~102ns/条含计时开销）。
-                // 依据：corpus-app11 探针画像——树段 1,699 候选/请求里只有 0.82 条同时通过两关，
-                // 原先 1,699 次 prefilter 全白付。`docs/CAND_PROFILE.md` 的"廉价必要条件先判"
-                // 前提（prefilter ≪ matches_url）在当前实现下已不成立。
-                if !item.matches_url(url) {
+                // 2026-12-16 顺序再次对调（实测驱动，两谓词都是纯函数 ⇒ 结果集与输出顺序不变）：
+                // 树候选先跑 `prefilter`（请求条件裁剪），过条件的才进 `matches_url`（含模式
+                // tokenize 分配与比较，探针实测 ~100ns/条）。
+                // 依据：corpus-app11 5k full 探针——树候选 53.43 条/请求里全部通过 `matches_url`，
+                // 但只有 0.36 条通过 prefilter，等于每请求白付 53 次 `matches_url`；旧语料
+                // （docs/CAND_PROFILE.md：1,699 候选/请求、0.82 双关通过）下"先 matches_url"
+                // 的前提已不成立。
+                if !prefilter(item) {
                     continue;
                 }
                 #[cfg(test)]
                 crate::store::store_seg::bump(&crate::store::store_seg::TREE_MATCH_CALLS);
-                #[cfg(test)]
-                crate::store::store_seg::bump(&crate::store::store_seg::TREE_MATCH_HITS);
-                if !prefilter(item) {
+                if !item.matches_url(url) {
                     continue;
                 }
+                #[cfg(test)]
+                crate::store::store_seg::bump(&crate::store::store_seg::TREE_MATCH_HITS);
                 out.push(item.clone());
             }
             #[cfg(test)]
