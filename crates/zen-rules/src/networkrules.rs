@@ -27,7 +27,9 @@ use crate::error::RuleError;
 use crate::exception::ExceptionRule;
 use crate::modifier::{Condition, Domain};
 use crate::rule::{join_pattern_modifiers, ReqCtx, Rule, RuleHandle};
-use crate::store::{FrozenRuleStore, PatternedRule, RuleStore};
+use crate::store::{FrozenRuleStore, RuleStore};
+#[cfg(test)]
+use crate::store::PatternedRule;
 use crate::text_arena::{TextArena, TextArenaStats};
 
 /// W1 取证用：builder 互斥锁的获取次数（仅测试构建；生产不编译这段计数）。
@@ -1118,16 +1120,18 @@ impl NetworkRules {
         let raw_query = req.url.query().filter(|raw| !raw.is_empty());
 
         // 判定顺序：本地可改闸门 → 廉价必要条件（$document 门＋修饰符）→ 部分禁用 →
-        // URL/正则匹配。都是纯谓词、都是合取项，顺序不影响结果集；把最贵的 URL/正则留给
-        // `retain`，让每条规则最多判一次（旧实现的 `.filter(should_match_req)` 会重判）。
+        // URL/正则匹配。都是纯谓词、都是合取项，顺序不影响结果集。
+        // URL/正则匹配已由存储层完成：tree 候选在 store.rs:1149 判过 `matches_url`，
+        // regexp 候选在 store.rs:1206 判过；generic 候选的模式恒为空（唯一样本来源
+        // store.rs:653-655），空模式 `pattern_matches` 恒真（rule.rs:1616-1617）。
+        // 因此调用方不再重复 `matches_url`（原 `primary.retain(...)` 对每条候选恒真）。
         // 第一道闸门对齐上游 #887：只读规则自身修饰符集合（零分配、不碰 URL），把默认列表
         // 里那批"跑了也删不到参数的通用规则"挡在完整判定之外。
-        let mut primary: Vec<RuleHandle> = snapshot.primary.get_filtered_hosts(&url, ctx.request_domain_host(), |rule| {
+        let primary: Vec<RuleHandle> = snapshot.primary.get_filtered_hosts(&url, ctx.request_domain_host(), |rule| {
             rule.may_modify_req(raw_query)
                 && rule.prefilter_req_ctx(&ctx)
                 && !disabled.is_some_and(|state| state.is_disabled(rule, ctx.document_host()))
         });
-        primary.retain(|rule| rule.matches_url(&url));
 
         if primary.is_empty() {
             return ApplyReqResult::default();
@@ -1161,8 +1165,9 @@ impl NetworkRules {
     /// 语义：存在一条会改正文的规则（[`Rule::may_rewrite_body`]），其请求侧条件
     /// （修饰符 / 部分禁用 / URL）能命中该请求。
     ///
-    /// 实现复用命中路径的候选索引：与 [`Self::modify_req`] 同一套
-    /// `get_filtered_hosts` + `matches_url`，只把候选闸门从 `may_modify_req` 换成
+    /// 实现复用命中路径的候选索引：与 [`Self::modify_req`] 同一套 `get_filtered_hosts`，
+    /// URL 匹配由存储层完成（tree/regexp 在 store 内匹配，generic 空模式恒真，见
+    /// `modify_req_frozen` 注释），只把候选闸门从 `may_modify_req` 换成
     /// `may_rewrite_body`，因此开销是 O(前缀候选) 而不是全量 N 条
     /// （实测单次耗时见 `docs/YOUTUBE_ADS_20261213.md`）。
     ///
@@ -1186,15 +1191,14 @@ impl NetworkRules {
         let url = req.url_without_port();
         let ctx = ReqCtx::new(req);
         let disabled = snapshot.has_disable.then_some(&snapshot.disable);
-        snapshot
+        !snapshot
             .primary
             .get_filtered_hosts(&url, ctx.request_domain_host(), |rule| {
                 rule.may_rewrite_body()
                     && rule.prefilter_req_ctx(&ctx)
                     && !disabled.is_some_and(|state| state.is_disabled(rule, ctx.document_host()))
             })
-            .into_iter()
-            .any(|rule| rule.matches_url(&url))
+            .is_empty()
     }
 
     /// 装载期（未 finalize）：与冻结态逐条一致，读 builder（持锁）。
@@ -1207,15 +1211,14 @@ impl NetworkRules {
         let url = req.url_without_port();
         let ctx = ReqCtx::new(req);
         let disabled = build.has_disable.then_some(&build.disable);
-        build
+        !build
             .primary
             .get_filtered(&url, |rule| {
                 rule.may_rewrite_body()
                     && rule.prefilter_req_ctx(&ctx)
                     && !disabled.is_some_and(|state| state.is_disabled(rule, ctx.document_host()))
             })
-            .into_iter()
-            .any(|rule| rule.matches_url(&url))
+            .is_empty()
     }
 
     /// 装载期请求判定：与旧实现逐条相同，读 builder（持锁）。
@@ -1227,12 +1230,13 @@ impl NetworkRules {
         // 与冻结态同一个闸门：装载期路径必须与冻结态判定逐条一致。
         let raw_query = req.url.query().filter(|raw| !raw.is_empty());
 
-        let mut primary: Vec<RuleHandle> = build.primary.get_filtered(&url, |rule| {
+        // URL 匹配同冻结态：tree/regexp 由 `RuleStore::get_filtered` 判（store.rs:698,713），
+        // generic 空模式恒真；不再在调用方重复 `matches_url`。
+        let primary: Vec<RuleHandle> = build.primary.get_filtered(&url, |rule| {
             rule.may_modify_req(raw_query)
                 && rule.prefilter_req_ctx(&ctx)
                 && !disabled.is_some_and(|state| state.is_disabled(rule, ctx.document_host()))
         });
-        primary.retain(|rule| rule.matches_url(&url));
 
         if primary.is_empty() {
             return ApplyReqResult::default();
@@ -1451,16 +1455,16 @@ impl NetworkRules {
         let ctx = ReqCtx::new(req);
         let disabled = snapshot.has_disable.then_some(&snapshot.disable);
 
-        // 响应条件预筛 → 部分禁用 → URL 匹配（`retain` 里只判一次）。
+        // 响应条件预筛 → 部分禁用 → URL 匹配（URL 匹配已由存储层完成，不再在调用方
+        // 重复 `matches_url`；tree/regexp 在 store 内匹配，generic 空模式恒真）。
         // 上游 #851 的 action 前置闸门：响应侧只有动作修饰符能改响应，无 action 的主规则
         // 既不改写、也不会让 `finish_modify_res` 提前返回（取消逻辑在尾段），跳过它们等价。
         // 例外规则**不加**这道限制（`@@` 必须能取消任意主规则）。
-        let mut primary: Vec<RuleHandle> = snapshot.primary.get_filtered_hosts(&url, ctx.request_domain_host(), |rule| {
+        let primary: Vec<RuleHandle> = snapshot.primary.get_filtered_hosts(&url, ctx.request_domain_host(), |rule| {
             rule.may_modify_res()
                 && rule.prefilter_res_ctx(Some(&ctx), res)
                 && !disabled.is_some_and(|state| state.is_disabled(rule, ctx.document_host()))
         });
-        primary.retain(|rule| rule.matches_url(&url));
 
         if primary.is_empty() {
             return Ok(Vec::new());
@@ -1498,12 +1502,11 @@ impl NetworkRules {
         let ctx = ReqCtx::new(req);
         let disabled = build.has_disable.then_some(&build.disable);
 
-        let mut primary: Vec<RuleHandle> = build.primary.get_filtered(&url, |rule| {
+        let primary: Vec<RuleHandle> = build.primary.get_filtered(&url, |rule| {
             rule.may_modify_res()
                 && rule.prefilter_res_ctx(Some(&ctx), res)
                 && !disabled.is_some_and(|state| state.is_disabled(rule, ctx.document_host()))
         });
-        primary.retain(|rule| rule.matches_url(&url));
 
         if primary.is_empty() {
             return Ok(Vec::new());
