@@ -115,9 +115,12 @@ pub struct ManifestSetting {
     pub compare_with: &'static str,
 }
 
-/// 从配置计算生效设置：空/纯空白 → `None`（默认，不联网）；非空去首尾空白后生效。
-pub fn manifest_setting(config: &crate::config::Config) -> ManifestSetting {
-    let trimmed = config.update.manifest_url.trim();
+/// 从 `update` 段计算生效设置：空/纯空白 → `None`（默认，不联网）；非空去首尾空白后生效。
+///
+/// 2026-12-16 dup-ops L3：调用方只需传 `ConfigStore::update_config()`（小结构），
+/// 不必为了取 `manifestUrl` 克隆整份 `Config`；与 [`manifest_setting`] 输出逐字段相同。
+pub fn manifest_setting_of(update: &crate::config::UpdateConfig) -> ManifestSetting {
+    let trimmed = update.manifest_url.trim();
     if trimmed.is_empty() {
         ManifestSetting {
             manifest_url: None,
@@ -131,6 +134,13 @@ pub fn manifest_setting(config: &crate::config::Config) -> ManifestSetting {
             compare_with: crate::constants::VERSION,
         }
     }
+}
+
+/// 从配置计算生效设置：空/纯空白 → `None`（默认，不联网）；非空去首尾空白后生效。
+///
+/// 保留原签名/语义（等价于 `manifest_setting_of(&config.update)`）。
+pub fn manifest_setting(config: &crate::config::Config) -> ManifestSetting {
+    manifest_setting_of(&config.update)
 }
 
 /// 版本比较：清单版本 `candidate` 相对当前 `current` 的顺序（`Greater`＝有新版本）。
@@ -369,5 +379,31 @@ mod tests {
         assert!(check.latest.is_none());
         assert!(!check.update_available);
         assert!(check.status_text().contains("网络不可用"), "{}", check.status_text());
+    }
+
+    /// 2026-12-16 dup-ops L3：`manifest_setting_of(&update_config())` 与旧
+    /// `manifest_setting(&config.snapshot())` 逐字段等价（空/空白/带空白/正常）。
+    #[test]
+    fn dup_ops_manifest_setting_of_matches_manifest_setting() {
+        let mut cfg = crate::config::Config::default();
+        for (url, expect_source) in [
+            ("", "default"),
+            ("   ", "default"),
+            ("https://a.example/u.json", "config"),
+            ("  https://b.example/u.json  ", "config"),
+        ] {
+            cfg.update.manifest_url = url.to_string();
+            let via_cfg = manifest_setting(&cfg);
+            let via_seg = manifest_setting_of(&cfg.update);
+            assert_eq!(via_cfg.manifest_url, via_seg.manifest_url, "url={url:?}");
+            assert_eq!(via_cfg.source.as_str(), via_seg.source.as_str(), "url={url:?}");
+            assert_eq!(via_cfg.compare_with, via_seg.compare_with, "url={url:?}");
+            assert_eq!(via_cfg.source.as_str(), expect_source, "url={url:?}");
+        }
+        assert_eq!(
+            manifest_setting_of(&cfg.update).manifest_url.as_deref(),
+            Some("https://b.example/u.json"),
+            "非空 URL 应去首尾空白后生效"
+        );
     }
 }
