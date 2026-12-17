@@ -1,4 +1,4 @@
-# status=active | date=2026-12-16 | verified_at=2026-12-16 18:35 | depends=Cargo.toml#sha256:e3d6992b903eebb8 | supersedes= | scope=ZEN-RS integration branch architecture (crates, proxy pipeline, data flow)
+# status=active | date=2026-12-17 | verified_at=2026-12-17 15:12 | depends=Cargo.toml#sha256:817f6721b598b026 | supersedes= | scope=ZEN-RS v0.3.0 architecture (b5e8464; crates, proxy pipeline, data flow)
 
 # ZEN-RS 架构说明
 
@@ -98,7 +98,7 @@ zen-net：转发上游、改写响应、注入元素隐藏 / 脚本 / CSP，回�
   可用 `ZEN_PLUS_CONFIG_DIR` / `ZEN_PLUS_DATA_DIR` 覆盖（环境变量名保持兼容）。
 - `config.json` 与 Go 版逐键兼容，可直接沿用旧配置；迁移逻辑在 `zen-core/src/migrations.rs`
   （legacy 迁移包含 v0.26.1 空操作与 v0.27.0，对齐 Go/官方行为）。
-- 命令行支持 `--start`、`--headless --port`、`--quit`、`--version` 等；`--headless` 不修改系统代理。
+- 命令行支持 `--start`、`--headless --port`、`--quit`、`--version`、`--autostart on|off|status` 等；`--headless` 不修改系统代理。
 
 ## 7. 验证与证据边界
 
