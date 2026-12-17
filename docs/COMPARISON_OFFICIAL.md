@@ -1,4 +1,4 @@
-# status=active | date=2026-12-17 | verified_at=2026-12-17 15:42 | depends=README.md#sha256:0a4fbdd62ff7c4a6,CHANGELOG.md#sha256:f0b710f2d654f463 | supersedes= | scope=ZEN-RS v0.3.0 (b5e8464) latest性能口径 §0（v0.4.0 未改引擎/规则、未重跑基准，沿用本口径）；§1–§8 为 2026-12-16 T1/F 历史基准与源码审计（非 v0.3.0 数字）
+# status=active | date=2026-12-17 | verified_at=2026-12-17 17:20 | depends=README.md#sha256:a0b51bfb0f02535c,CHANGELOG.md#sha256:1b0a506a8942ac94 | supersedes= | scope=ZEN-RS v0.3.0 (b5e8464) latest性能口径 §0（v0.4.0/v0.4.1 未改引擎/判定、未重跑基准，沿用本口径；v0.4.1 含 O2-only 收尾并行，finalize 收益见 CHANGELOG）；§1–§8 为 2026-12-16 T1/F 历史基准与源码审计（非 v0.3.0 数字）
 
 # ZEN-RS 与官方 Zen 对比评测（v0.31.2）
 

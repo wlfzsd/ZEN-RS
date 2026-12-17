@@ -1,8 +1,45 @@
-# status=active | date=2026-12-17 | verified_at=2026-12-17 15:42 | depends=Cargo.toml#sha256:0f477f9d7ebaf907 | supersedes= | scope=ZEN-RS 版本更新日志（v0.2.0 起，最新 v0.4.0；发布流程见 docs/RELEASE_PROCESS.md）
+# status=active | date=2026-12-17 | verified_at=2026-12-17 17:20 | depends=Cargo.toml#sha256:582339955eb6f8c2 | supersedes= | scope=ZEN-RS 版本更新日志（v0.2.0 起，最新 v0.4.1；发布流程见 docs/RELEASE_PROCESS.md）
 
 # 更新日志（CHANGELOG）
 
 本文件记录 ZEN-RS 的版本更新。版本号三处一致：`Cargo.toml`（`[workspace.package] version`）↔ git tag `vX.Y.Z` ↔ GitHub Release tag；**每次发布 GitHub 必须同时上传该版本最新成品 exe 与 `SHA256SUMS.txt`**，具体步骤见 [`docs/RELEASE_PROCESS.md`](docs/RELEASE_PROCESS.md)。实测数字与口径详见 [`README.md`](README.md) 与 [`docs/COMPARISON_OFFICIAL.md`](docs/COMPARISON_OFFICIAL.md)。
+
+## v0.4.1 — 2026-12-17
+
+相对 **v0.4.0**（`061c3da`）的补丁更新：**托盘点击/菜单「显示窗口」恢复并前置窗口** + 新增 **`--debug-instance` 调试实例模式**（`cand/tray-debug-20261217@edb497f`，`merge --no-ff` 入 `release/v0.4.1`）**＋ `apply_badfilters` 收尾并行只读扫描（O2-only；`cand/loadopt-safe-20261217@4c04bac`，`cherry-pick` → `484341a`，default-on、`ZEN_BADFILTER_PARALLEL=0` 可回退串行）**。**不改变过滤/代理/规则判定**（O2 只并行只读扫描，收集顺序/规则集/裁决/计数不变），不改 i18n/selfupdate 逻辑；**不含** E1 raw v2/v3、O1a（`cb7ca87`，同一 loadopt-safe 候选的零拷贝 scan，待干净 ABBA）、`opt/load-20261217` 其余部分、leaf_off、P1-a、B05、tree-alt/raw-alt（仍待用户裁决，见 [`docs/PENDING_DECISIONS.md`](docs/PENDING_DECISIONS.md)）。
+
+### 修复与新增
+
+- **托盘点击可靠显示窗口（任务 A；`crates/zen-gui/src/{app.rs,tray.rs,tray_show.rs}` + `crates/zen-gui/Cargo.toml`/`Cargo.lock`）**：
+  - 根因（winit 0.30.13）：`set_visible` / `set_minimized` 经 `thread_executor.execute_in_thread` 排队，`focus_window()` 同步且入口要求 `is_visible && !is_minimized && !is_foreground`——同一帧连发 `Visible(true)`/`Minimized(false)`/`Focus` 时首次 Focus 很可能在状态应用前被丢弃；Windows 前台锁也会拒绝后台/托盘回调的 `SetForegroundWindow`。
+  - 改法：`show_window` 保留原有 `Visible(true)`/`Minimized(false)`/`Focus` 并登记 `pending_show`；后续 1–3 帧（节流 ~16–50 ms repaint）重试 Focus 并做 Win32 原生兜底（`ShowWindow(SW_RESTORE)`、`SetForegroundWindow`/`BringWindowToTop`/`SetWindowPos`，必要时 `AttachThreadInput` + 瞬时 `HWND_TOPMOST→HWND_NOTOPMOST` 翻转，**无条件恢复 `HWND_NOTOPMOST`**，不留 TOPMOST；仍失败 `FlashWindowEx` 闪烁任务栏 3 次 + WARN，并由 `pending_show` 清理）；HWND 由 `eframe::Frame: HasWindowHandle` 取本进程窗口（不按标题查找，避免多实例误伤）。
+  - 入口统一：托盘左键、菜单「显示窗口」、`WakeWatch` 唤醒都走 `show_window`；已可见但被遮挡时再点托盘也会重试置前；重复点击重置重试；X 关闭仍隐藏到托盘、菜单「隐藏窗口」/退出语义不变（隐藏/退出优先，取消未完成的显示兜底）；新增 `tray_show.rs`（402 行）、`raw-window-handle = "0.6"`（与 eframe 0.38→winit 0.30 已锁 0.6.2 同版；`Cargo.lock` +1 行，无新传递依赖树）。
+  - 调试钩子：`ZEN_DEBUG_TRAY_SELFTEST=1`（**仅 `--debug-instance` 生效**）启动约 2 s 后自动执行 最小化→显示→隐藏→显示，日志 `ZEN_TRAY_SELFTEST result=PASS|FAIL`；普通实例忽略；自测注入走与真实托盘事件同一 `pending` 队列。**该钩子依赖桌面允许前台切换才可能 PASS**（强前台锁环境会 `result=FAIL`，但窗口可见/恢复通常已成功——判据叠加了 foreground，S4 列为非阻塞噪声）。
+  - **已知限制与验证（如实）**：独立 S4（s4-reqp，`S4_TRAY_DEBUG_VERIFY.md`，对象 `edb497f`）：**PASS-WITH-RISK / 0 blocker**——最小化（iconic=1）→ 恢复 `visible=1 iconic=0`（3.5 s）、隐藏→恢复（6.0 s）、末样本 11.7 s 仍可见；全程 89 个采样 `topmost=0`、无 TOPMOST 残留。**“点击托盘后取得前台”未能在 S4 当前桌面独立确认**：Chrome 活跃占用前台触发 Windows 前台锁，候选自测 `result=FAIL`（`foreground=0`），同环境最小 winit 对照探针同样失败 → **升级后请实点一次托盘图标确认窗口显示/到前台**；若其他应用正全屏/活跃占前台，Windows 可能只允许恢复显示 + 任务栏闪烁而拒绝抢前台（系统前台锁限制；本实现不永久置顶）。S4 另记非阻塞发现：selftest 把“恢复显示”与“取得前台”绑成同一 PASS 判据导致强锁环境误报；重试窗实际约 152–181 ms；`--data-dir` 不隔离 config/CA（见下）。
+- **新增 `--debug-instance` 调试实例模式（任务 B；`crates/zen-gui/src/main.rs`）**：
+  - 归 GUI 模式（不额外弹控制台，但 `--help` 列出）；**跳过单实例互斥量、不调用 `notify_running_instance()`**，不唤醒/不激活/不弹起正在运行的正式实例，可与主程序并存；启动日志写一行（`<data-dir>\logs\zen-plus-rs.log`）：「调试模式：--debug-instance 已启用（跳过单实例互斥；不调用 notify_running_instance、不唤醒/不激活/不弹起已运行实例；可与其它实例并存；data_dir=…）」；无该旗标时普通模式「第二实例→唤醒已有窗口→退出」行为不变；`--debug-instance` 与 `--headless/--hidden` 同用无害；`--debug-instance=1` 视为未知参数（rc=2）。
+  - 用法：`zen-plus-rs.exe --debug-instance --data-dir <独立目录> [--port 0]`；**`--data-dir` 只隔离数据目录（日志/更新暂存/数据），不隔离配置与 CA**——配置默认 `%AppData%\Zen`、CA 默认 `%LocalAppData%\Zen\ca` → 隔离测试请另配 `ZEN_PLUS_CONFIG_DIR=<独立目录>` 与 `--ca-dir <独立目录>`，勿用默认用户 config/CA；**沙箱/测试实例禁止 `--install-ca`**。独立 S4 实测：`--help` 含旗标 rc=0；`--debug-instance --data-dir <隔离> --port 0` 候选 PID 存活 12 s+、日志恰 1 行调试模式、用户实例不变/未被激活、仅按记录 PID 结束自身。
+  - 新增单测（parse_args 识别、`gui_needs_single_instance` 对 `--debug-instance` 为 false、普通模式仍 true、帮助文本含旗标等；见 `main.rs` tests）；`--help`/README/`docs/ARCHITECTURE.md` 已列。
+- **文档与发布**：README（运行示例、托盘与 `--debug-instance` 说明、`--data-dir` 隔离边界、Releases v0.4.1 行、Release 构建行、已知限制）、`docs/ARCHITECTURE.md` CLI 行、`docs/PENDING_DECISIONS.md` 增补 v0.4.1 快照说明；`AGENTS.md` 测试纪律（启动 GUI 测试进程必须带 `--debug-instance` + 独立 `--data-dir`，禁止触发用户正在运行的主实例）写在主工作区 `zen-plus-rs/AGENTS.md`（非 git 跟踪文件，不随仓库发布）。
+- **`apply_badfilters` 并行只读扫描（O2-only；`crates/zen-rules/src/networkrules.rs` +130/−13，`4c04bac`）**：
+  - 改法：仅把 `apply_badfilters` 中对 `build.primary.all_slice()` 的只读扫描抽为纯函数 `scan_badfilter_rule`（新增 `BadfilterScanHit`），规则数 ≥ 8192 且线程数 >1 时用 `std::thread::scope` 按 chunk 并行 `filter_map`，再**按原索引顺序**收集/提交（不改提交顺序、不改规则集/裁决/计数、无新增 `unsafe`；O1 的扫描/`network_index` 路径原样保留）。`build.primary` 为只读共享；`apply_badfilters` 的原有计数/日志/错误语义不变。
+  - 开关/回退：默认开启（线程数默认 `available_parallelism().min(8)`）；`ZEN_BADFILTER_PARALLEL=0` 强制走原串行逐条路径；`ZEN_BADFILTER_THREADS=1..64` 可调（越界/非法回默认）；或 `git revert 484341a`。
+  - 验证与取舍（如实）：独立 S4（verify-flatfirst，`final\mem_round4_20261217\S4_LOADOPT_SAFE_VERIFY.md`，对象 `4c04bac`）：**PASS-WITH-RISK / 0 blocker**（582 passed / 0 failed / 16 ignored、workspace check rc=0；12 行旧 harness raw ABBA 语义全等：TSV/verdict/detail/applied/blocked/redirected 逐位一致；无新增 `unsafe`/依赖/配置口径变化）。收益：finalize 三形状 **−3.9%～−8.9%**（实现方口径；bench r4_o2 初步 −9%～−11%），total −0.2%～+0.7%（小样本）；热路径三形状 mean −1.25%～+0.96%、无稳定回退（`r4_o2b` bare_x 干净行 mean +1.3%、p99 略高；Lead 判定在“负面不大”口径内）；res_hit mean 初步 −1.78%。未测：87 万规则/长稳、33k 以外规模、真实浏览器整轮；**O1a 未包含**（待干净 ABBA 后另议）。
+- **版本**：`Cargo.toml` `[workspace.package] version` 0.4.0 → **0.4.1**；`Cargo.lock` 5 个 `zen-*` 包同步；`--version` → `zen-plus-rs 0.4.1`。发布提交为 `v0.4.1` tag 所指提交（`release/v0.4.1` → `master`，annotated tag `v0.4.1`；其父 `7a8da5a` = `061c3da` + 候选 `edb497f` 的 merge，另含 O2-only `484341a` = cherry-pick `4c04bac`）。
+
+### 验证摘要（本轮合并树，release 配置；隔离 target `E:\zen-target-release-v0.4.1`，日志 `final\v0.4.1\logs\`）
+
+- 合并：`release/v0.4.1`（从 `061c3da`）`git merge --no-ff cand/tray-debug-20261217`（`edb497f`，8 文件 +1107/−11）**无冲突** → `7a8da5a`；`git cherry-pick 4c04bac`（O2-only，1 文件 +130/−13）**无冲突** → `484341a`；再加版本 0.4.1 + 发布文档提交（即 `v0.4.1` tag 所指提交）。`git diff --check`（CRLF 例外）通过。
+- 独立 S4（`S4_TRAY_DEBUG_VERIFY.md`，sha256 `3841ae2bc4d05b3b3a12fc986ad325d8731c57b6d0802ac548cea285783a8886e`；对象 `edb497f`）：**PASS-WITH-RISK / 0 blocker**；自建 worktree/target 构建 EXIT=0（候选 exe sha `c76cfb51…599c0`）；`-p zen-gui` 137+6 tests 全过；`check --workspace` EXIT=0；`--debug-instance` 实机 PASS；最小化/隐藏→恢复可见 + 全程 topmost=0 独立 Win32 采样证实；**“点击托盘取得前台”在当前桌面未独立确认**（见上，需用户实点一次确认）。
+- 发布轮（最终 HEAD = 含 O2-only，`E:\zen-target-release-v0.4.1`）：`cargo check --workspace --tests` **EXIT=0**（9 s 增量；tray 树 42.8 s）；`-p zen-rules` release **389 passed / 0 failed / 15 ignored**（204.3 s，38 个 test-result）；`-p zen-filter --features real-rules --lib` **48 passed / 0 failed / 1 ignored**（32 s）；`-p zen-gui` release 全量 **137 passed + 6 passed / 0 failed**（89.9 s；2 个 test-result：`main.rs` 137、`quit_hidden` 6）；日志 `logs\o2_*.log`、`logs\o2_validation_summary.txt`。
+- 独立 S4（O2-only，`S4_LOADOPT_SAFE_VERIFY.md`，对象 `4c04bac`）：**PASS-WITH-RISK / 0 blocker**（582 passed / 0 failed / 16 ignored；workspace check rc=0；12 行 raw ABBA 语义全等）。
+- 冒烟（`final\v0.4.1\smoke\`，`Start-Process -Wait`，v0.4.1 exe）：`--version` → `zen-plus-rs 0.4.1`（exit 0，18 B）；`--help` → exit 0，2,594 B 且含 `--debug-instance`；未知参数 `--no-such-flag-v041` → exit 2（stderr 2,644 B，首行「参数错误：未知参数：--no-such-flag-v041」）；`--debug-instance --version` / `--debug-instance --help` 隔离（exit 0，输出同普通 `--version`/`--help`，不弹黑窗、不启动 GUI 常驻）。
+- **未跑**：`build.ps1 test --workspace` 全量 workspace（约 10 分钟）、33k parity/ABBA/内存/真实浏览器/八项验收/soak（候选仅改 zen-gui 托盘/CLI 与 zen-rules 的 `apply_badfilters` 只读扫描，未改过滤判定；沿用 v0.3.0/v0.4.0 口径，不冒充本轮实测）；真实桌面点击托盘/前台恢复由用户实测确认（S4 强前台锁环境未取得独立前台证据）。
+
+### 升级与回退
+
+- 升级：在 [Releases](https://github.com/wlfzsd/ZEN-RS/releases) 下载 `zen-plus-rs-v0.4.1-windows-x64.exe`（用 `SHA256SUMS.txt` 校验）→ 退出正在运行的 ZEN-RS → 用新 exe 替换旧文件（保留旧 exe 备份）→ 启动；升级后请实点一次托盘图标确认窗口显示/到前台。**发布时点用户运行中的 v0.4.0 实例（PID 79204，16:03:16 启动）未被触碰/覆盖**；`E:\zen-target\release\zen-plus-rs-v0.4.0.exe`、`zen-plus-rs-v0.3.0.exe` 保持不变；v0.4.0/v0.3.0/v0.2.0 资产保留供回退。
+- 回退：退出新实例，重新打开保留的旧 exe（或重新下载 v0.4.0 资产）；配置 / 数据目录 `%AppData%\Zen`、`%LocalAppData%\Zen` 与旧版兼容。
 
 ## v0.4.0 — 2026-12-17
 

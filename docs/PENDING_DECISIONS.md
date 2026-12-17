@@ -1,8 +1,8 @@
-# status=active | date=2026-12-17 | verified_at=2026-12-17 15:42 | depends=README.md#sha256:0a4fbdd62ff7c4a6,CHANGELOG.md#sha256:f0b710f2d654f463 | supersedes= | scope=未合入候选 / 待用户裁决项台账（v0.4.0 发布后快照；i18n/selfupdate/head-abort 已合入 v0.4.0；不构成“已支持/已发布”声明）
+# status=active | date=2026-12-17 | verified_at=2026-12-17 17:20 | depends=README.md#sha256:a0b51bfb0f02535c,CHANGELOG.md#sha256:1b0a506a8942ac94 | supersedes= | scope=未合入候选 / 待用户裁决项台账（v0.4.1 发布后快照；i18n/selfupdate/head-abort 已合入 v0.4.0；托盘+--debug-instance+O2-only 已合入 v0.4.1；不构成“已支持/已发布”声明）
 
 # 未合入候选与待裁决项（PENDING DECISIONS；含 v0.4.0 已合入记录）
 
-> **快照时间**：2026-12-17 15:00–15:16（Asia/Shanghai）为原始未合入审计快照；**2026-12-17 15:40 更新（v0.4.0 发布）**：i18n（`5cd3cb3`）、selfupdate（`7b5ae26`）、m00900 HEAD-abort（`7645bb9`）三个候选已合入 **v0.4.0**（`release/v0.4.0` → `master`，tag `v0.4.0`；证据见 `CHANGELOG.md` 的 v0.4.0 节与 GitHub Release）。基线：`master` = v0.4.0 发布提交（tag `v0.4.0`）。**本文件其余项仍是“未合入 / 待用户裁决 / 已否决”**，不表示已支持、已发布或已获授权；§1/§2/§8 正文为合入前的 15:00–15:16 审计快照原文（保留作记录），状态以本总表与各节首行更新为准。
+> **快照时间**：2026-12-17 15:00–15:16（Asia/Shanghai）为原始未合入审计快照；**2026-12-17 15:40 更新（v0.4.0 发布）**：i18n（`5cd3cb3`）、selfupdate（`7b5ae26`）、m00900 HEAD-abort（`7645bb9`）三个候选已合入 **v0.4.0**（`release/v0.4.0` → `master`，tag `v0.4.0`；证据见 `CHANGELOG.md` 的 v0.4.0 节与 GitHub Release）。基线：`master` = v0.4.0 发布提交（tag `v0.4.0`）。**2026-12-17 17:05 更新（v0.4.1 发布）**：v0.4.1 为补丁发布，仅合入托盘显示修复 + `--debug-instance`（`cand/tray-debug-20261217@edb497f`，`release/v0.4.1` → `master`）。**2026-12-17 17:15 最终合并集更新**：v0.4.1 追加 **O2-only**（`4c04bac`，`apply_badfilters` 并行只读扫描，cherry-pick → `484341a`，default-on、`ZEN_BADFILTER_PARALLEL=0` 回退）；**O1a（`cb7ca87`）与 E1 raw v2/v3 本轮不合入**（E1 v2 的 default-on 需先修 R1+flip+重验）。**仍未合入/待裁决**：E1 raw v2/v3、O1a/其余 load-opt、leaf_off/P1-a、B05、tree-alt/raw-alt 等（见下表）。**本文件其余项仍是“未合入 / 待用户裁决 / 已否决”**，不表示已支持、已发布或已获授权；§1/§2/§8 正文为合入前的 15:00–15:16 审计快照原文（保留作记录），状态以本总表与各节首行更新为准。
 >
 > 分支 tip 在审计后仍可能移动；标 **“待 Lead 补”** 的条目以对应 owner 的最终报告为准。证据路径位于交付包 `测试临时\zen-rs-release-20261216\final\`（不随公开仓库发布）；分支/commit 可用 `git show <commit>` 核对。
 
@@ -12,7 +12,8 @@
 |---|---|---|---|---|
 | i18n 多语言 | **已合入 v0.4.0** | `feat/i18n-full-20261217`：`27eede5` + `5cd3cb3`（合入 `release/v0.4.0`） | 12 语种官方词表 + 全 UI 接线（UI 生产段裸中文 191→0；官方 162 key 之外 10 语种回退英文、zh-TW 回退简体）；残余见 `docs/I18N.md` | 已随 v0.4.0 发布；残余（外围非界面中文 159 条/69 未接线、无真实 GUI 截图复验）为已知限制 |
 | 自更新 selfupdate | **已合入 v0.4.0**（独立 S4 PASS-WITH-RISK / 0 blocker） | `cand/selfupdate-v0.4.0-20261217`：`86ef7d6` + `7b5ae26`（合入 `release/v0.4.0`） | 检查 + 自动下载 + SHA-256 校验 + 暂存；**不自动替换/重启**；默认 `Prompt` 启动约 10s 后 GET GitHub（旧版不联网）；不走系统代理 | 已随 v0.4.0 发布；默认 Prompt 联网、代理/重定向等风险见 CHANGELOG v0.4.0 与 `docs/SELFUPDATE.md` |
-| `opt/load-20261217` | 已实现·未合入·待用户裁决 | `fbe7a65` | 装载 −94.36 ms（−10.26%）、total −8.63%；但 33k full_x 均值 +2.77%/p99 +6.39% 未过“匹配速度不变或更快” | 用户拍板：接受启动收益换请求回退 / 拆 O1 定位 / 放弃 |
+| **O2-only**（`apply_badfilters` 并行只读扫描） | **已合入 v0.4.1**（独立 S4 PASS-WITH-RISK / 0 blocker） | `cand/loadopt-safe-20261217` 父提交 `4c04bac`（cherry-pick → `484341a`；仅 `crates/zen-rules/src/networkrules.rs` +130/−13） | 只读扫描按 chunk 并行、按原索引顺序收集提交；finalize −3.9%～−8.9%（实现方口径；bench r4_o2 初步 −9%～−11%）；热路径无稳定回退（`r4_o2b` bare_x mean +1.3%、p99 略高，Lead 判“负面不大”）；33k 语义全等、内存零变化（噪声内） | 已随 v0.4.1 发布（default-on；`ZEN_BADFILTER_PARALLEL=0` 回退串行、`ZEN_BADFILTER_THREADS=1..64`）；未测 87 万规则/长稳/33k 以外规模 |
+| `opt/load-20261217` | 部分合入 v0.4.1（**仅 O2-only `4c04bac`**）；**O1a `cb7ca87` 未合入·待证**；旧 `fbe7a65` 其余未合入 | `fbe7a65`（旧）；`cand/loadopt-safe-20261217`：`4c04bac`（已合入）→ `cb7ca87`（O1a，未合） | 旧候选 load −94.36 ms（−10.26%）但 full_x +2.77%/p99 +6.39% 未过门；O2-only 已取（finalize 收益、热路径无稳定回退）；O1a soak load −10.5% 但热 ABBA 无干净证据 | O1a 待干净 ABBA 后再议；旧 `fbe7a65` 其余不再默认合入 |
 | E1 raw v2 | 已实现·未合入·仅默认 off 可选 | `cand/e1-raw-v2-20261217@8ed68ce` | live **−33.64 MB**（−15.98%，204.60 B/条）；full_x +1.73%、warm +5.44%、finalize +50–108 ms；S4 PASS-WITH-RISK 仅 default-off | 若用户要 default-off 可选档需裁决；不作为默认 |
 | E1 raw v3 | 实验分支·未合入 | `cand/e1-raw-v3-20261217@3fb6324` | post-warm **−30.50 MB**；G2 FAIL（full +1.20%/p99 +3.92%、bare +1.84%/p99 +6.61%、warm +6.37%）；G4 R1 未修 | **不默认合入**；留实验分支待 v3.1（先修 R1 + 重过 G2） |
 | leaf_off（P1-a leaf_off-only） | 已否决 | `cand/p1a-leafoff-20261217@f72c479` | live −3.45 MB，但 full_x +7.59%/p99 +8.48% | 不合入、留档 |
@@ -20,8 +21,9 @@
 | tree-alt | 仅模型/集合探针·研究级 | 无产品分支 | H1 理想 22.63 MB / 现实 u32 18.85–20.95 MB；DAWG 11.59/9.98/8.37 MB；无 Rust 原型 | 用户若批准，先做 P0/H1 probe；不承诺上线 |
 | raw-alt | 仅算术/小探针·研究级 | 无产品分支 | A1 mmap 模型 live/private −40.64~−40.89 MB 但 WS 不降（+52.47 MB）；无 Rust 原型/延迟未测；与 E1 互斥 | 用户若批准，先做 A1 原型 + 延迟测量 |
 | m00900 HEAD-abort | **已合入 v0.4.0**（合入时 s4-reqp 独立 S4 在跑；结果以 Lead 通报为准） | `cand/head-abort-20261217@7645bb9`（合入 `release/v0.4.0`，3 文件 +345/−26） | 被拦不透明 `fetch(HEAD,no-cors)` 在传输层断开（h1 仅连接首请求；h2 reset 流）；GET/POST 仍 204；源站 204 不误伤 | 已随 v0.4.0 发布；已知取舍：h1 复用连接后续 HEAD 仍 204、MITM/h2 无运行时探针、真机 Chrome 未复测（见 CHANGELOG v0.4.0 已知限制） |
+| 托盘显示修复 + `--debug-instance` | **已合入 v0.4.1**（独立 S4 PASS-WITH-RISK / 0 blocker） | `cand/tray-debug-20261217@edb497f`（合入 `release/v0.4.1`，8 文件 +1107/−11） | 托盘左键/菜单「显示窗口」/唤醒恢复并尝试前置窗口（不永久置顶）；`--debug-instance` 跳过单实例互斥、不激活已有实例 | 已随 v0.4.1 发布；**真机点击后前台需用户实点确认**（S4 强前台锁环境未独立确认）；`--data-dir` 不隔离 config/CA（见 CHANGELOG v0.4.1 / README） |
 
-> 已合入 v0.3.0（不属待决）：夜间 6 项（`integration/night-20261217@7b10d57`）、Rule 32B（`fc4e1e6` + R1 `6d24403`）、发布提交/文档 `b5e8464`。**已合入 v0.4.0**：i18n（`5cd3cb3`）、selfupdate（`7b5ae26`）、HEAD-abort（`7645bb9`）、文档修复（`3455b7f`）+ 版本 bump/发布文档。**仍未合入/待裁决**：`opt/load-20261217`、E1 raw v2/v3、leaf_off/P1-a、B05、tree-alt/raw-alt 等（见 §3–§7、§9）。
+> 已合入 v0.3.0（不属待决）：夜间 6 项（`integration/night-20261217@7b10d57`）、Rule 32B（`fc4e1e6` + R1 `6d24403`）、发布提交/文档 `b5e8464`。**已合入 v0.4.0**：i18n（`5cd3cb3`）、selfupdate（`7b5ae26`）、HEAD-abort（`7645bb9`）、文档修复（`3455b7f`）+ 版本 bump/发布文档。**已合入 v0.4.1（补丁）**：托盘显示修复 + `--debug-instance`（`cand/tray-debug-20261217@edb497f`）+ **O2-only**（`4c04bac` → `484341a`，`apply_badfilters` 并行只读扫描）；**O1a（`cb7ca87`）/其余 load-opt 与 E1 raw v2/v3 本轮不合入**。**仍未合入/待裁决**：E1 raw v2/v3、O1a/其余 load-opt、leaf_off/P1-a、B05、tree-alt/raw-alt 等（见 §3–§7、§9）。
 
 ---
 
@@ -49,8 +51,10 @@
 
 ## 3. `opt/load-20261217`（load-opt）
 
-- **状态**：已实现·**未合入·待用户裁决**；分支保留。
-- **分支/commit**：`opt/load-20261217@fbe7a65`（4 文件 +387/−40；零拷贝扫描 + 去 `network_index` + 并行 badfilter 扫描 + load/commit profile 探针）。
+- **状态**：旧分支 `opt/load-20261217@fbe7a65` 整体未合入；其安全子集 **O2-only（`4c04bac`）已 cherry-pick 入 v0.4.1（`484341a`）**；**O1a（`cb7ca87`，零拷贝 scan）未合入·待证（待干净 ABBA）**；分支保留。
+- **O2-only（已合入 v0.4.1：`4c04bac` → `484341a`）**：仅 `crates/zen-rules/src/networkrules.rs` +130/−13；`apply_badfilters` 只读扫描按 chunk 并行、按原索引顺序收集（规则数 ≥8192 且线程 >1）；default-on，`ZEN_BADFILTER_PARALLEL=0` 回退串行、`ZEN_BADFILTER_THREADS=1..64` 可调；**不改规则集/裁决/计数**（33k 语义全等）。独立 S4（`S4_LOADOPT_SAFE_VERIFY.md`）：**PASS-WITH-RISK / 0 blocker**（582 passed/0 failed/16 ignored、workspace check rc=0）；finalize −3.9%～−8.9%（实现方口径；bench r4_o2 初步 −9%～−11%），total −0.2%～+0.7%；热路径无稳定回退（`r4_o2b` bare_x mean +1.3%、p99 略高，Lead 判“负面不大”）。未测 87 万规则/长稳/33k 以外规模。
+- **O1a（未合入·待证）**：`cb7ca87`（+68/−17，3 文件；`scan_stream_ref` 零拷贝扫描，保留 `network_index`）；soak load −10.5% 但热 ABBA 被外部 diag 污染、无干净证据 → 本轮不合入。
+- **旧候选 `opt/load-20261217@fbe7a65`**（4 文件 +387/−40；零拷贝扫描 + 去 `network_index` + 并行 badfilter 扫描 + load/commit profile 探针）。
 - **收益**：独立 ABBA：load **−94.36 ms / −10.26%**（p=0.0022）、finalize −19.66 ms/−4.90%、total −114.01 ms/−8.63%、live 200.825 MiB 持平、private_ws −3.93 MiB。
 - **代价/边界**：官方 33k n=4 形状：full_x 均值 **+2.77%**（q1 +2.61 / q2 +2.93）、p50 +1.86%、p95 +3.65%、**p99 +6.39%**；hit p95 +3.78%/p99 +5.65%；warm +5.98% → **未过“匹配速度不变或更快”门，不默认合入**。
 - **证据**：`final\mem_round3_20261217\LOAD_SPEED_OPT_20261217.md`、`LOADOPT_INDEPENDENT_CHECK.md`、`LOADOPT_HOTPATH_VERIFY.md`；`GIT_OMISSION_AUDIT.md` §3.2（L73）；台账 §25（L480）。
