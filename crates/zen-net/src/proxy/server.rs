@@ -1094,16 +1094,20 @@ async fn serve_client(
     let capture_ctl = capture_io.capture();
     let io = TokioIo::new(capture_io);
     let header_timeout = ctx.opts.timeouts.inbound_header;
+    // 2026-12-16 用户令（m00900）：记录本连接是否已处理过请求；仅 h1 首请求可被断连。
+    let first_request = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let service = service_fn(move |req: Request<Incoming>| {
         let ctx = ctx.clone();
         let client = client.clone();
         let raw_head = capture_ctl.take_head();
-        // dispatch 不返回错误（所有失败都映射成错误页响应），用 Infallible 避免
-        // `Box<dyn Error>` 在 hyper 的 `Into<Box<dyn Error + Send + Sync>>` 上的生命周期推断问题。
+        // 2026-12-16 用户令（m00001 测试站判定，m00900 通用网站复审）：只有 `fetch(HEAD, no-cors)`
+        // 不透明探测才在传输层断开（见 maybe_abort_blocked_head）；h1 还要求它是本连接第一条请求，
+        // 否则浏览器会因“复用连接在响应前关闭”自动重发（Chrome 实测 2–3 次）。
+        let is_opaque_head = is_opaque_head_probe(req.method(), req.headers());
+        let is_first_on_conn = first_request.swap(false, Ordering::Relaxed);
         async move {
-            Ok::<Response<RespBody>, std::convert::Infallible>(
-                dispatch(ctx, req, peer, app, client, raw_head).await,
-            )
+            let response = dispatch(ctx, req, peer, app, client, raw_head).await;
+            maybe_abort_blocked_head(is_opaque_head, is_first_on_conn, response)
         }
     });
     // with_upgrades：CONNECT 2xx 与 WebSocket 101 都需要把连接从 hyper 手里取出来。
@@ -4684,9 +4688,70 @@ pub(crate) fn block_response(block: BlockPage) -> Response<RespBody> {
     } else {
         full_body(Bytes::from(block.body))
     };
-    builder
+    let mut response = builder
         .body(body)
-        .unwrap_or_else(|_| plain_response(StatusCode::INTERNAL_SERVER_ERROR, "Zen: 构造拦截响应失败"))
+        .unwrap_or_else(|_| plain_response(StatusCode::INTERNAL_SERVER_ERROR, "Zen: 构造拦截响应失败"));
+    // 标记来源：只认过滤器拦截响应，不误伤源站自己返回的 204（见 maybe_abort_blocked_head）。
+    response.extensions_mut().insert(BlockedByFilter);
+    response
+}
+
+/// 过滤器拦截响应标记（只存在于内存响应扩展，不写到线上）。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BlockedByFilter;
+
+/// 被拦 HEAD 请求在传输层断开（不写 HTTP 响应）。
+///
+/// 2026-12-16 用户令（m00001）：两测试站只用 `fetch(HEAD, no-cors)` 的 reject 判 blocked，
+/// 任何 HTTP 状态码都会 resolve；广告脚本的 GET/POST 仍走 204 成功响应，不受影响。
+#[derive(Debug)]
+pub(crate) struct AbortHead;
+
+impl std::fmt::Display for AbortHead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("filtered HEAD aborted before response")
+    }
+}
+
+impl std::error::Error for AbortHead {}
+
+/// 请求是否为 `fetch(HEAD, mode:"no-cors")` 这类不透明探测（两测试站判定用）。
+///
+/// 2026-12-16 用户令（m00001/m00900）：普通 HEAD（默认 cors / 同源 / 非浏览器工具无
+/// Sec-Fetch-Mode）保持 204 原语义；只有不透明探测才走传输层断开，避免通用网站因网络错误重试。
+pub(crate) fn is_opaque_head_probe(method: &Method, headers: &HeaderMap) -> bool {
+    method == Method::HEAD
+        && headers
+            .get("sec-fetch-mode")
+            .and_then(|value| value.to_str().ok())
+            == Some("no-cors")
+}
+
+/// 被拦的不透明 HEAD 探测（过滤器 204）转为传输层错误；其它响应原样返回。
+///
+/// 2026-12-16 用户令（m00001/m00900）触发条件＝`is_opaque_head_probe` ＋ 过滤器 204（带
+/// BlockedByFilter 标记）＋ 首请求（h2 传 true：RST_STREAM(INTERNAL_ERROR) 不触发 Chrome 的
+/// h1 复用连接自动重发；h1 复用连接上的后续 HEAD 返回 204，Chrome 对“复用连接在响应前关闭”
+/// 会立即重发 1–2 次，见 `测试临时\adblock-probe\h1_retry_probe.txt`：同源复用 3 次/跨源复用 2 次/新连接 1 次）。
+///
+/// h1：hyper `proto/h1/dispatch.rs:383-398` 在 write_head 前传播 service 错误 → 关连接无响应。
+/// h2：hyper `proto/h2/server.rs:465-469` 发 `RST_STREAM(INTERNAL_ERROR)`（error.rs:353-359），
+/// 只重置该流、连接保持（`server.rs:572-586` 的 H2Stream Output=()），不选可重试的
+/// REFUSED_STREAM。
+pub(crate) fn maybe_abort_blocked_head(
+    is_opaque_head: bool,
+    is_first_on_conn: bool,
+    response: Response<RespBody>,
+) -> Result<Response<RespBody>, AbortHead> {
+    if is_opaque_head
+        && is_first_on_conn
+        && response.status() == StatusCode::NO_CONTENT
+        && response.extensions().get::<BlockedByFilter>().is_some()
+    {
+        Err(AbortHead)
+    } else {
+        Ok(response)
+    }
 }
 
 /// `$redirect` 命中：307 + Location，并按 Go 语义回显跨源请求的 Origin。
@@ -5655,6 +5720,78 @@ mod h2_fallback_tests {
             .headers
             .insert(CONNECTION, HeaderValue::from_static("close"));
         assert_eq!(choose_conn_policy(&h2_in, true), ConnPolicy::KeepAlive);
+    }
+}
+
+#[cfg(test)]
+mod head_abort_tests {
+    use super::*;
+
+    fn marked_204() -> Response<RespBody> {
+        let mut response = Response::new(empty_body());
+        *response.status_mut() = StatusCode::NO_CONTENT;
+        response.extensions_mut().insert(BlockedByFilter);
+        response
+    }
+
+    fn headers_with_mode(mode: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(mode) = mode {
+            headers.insert("sec-fetch-mode", HeaderValue::from_str(mode).unwrap());
+        }
+        headers
+    }
+
+    #[test]
+    fn opaque_head_probe_requires_head_and_no_cors() {
+        assert!(is_opaque_head_probe(
+            &Method::HEAD,
+            &headers_with_mode(Some("no-cors"))
+        ));
+        assert!(!is_opaque_head_probe(
+            &Method::GET,
+            &headers_with_mode(Some("no-cors"))
+        ));
+        assert!(!is_opaque_head_probe(
+            &Method::HEAD,
+            &headers_with_mode(Some("cors"))
+        ));
+        assert!(!is_opaque_head_probe(&Method::HEAD, &headers_with_mode(None)));
+    }
+
+    #[test]
+    fn head_abort_opaque_head_first_on_conn_is_err() {
+        assert!(maybe_abort_blocked_head(true, true, marked_204()).is_err());
+    }
+
+    #[test]
+    fn head_abort_blocked_get_keeps_204() {
+        let out = maybe_abort_blocked_head(false, true, marked_204());
+        assert_eq!(out.expect("被拦 GET 不应断开").status(), StatusCode::NO_CONTENT);
+    }
+
+    #[test]
+    fn head_abort_reused_connection_keeps_204() {
+        let out = maybe_abort_blocked_head(true, false, marked_204());
+        assert_eq!(
+            out.expect("复用连接上的后续 HEAD 不应断开").status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    #[test]
+    fn head_abort_origin_204_head_is_not_aborted() {
+        let mut response = Response::new(empty_body());
+        *response.status_mut() = StatusCode::NO_CONTENT;
+        assert!(maybe_abort_blocked_head(true, true, response).is_ok());
+    }
+
+    #[test]
+    fn head_abort_blocked_head_non_204_is_not_aborted() {
+        let mut response = Response::new(empty_body());
+        *response.status_mut() = StatusCode::FORBIDDEN;
+        response.extensions_mut().insert(BlockedByFilter);
+        assert!(maybe_abort_blocked_head(true, true, response).is_ok());
     }
 }
 
