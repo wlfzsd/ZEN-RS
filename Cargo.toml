@@ -24,7 +24,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.4.2"
+version = "0.4.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/wlfzsd/ZEN-RS"

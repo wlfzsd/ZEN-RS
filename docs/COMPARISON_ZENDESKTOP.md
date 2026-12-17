@@ -1,4 +1,4 @@
-# status=active | date=2026-12-17 | verified_at=2026-12-17 23:30 | depends=README.md#sha256:18a9ca7ba37aefed,CHANGELOG.md#sha256:b9db4cb035906211 | supersedes= | scope=ZEN-RS v0.4.2 对比文档：顶部 round5 同口径更正 + §0 为 v0.3.0–v0.4.1 时点历史口径 + §1–§9 为 2026-12-16 T1/F 历史基准与源码审计 + §10 复现与证据
+# status=active | date=2026-12-18 | verified_at=2026-12-18 01:30 | depends=README.md#sha256:eff2038c4b3feb31,CHANGELOG.md#sha256:437e2ca7cd225dc6 | supersedes= | scope=ZEN-RS v0.4.1 对比文档（README 2026-12-18 文档更新后；不升版本）：顶部 round5 同口径更正 + §0 为 v0.3.0–v0.4.1 时点历史口径 + §1–§9 为 2026-12-16 T1/F 历史基准与源码审计 + §10 复现与证据
 
 # ZEN-RS 与 zen-desktop 对比评测（v0.31.2）
 

@@ -26,9 +26,9 @@ ZEN-RS 是 [zen-desktop](https://github.com/irbis-sh/zen-desktop) 的 Rust 重�
 
 ### 和 zen-desktop v0.31.2 的同口径实测
 
-| 对比项 | [zen-desktop](https://github.com/irbis-sh/zen-desktop) v0.31.2 | ZEN-RS v0.4.2 | 结果 |
+| 对比项 | [zen-desktop](https://github.com/irbis-sh/zen-desktop) v0.31.2 | ZEN-RS v0.4.1 | 结果 |
 |---|---:|---:|---|
-| **请求匹配速度**（33k full_x 均值；01:11 旧测） | 103.8 µs | **82.5 µs** | **ZEN-RS 低约 20%**（旧测；v0.4.1/v0.4.2 未重测） |
+| **请求匹配速度**（33k full_x 均值；01:11 旧测） | 103.8 µs | **82.5 µs** | **ZEN-RS 低约 20%**（旧测；v0.4.1 未重测） |
 | **请求后静置 10 秒：整进程工作集** | 427.71 MB | **291.90 MB** | **ZEN-RS 低 135.80 MB（−31.75%）** |
 | **请求后静置 10 秒：整进程私有提交** | 466.87 MB | **297.37 MB** | **ZEN-RS 低 169.50 MB（−36.31%）** |
 | **装载完成时：引擎净占用（工作集）** | 260.16 MB | 256.93 MB | 基本持平（−1.24%） |
@@ -39,7 +39,7 @@ ZEN-RS 是 [zen-desktop](https://github.com/irbis-sh/zen-desktop) 的 Rust 重�
 | **上游代理链**（**能力对比，非本轮实测**） | 没有 | **HTTP / HTTPS / SOCKS5 / SOCKS5H + 鉴权** | **ZEN-RS** |
 | **运行形态**（**能力对比，非本轮实测**） | Go + Wails + WebView2 | **Rust 单进程 + egui，无 WebView2** | **ZEN-RS** |
 
-\* **测量方法与口径**：同一台 Windows 电脑；两边都以无界面引擎运行同一批 11 个列表（52,430,086 字节）和同一份 33,303 条网址；同样 2,000 次预热 + 3 轮请求；用同一个外部脚本按相同检查点读取系统计数；每边 4 个独立进程交错运行，每边另有 2 个空载基线进程（共 4 个）；测量窗 2026-12-17 22:19–22:23。工作集 = 任务管理器里的物理内存占用；私有提交 = 任务管理器里的“提交大小”；MB = 10^6 字节。请求速度沿用 2026-12-17 01:11 同一测速窗口的数字：当时 ZEN-RS 是 T1 集成树，早于 v0.4.1，是保守旧测；本轮没有重测 v0.4.1/v0.4.2 的速度，82.5 µs 不代表 v0.4.1/v0.4.2 的实测值。
+\* **测量方法与口径**：同一台 Windows 电脑；两边都以无界面引擎运行同一批 11 个列表（52,430,086 字节）和同一份 33,303 条网址；同样 2,000 次预热 + 3 轮请求；用同一个外部脚本按相同检查点读取系统计数；每边 4 个独立进程交错运行，每边另有 2 个空载基线进程（共 4 个）；测量窗 2026-12-17 22:19–22:23。工作集 = 任务管理器里的物理内存占用；私有提交 = 任务管理器里的“提交大小”；MB = 10^6 字节。请求速度沿用 2026-12-17 01:11 同一测速窗口的数字：当时 ZEN-RS 是 T1 集成树，早于 v0.4.1，是保守旧测；本轮没有重测 v0.4.1 的速度，82.5 µs 不代表 v0.4.1 的实测值。
 
 † **峰值分时点**：ZEN-RS 在装载完成那一刻的峰值工作集已达 374.65 MB，高于 [zen-desktop](https://github.com/irbis-sh/zen-desktop) 的 294.39 MB（+27.27%）；全流程峰值则是 ZEN-RS 更低（−12.40%）。
 
@@ -86,26 +86,26 @@ Rust 单进程 + 自带 egui 界面，**不依赖 WebView2 / Edge**；zen-deskto
 
 ### 测量边界
 
-这是无界面引擎的同口径测试，不是完整图形界面程序；只测了 33k full_x 与空载，5k 和其他请求形状没有测；单机单窗口、每边 4 个进程、静置 10 秒，不是 24 小时长稳；[zen-desktop](https://github.com/irbis-sh/zen-desktop) 的 master 比 v0.31.2 新 11 个提交，未纳入；请求速度沿用 T1 旧测，v0.4.1/v0.4.2 本轮未重跑；真实浏览器整轮长测和真实风控 A/B 都没做。所有原始数据和口径见 [docs/COMPARISON_ZENDESKTOP.md](docs/COMPARISON_ZENDESKTOP.md)。
+这是无界面引擎的同口径测试，不是完整图形界面程序；只测了 33k full_x 与空载，5k 和其他请求形状没有测；单机单窗口、每边 4 个进程、静置 10 秒，不是 24 小时长稳；[zen-desktop](https://github.com/irbis-sh/zen-desktop) 的 master 比 v0.31.2 新 11 个提交，未纳入；请求速度沿用 T1 旧测，v0.4.1 本轮未重跑；真实浏览器整轮长测和真实风控 A/B 都没做。所有原始数据和口径见 [docs/COMPARISON_ZENDESKTOP.md](docs/COMPARISON_ZENDESKTOP.md)。
 
 ### 下载和开始用
 
-**最新版 v0.4.2（2026-12-17）**：[Releases](https://github.com/wlfzsd/ZEN-RS/releases)
+**最新版 v0.4.1（2026-12-17）**：[Releases](https://github.com/wlfzsd/ZEN-RS/releases)
 
-- 下载 `zen-plus-rs-v0.4.2-windows-x64.exe`（**21,413,376 字节**）；SHA256：`32f46e4b5adfa6d2deeb96e2e92337ef94507ffef6e8c7ae767a8d56f13fb14c`（`SHA256SUMS.txt` 同页）。v0.4.2 与 v0.4.1 功能代码相同，仅版本号与文档修订；升级非强制。
+- 下载 `zen-plus-rs-v0.4.1-windows-x64.exe`（**21,413,376 字节**）；SHA256：`9e5c1ac2d0328b9b87f4f70ea1d28f3e07edf71b8a16c1551aa132d0c6729e41`（`SHA256SUMS.txt` 同页）。本次仅更新 README 文档，未改源码、不升版本，无需重新下载。
 - 直接运行，首次按界面提示信任 CA；无安装器，不静默改系统设置。
 - 升级：**先退出旧版**，再打开新 exe；配置与数据沿用 `%AppData%\Zen`、`%LocalAppData%\Zen`。
 - 开机自启：`--autostart on | off | status`（写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `Zen` 值，`off` 撤销）。
 - 想同时开调试实例：`--debug-instance --data-dir <独立目录> --port 0`（跳过单实例互斥，不抢主程序焦点；配置/CA 请另配 `ZEN_PLUS_CONFIG_DIR` 与 `--ca-dir`）。
 - 自更新：内置检查 + 下载 + SHA256 校验 + 暂存，**不自动替换**正在运行的 exe；是否替换由你决定。
-- 旧版本（v0.4.1 / v0.4.0 / v0.3.0 / v0.2.0）资产保留在 Releases 页面供回退。
+- 旧版本（v0.4.0 / v0.3.0 / v0.2.0）资产保留在 Releases 页面供回退。
 
 ```powershell
 # 运行
-.\zen-plus-rs-v0.4.2-windows-x64.exe
+.\zen-plus-rs-v0.4.1-windows-x64.exe
 
 # 校验下载（应显示同一 SHA256）
-Get-FileHash -Algorithm SHA256 .\zen-plus-rs-v0.4.2-windows-x64.exe
+Get-FileHash -Algorithm SHA256 .\zen-plus-rs-v0.4.1-windows-x64.exe
 ```
 
 ### 自己编译（Windows）
@@ -127,7 +127,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 test --workspace --fea
 
 ### 版本策略
 
-ZEN-RS 使用自己的版本线（当前 **v0.4.2**），每个版本都在 Release 中写明更新内容，并同时上传最新成品 exe 与 `SHA256SUMS.txt`；版本号由构建写入程序（`--version` 可查）。对比基线版本写在本 README 与发布说明里。
+ZEN-RS 使用自己的版本线（当前 **v0.4.1**），每个版本都在 Release 中写明更新内容，并同时上传最新成品 exe 与 `SHA256SUMS.txt`；版本号由构建写入程序（`--version` 可查）。对比基线版本写在本 README 与发布说明里。纯文档修订随 master 更新，不升版本、不发新 Release。
 
 ### License
 
@@ -155,9 +155,9 @@ It follows the same rule semantics as [zen-desktop](https://github.com/irbis-sh/
 
 ### Same-ruler comparison with [zen-desktop](https://github.com/irbis-sh/zen-desktop) v0.31.2
 
-| What | [zen-desktop](https://github.com/irbis-sh/zen-desktop) v0.31.2 | ZEN-RS v0.4.2 | Result |
+| What | [zen-desktop](https://github.com/irbis-sh/zen-desktop) v0.31.2 | ZEN-RS v0.4.1 | Result |
 |---|---:|---:|---|
-| **Request match speed** (33k full_x mean; 01:11 old run) | 103.8 µs | **82.5 µs** | **ZEN-RS, ~20% lower** (old run; v0.4.1/v0.4.2 not re-tested) |
+| **Request match speed** (33k full_x mean; 01:11 old run) | 103.8 µs | **82.5 µs** | **ZEN-RS, ~20% lower** (old run; v0.4.1 not re-tested) |
 | **After 3 rounds + 10 s idle: whole-process working set** | 427.71 MB | **291.90 MB** | **ZEN-RS, 135.80 MB lower (−31.75%)** |
 | **After 3 rounds + 10 s idle: whole-process private commit** | 466.87 MB | **297.37 MB** | **ZEN-RS, 169.50 MB lower (−36.31%)** |
 | **Right after load: engine net working set** | 260.16 MB | 256.93 MB | Essentially tied (−1.24%) |
@@ -168,7 +168,7 @@ It follows the same rule semantics as [zen-desktop](https://github.com/irbis-sh/
 | **Upstream proxy chain** (**capability comparison, not measured this round**) | None | **HTTP / HTTPS / SOCKS5 / SOCKS5H + auth** | **ZEN-RS** |
 | **Runtime** (**capability comparison, not measured this round**) | Go + Wails + WebView2 | **Rust single process + egui, no WebView2** | **ZEN-RS** |
 
-\* **How we measured**: one Windows machine; both sides ran the same 11 filter lists (52,430,086 bytes) and the same 33,303 URLs through headless engines; 2,000 warm-up requests + 3 rounds; one external sampler read the same OS counters at the same checkpoints; 4 independent processes per side in alternating order, plus 2 empty-baseline processes per side (4 in total); measurement window 2026-12-17 22:19–22:23. Working set is the physical-memory figure shown in Task Manager; private commit is Task Manager’s “Commit size”; MB = 10^6 bytes. Speed is from the 2026-12-17 01:11 same-window run: ZEN-RS was then on the T1 integration tree, before v0.4.1 — a conservative old measurement. v0.4.1/v0.4.2’s speed was not re-tested this round; 82.5 µs is not a measured v0.4.1/v0.4.2 number.
+\* **How we measured**: one Windows machine; both sides ran the same 11 filter lists (52,430,086 bytes) and the same 33,303 URLs through headless engines; 2,000 warm-up requests + 3 rounds; one external sampler read the same OS counters at the same checkpoints; 4 independent processes per side in alternating order, plus 2 empty-baseline processes per side (4 in total); measurement window 2026-12-17 22:19–22:23. Working set is the physical-memory figure shown in Task Manager; private commit is Task Manager’s “Commit size”; MB = 10^6 bytes. Speed is from the 2026-12-17 01:11 same-window run: ZEN-RS was then on the T1 integration tree, before v0.4.1 — a conservative old measurement. v0.4.1’s speed was not re-tested this round; 82.5 µs is not a measured v0.4.1 number.
 
 † **Peak happens at different times**: right after load, ZEN-RS already peaked at 374.65 MB working set, above [zen-desktop](https://github.com/irbis-sh/zen-desktop)’s 294.39 MB (+27.27%); the whole-run peak is where ZEN-RS is lower (−12.40%).
 
@@ -215,23 +215,23 @@ Rust single process + built-in egui UI, **no WebView2 / Edge dependency**; zen-d
 
 ### Measurement limits
 
-Headless engine comparison, not the full GUI app; only 33k full_x and idle were tested — 5k and other request shapes were not; one machine, one window, 4 processes per side, 10 s idle, not a 24 h soak; [zen-desktop](https://github.com/irbis-sh/zen-desktop)’s master is 11 commits newer than v0.31.2 and was not tested; request speed is from the earlier T1 run (not v0.4.1/v0.4.2) and was not repeated this round; no full real-browser soak and no real anti-fraud / risk-control A/B. Raw data and caveats: [docs/COMPARISON_ZENDESKTOP.md](docs/COMPARISON_ZENDESKTOP.md).
+Headless engine comparison, not the full GUI app; only 33k full_x and idle were tested — 5k and other request shapes were not; one machine, one window, 4 processes per side, 10 s idle, not a 24 h soak; [zen-desktop](https://github.com/irbis-sh/zen-desktop)’s master is 11 commits newer than v0.31.2 and was not tested; request speed is from the earlier T1 run (not v0.4.1) and was not repeated this round; no full real-browser soak and no real anti-fraud / risk-control A/B. Raw data and caveats: [docs/COMPARISON_ZENDESKTOP.md](docs/COMPARISON_ZENDESKTOP.md).
 
 ### Download & get started
 
-**Latest v0.4.2 (2026-12-17)**: [Releases](https://github.com/wlfzsd/ZEN-RS/releases)
+**Latest v0.4.1 (2026-12-17)**: [Releases](https://github.com/wlfzsd/ZEN-RS/releases)
 
-- Grab `zen-plus-rs-v0.4.2-windows-x64.exe` (**21,413,376 bytes**); SHA256 `32f46e4b5adfa6d2deeb96e2e92337ef94507ffef6e8c7ae767a8d56f13fb14c` (and `SHA256SUMS.txt` on the same page). v0.4.2 has the same functional code as v0.4.1; only the version number and docs changed — upgrading is optional.
+- Grab `zen-plus-rs-v0.4.1-windows-x64.exe` (**21,413,376 bytes**); SHA256 `9e5c1ac2d0328b9b87f4f70ea1d28f3e07edf71b8a16c1551aa132d0c6729e41` (and `SHA256SUMS.txt` on the same page). This update is README-only: no source change, no version bump, no need to re-download.
 - Single runnable exe, no installer. Follow the UI prompt to trust the CA on first use; nothing silently changes system settings.
 - Upgrade: **exit the old version first**, then launch the new exe; config/data live in `%AppData%\Zen` / `%LocalAppData%\Zen`.
 - Autostart: `--autostart on | off | status` (writes the real `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `Zen`; `off` removes it).
 - Isolated test instance: `--debug-instance --data-dir <dir> --port 0` (skips the single-instance lock and never steals focus from your main window; also set `ZEN_PLUS_CONFIG_DIR` and `--ca-dir` for full isolation).
 - Self-update: checks, downloads, verifies SHA256 and stages the file — **never replaces the running exe on its own**.
-- Older assets (v0.4.1 / v0.4.0 / v0.3.0 / v0.2.0) stay on the Releases page for rollback.
+- Older assets (v0.4.0 / v0.3.0 / v0.2.0) stay on the Releases page for rollback.
 
 ```powershell
-.\zen-plus-rs-v0.4.2-windows-x64.exe
-Get-FileHash -Algorithm SHA256 .\zen-plus-rs-v0.4.2-windows-x64.exe
+.\zen-plus-rs-v0.4.1-windows-x64.exe
+Get-FileHash -Algorithm SHA256 .\zen-plus-rs-v0.4.1-windows-x64.exe
 ```
 
 ### Build from source (Windows)
@@ -253,7 +253,7 @@ For non-ASCII workspace paths, set an ASCII `CARGO_TARGET_DIR` first (see [docs/
 
 ### Versioning
 
-ZEN-RS keeps its own release line (currently **v0.4.2**). Every release lists its changes and ships the latest built exe plus `SHA256SUMS.txt`; the version is compiled into the binary (`--version`). The baseline version used for comparison is stated in this README and in the release notes.
+ZEN-RS keeps its own release line (currently **v0.4.1**). Every release lists its changes and ships the latest built exe plus `SHA256SUMS.txt`; the version is compiled into the binary (`--version`). The baseline version used for comparison is stated in this README and in the release notes. Docs-only revisions ride on `master` without a version bump or a new release.
 
 ### License
 
