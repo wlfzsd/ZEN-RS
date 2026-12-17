@@ -7,6 +7,7 @@
 //! 计数器不清零（与 Go 侧一致：清空列表不等于重置统计）。
 
 use super::{format_age_ms, note, now_ms, short_text, Action, AppView, Message};
+use crate::i18n::{tr, Lang};
 
 /// 日志页本地状态。
 #[derive(Default)]
@@ -22,9 +23,13 @@ impl LogsPage {
     }
 
     /// 清屏：把当前最后一行记为标记。
-    pub fn clear(&mut self, lines: &[String]) {
+    pub fn clear(&mut self, lines: &[String], lang: Lang) {
         self.log_marker = lines.last().cloned();
-        self.message = Some(Message::ok("已清空运行日志的界面显示（文件日志不受影响）"));
+        self.message = Some(Message::ok(tr(
+            lang,
+            "已清空运行日志的界面显示（文件日志不受影响）",
+            "Cleared the runtime log display (the log file is unaffected)",
+        )));
     }
 
     /// 需要显示的日志行。
@@ -48,12 +53,13 @@ pub fn logs_after_marker<'a>(lines: &'a [String], marker: Option<&str>) -> Vec<&
 pub(crate) fn action_label(
     action: zen_core::types::FilterAction,
     pal: &crate::theme::Palette,
+    lang: Lang,
 ) -> (&'static str, egui::Color32) {
     use zen_core::types::FilterAction as A;
     match action {
-        A::Block => ("拦截", pal.danger),
-        A::Modify => ("改写", pal.link),
-        A::Redirect => ("重定向", pal.warning),
+        A::Block => (tr(lang, "拦截", "Blocked"), pal.danger),
+        A::Modify => (tr(lang, "改写", "Modified"), pal.link),
+        A::Redirect => (tr(lang, "重定向", "Redirected"), pal.warning),
     }
 }
 
@@ -64,14 +70,17 @@ pub(crate) fn action_label(
 pub fn show(ui: &mut egui::Ui, view: &AppView, page: &mut LogsPage, ops: &mut Vec<Action>) {
     let pal = crate::theme::palette_of(ui);
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("运行日志").color(crate::theme::palette_of(ui).muted));
         ui.label(
-            egui::RichText::new(format!("最近 {} 行", view.log_lines.len()))
+            egui::RichText::new(tr(view.lang, "运行日志", "Runtime log"))
+                .color(crate::theme::palette_of(ui).muted),
+        );
+        ui.label(
+            egui::RichText::new(crate::trf!(view.lang, "最近 {} 行", "Last {} lines", view.log_lines.len()))
                 .weak()
                 .small(),
         );
-        if ui.button("清屏").clicked() {
-            page.clear(&view.log_lines);
+        if ui.button(tr(view.lang, "清屏", "Clear")).clicked() {
+            page.clear(&view.log_lines, view.lang);
         }
     });
 
@@ -86,7 +95,12 @@ pub fn show(ui: &mut egui::Ui, view: &AppView, page: &mut LogsPage, ops: &mut Ve
         |ui| {
             let visible = page.visible(&view.log_lines);
             if visible.is_empty() {
-                ui.label(egui::RichText::new("暂无运行日志。").weak());
+                ui.label(egui::RichText::new(tr(
+                    view.lang,
+                    "暂无运行日志。",
+                    "No runtime log entries yet.",
+                ))
+                .weak());
             } else {
                 for line in visible {
                     // 日志行必须换行：`[WARN] filter rule parse failed: ...` 单行常超 450px，
@@ -110,19 +124,22 @@ pub fn show(ui: &mut egui::Ui, view: &AppView, page: &mut LogsPage, ops: &mut Ve
     ui.separator();
 
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("请求日志").color(crate::theme::palette_of(ui).muted));
         ui.label(
-            egui::RichText::new(format!(
-                "最近 {} 条 / 共 {} 条（仅记录命中的请求）",
-                view.requests.len(),
-                view.snap.requests_total
-            ))
+            egui::RichText::new(tr(view.lang, "请求日志", "Request log"))
+                .color(crate::theme::palette_of(ui).muted),
+        );
+        ui.label(
+            egui::RichText::new(crate::trf!(view.lang, "最近 {} 条 / 共 {} 条（仅记录命中的请求）", "Showing {} of {} entries (only matched requests are recorded)", view.requests.len(), view.snap.requests_total))
             .weak()
             .small(),
         );
-        if ui.button("清空请求日志").clicked() {
+        if ui.button(tr(view.lang, "清空请求日志", "Clear request log")).clicked() {
             ops.push(Action::ClearRequestLog);
-            page.message = Some(Message::ok("已清空请求日志（统计计数不清零）"));
+            page.message = Some(Message::ok(tr(
+                view.lang,
+                "已清空请求日志（统计计数不清零）",
+                "Request log cleared (statistics counters are kept)",
+            )));
         }
     });
 
@@ -140,8 +157,12 @@ pub fn show(ui: &mut egui::Ui, view: &AppView, page: &mut LogsPage, ops: &mut Ve
         |ui| {
             if view.requests.is_empty() {
                 ui.label(
-                    egui::RichText::new("暂无请求记录。启动代理并浏览网页后，命中规则的请求会出现在这里。")
-                        .weak(),
+                    egui::RichText::new(tr(
+                        view.lang,
+                        "暂无请求记录。启动代理并浏览网页后，命中规则的请求会出现在这里。",
+                        "No requests recorded yet. Start the proxy and browse the web; requests matching a rule will appear here.",
+                    ))
+                    .weak(),
                 );
                 return;
             }
@@ -151,13 +172,20 @@ pub fn show(ui: &mut egui::Ui, view: &AppView, page: &mut LogsPage, ops: &mut Ve
                 .spacing([8.0, 3.0])
                 .striped(true)
                 .show(ui, |ui| {
-                    for header in ["动作", "方法", "网址", "规则", "客户端", "时间"] {
+                    for header in [
+                        tr(view.lang, "动作", "Action"),
+                        tr(view.lang, "方法", "Method"),
+                        tr(view.lang, "网址", "URL"),
+                        tr(view.lang, "规则", "Rules"),
+                        tr(view.lang, "客户端", "Client"),
+                        tr(view.lang, "时间", "Time"),
+                    ] {
                         ui.label(egui::RichText::new(header).color(crate::theme::palette_of(ui).muted).small());
                     }
                     ui.end_row();
 
                     for entry in view.requests.iter().rev() {
-                let (label, color) = action_label(entry.action, &pal);
+                        let (label, color) = action_label(entry.action, &pal, view.lang);
                         ui.label(egui::RichText::new(label).color(color).small());
                         ui.label(egui::RichText::new(&entry.method).monospace().small());
                         let url_short = short_text(&entry.url, 42);
@@ -167,7 +195,7 @@ pub fn show(ui: &mut egui::Ui, view: &AppView, page: &mut LogsPage, ops: &mut Ve
                         let rules_short = short_text(&rules_joined, 28);
                         ui.label(egui::RichText::new(rules_short).monospace().small())
                             .on_hover_text(if rules_joined.is_empty() {
-                                "（无命中规则）".to_string()
+                                tr(view.lang, "（无命中规则）", "(no matching rule)").to_string()
                             } else {
                                 rules_joined.clone()
                             });
@@ -178,7 +206,7 @@ pub fn show(ui: &mut egui::Ui, view: &AppView, page: &mut LogsPage, ops: &mut Ve
                         };
                         ui.label(egui::RichText::new(client).small());
                         ui.label(
-                            egui::RichText::new(format_age_ms(entry.timestamp_ms, now))
+                            egui::RichText::new(format_age_ms(entry.timestamp_ms, now, view.lang))
                                 .weak()
                                 .small(),
                         );
@@ -219,7 +247,7 @@ mod tests {
     fn clear_uses_last_line_as_marker() {
         let all = lines(&["a", "b"]);
         let mut page = LogsPage::new();
-        page.clear(&all);
+        page.clear(&all, Lang::ZhCn);
         assert_eq!(page.log_marker.as_deref(), Some("b"));
         assert!(page.visible(&all).is_empty());
         // 清屏后新增一行 → 只显示新增
@@ -230,7 +258,7 @@ mod tests {
     #[test]
     fn clear_on_empty_buffer_is_safe() {
         let mut page = LogsPage::new();
-        page.clear(&[]);
+        page.clear(&[], Lang::ZhCn);
         assert_eq!(page.log_marker, None);
         assert!(page.visible(&[]).is_empty());
     }
@@ -240,9 +268,17 @@ mod tests {
         use zen_core::types::FilterAction as A;
         let pal = crate::theme::Palette::dark();
         for action in [A::Block, A::Modify, A::Redirect] {
-            let (label, _) = action_label(action, &pal);
+        let (label, _) = action_label(action, &pal, Lang::ZhCn);
             assert!(!label.is_empty(), "{action:?}");
         }
-        assert_eq!(action_label(A::Block, &pal).0, "拦截");
+        assert_eq!(action_label(A::Block, &pal, Lang::ZhCn).0, "拦截");
+        assert_eq!(action_label(A::Block, &pal, Lang::EnUs).0, "Blocked");
+        // 动作标签是移植新增文案，官方 162 key 无对应项 ⇒ 非中文语种回退英文（不猜译）
+        assert_eq!(action_label(A::Modify, &pal, Lang::DeDe).0, "Modified");
+        assert_eq!(action_label(A::Redirect, &pal, Lang::JaJp).0, "Redirected");
+        for lang in [Lang::EnUs, Lang::DeDe, Lang::JaJp, Lang::RuRu, Lang::FrFr, Lang::ZhTw] {
+            let (label, _) = action_label(A::Block, &pal, lang);
+            assert!(!label.is_empty(), "{lang:?}");
+        }
     }
 }

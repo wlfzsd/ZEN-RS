@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{filter_type_label, note, Action, AppView, Message};
+use crate::i18n::{tr, Lang};
 use crate::backend::Backend;
 use zen_core::config::{FilterList, FilterListType};
 
@@ -110,14 +111,19 @@ fn type_counts(view: &AppView, kind: &FilterListType) -> (usize, usize) {
 }
 
 /// 校验用户输入的新列表：URL 必填，且只接受 http/https。
-fn validate_new_list(name: &str, url: &str) -> Result<(String, String), String> {
+fn validate_new_list(lang: Lang, name: &str, url: &str) -> Result<(String, String), String> {
     let url = url.trim();
     if url.is_empty() {
-        return Err("URL 不能为空".to_string());
+        return Err(tr(lang, "URL 不能为空", "URL cannot be empty").to_string());
     }
     let lower = url.to_ascii_lowercase();
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
-        return Err("URL 必须以 http:// 或 https:// 开头".to_string());
+        return Err(tr(
+            lang,
+            "URL 必须以 http:// 或 https:// 开头",
+            "URL must start with http:// or https://",
+        )
+        .to_string());
     }
     let name = name.trim();
     let name = if name.is_empty() {
@@ -135,15 +141,32 @@ fn validate_new_list(name: &str, url: &str) -> Result<(String, String), String> 
 /// 不重启代理、端口不变）；`needs_download` 用于新增/导入的新列表——它们首次没有
 /// 磁盘缓存，重载会触发后台下载，下载完成后才真正生效。
 /// 未运行：只写配置，下次启动代理时生效（无需也不能重载）。
-fn apply_list_change(running: bool, needs_download: bool, ops: &mut Vec<Action>) -> &'static str {
+fn apply_list_change(
+    lang: Lang,
+    running: bool,
+    needs_download: bool,
+    ops: &mut Vec<Action>,
+) -> &'static str {
     if !running {
-        return "（代理未运行，下次启动生效）";
+        return tr(
+            lang,
+            "（代理未运行，下次启动生效）",
+            " (proxy not running; takes effect on next start)",
+        );
     }
     ops.push(Action::ReloadRules);
     if needs_download {
-        "，已自动重载（新列表首次需联网下载，下载完成后生效）"
+        tr(
+            lang,
+            "，已自动重载（新列表首次需联网下载，下载完成后生效）",
+            ", reloaded automatically (new lists need an initial download and take effect once downloaded)",
+        )
     } else {
-        "，已自动重载规则（立即生效，无需重启代理）"
+        tr(
+            lang,
+            "，已自动重载规则（立即生效，无需重启代理）",
+            ", rules reloaded automatically (effective immediately; no proxy restart needed)",
+        )
     }
 }
 
@@ -162,14 +185,17 @@ fn transfer_file_path(input: &str) -> PathBuf {
 }
 
 /// 写 JSON 到文件；父目录不存在时先建（只建用户显式给的路径的父目录）。
-fn write_transfer_file(path: &Path, data: &str) -> Result<(), String> {
+fn write_transfer_file(lang: Lang, path: &Path, data: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("创建目录 {} 失败：{e}", parent.display()))?;
+            std::fs::create_dir_all(parent).map_err(|e| {
+                crate::trf!(lang, "创建目录 {} 失败：{}", "Failed to create directory {}: {}", parent.display(), e)
+            })?;
         }
     }
-    std::fs::write(path, data).map_err(|e| format!("写文件 {} 失败：{e}", path.display()))
+    std::fs::write(path, data).map_err(|e| {
+        crate::trf!(lang, "写文件 {} 失败：{}", "Failed to write file {}: {}", path.display(), e)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -469,13 +495,16 @@ fn header(
         let mut selected = page.type_filter.clone();
         egui::ComboBox::from_id_salt("filter_type_select")
             .width(78.0)
-            .selected_text(filter_type_label(&page.type_filter))
+            .selected_text(filter_type_label(view.lang, &page.type_filter))
             .show_ui(ui, |ui| {
                 for kind in all_types() {
                     let (enabled, total) = type_counts(view, &kind);
                     // 菜单项文案＝类型名 + (enabled/total)（原版 `index.tsx:52-60` 的
                     // `.filter-lists__select-count`）
-                    let label = format!("{}（{enabled}/{total}）", filter_type_label(&kind));
+                    let label = format!(
+                        "{}（{enabled}/{total}）",
+                        filter_type_label(view.lang, &kind)
+                    );
                     ui.selectable_value(&mut selected, kind.clone(), label);
                 }
             });
@@ -487,17 +516,28 @@ fn header(
 
         // 原版只在「数字健康」类型显示「这是什么」（`index.tsx:101-110`）
         if page.type_filter == FilterListType::DigitalWellbeing
-            && icon_button(ui, Icon::Help, "这是什么", 0.0).clicked()
+            && icon_button(ui, Icon::Help, tr(view.lang, "这是什么", "What is this?"), 0.0).clicked()
         {
             ops.push(Action::OpenLink(NO_DOOMSCROLL_URL.to_string()));
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             // 2026-12-11 对齐原版: 02-filters.png（原「更新全部列表」改名并右对齐到下拉右侧）
-            if icon_button(ui, Icon::Refresh, "立即更新订阅", 0.0).clicked() {
+            if icon_button(
+                ui,
+                Icon::Refresh,
+                tr(view.lang, "立即更新订阅", "Refresh subscriptions now"),
+                0.0,
+            )
+            .clicked()
+            {
                 // 原版走 `ForceRefreshFilterLists()`（忽略 TTL 强制重下 + 运行中重启代理应用新规则）。
                 // 本移植后端没有 force-refresh 公开入口，这里退化为「重新解析 + 重载规则」。
-                page.message = Some(Message::ok("已请求重新载入订阅…"));
+                page.message = Some(Message::ok(tr(
+                    view.lang,
+                    "已请求重新载入订阅…",
+                    "Reloading subscriptions…",
+                )));
                 ops.push(Action::ReloadRules);
             }
             // 原版「更多」（导入/导出）只在自定义类型显示（`index.tsx:112-123`）
@@ -516,36 +556,44 @@ fn more_menu(
     ops: &mut Vec<Action>,
     backend: &Arc<dyn Backend>,
 ) {
-    ui.menu_button("更多", |ui| {
+    ui.menu_button(tr(view.lang, "更多", "More"), |ui| {
         let running = view.running();
         if ui
-            .button("导出")
-            .on_hover_text("把自定义列表写成 JSON（对应 Go 的“导出自定义过滤器列表”）")
+            .button(tr(view.lang, "导出", "Export"))
+            .on_hover_text(tr(
+                view.lang,
+                "把自定义列表写成 JSON（对应 Go 的“导出自定义过滤器列表”）",
+                "Write custom lists to JSON (same as the Go \"Export custom filter lists\")",
+            ))
             .clicked()
         {
             match backend.config().export_custom_filter_lists() {
                 Ok(json) => {
                     let path = transfer_file_path("");
-                    match write_transfer_file(&path, &json) {
+                    match write_transfer_file(view.lang, &path, &json) {
                         Ok(()) => {
                             zen_core::zlog_info!("过滤器列表已导出到 {}", path.display());
-                            page.message = Some(Message::ok(format!(
-                                "已导出到 {}（{} 字节）",
-                                path.display(),
-                                json.len()
-                            )));
+                            page.message = Some(Message::ok(crate::trf!(view.lang, "已导出到 {}（{} 字节）", "Exported to {} ({} bytes)", path.display(), json.len())));
                         }
-                        Err(e) => page.message = Some(Message::err(format!("导出失败：{e}"))),
+                        Err(e) => {
+                            page.message = Some(Message::err(crate::trf!(view.lang, "导出失败：{}", "Export failed: {}", e)))
+                        }
                     }
                 }
-                Err(e) => page.message = Some(Message::err(format!("导出失败：{e}"))),
+                Err(e) => {
+                    page.message = Some(Message::err(crate::trf!(view.lang, "导出失败：{}", "Export failed: {}", e)))
+                }
             }
             ui.close();
         }
         if ui
-            .add_enabled(!running, egui::Button::new("导入"))
-            .on_hover_text("从 JSON 文件追加自定义列表；重复 URL 自动跳过")
-            .on_disabled_hover_text("请停止代理以修改此设置")
+            .add_enabled(!running, egui::Button::new(tr(view.lang, "导入", "Import")))
+            .on_hover_text(tr(
+                view.lang,
+                "从 JSON 文件追加自定义列表；重复 URL 自动跳过",
+                "Append custom lists from a JSON file; duplicate URLs are skipped automatically",
+            ))
+            .on_disabled_hover_text(tr(view.lang, "请停止代理以修改此设置", "Stop the proxy to change this setting"))
             .clicked()
         {
             let path = transfer_file_path("");
@@ -559,28 +607,37 @@ fn more_menu(
                         );
                         // 导入的是新列表：运行中重载后还需要后台下载，下载完才生效。
                         let tail = if added == 0 {
-                            "重复 URL 已跳过，没有新增列表".to_string()
+                            tr(
+                                view.lang,
+                                "重复 URL 已跳过，没有新增列表",
+                                "Duplicate URLs were skipped; no new lists were added",
+                            )
+                            .to_string()
                         } else if view.running() {
                             ops.push(Action::ReloadRules);
-                            "重复 URL 已跳过；已自动重载，新列表首次需联网下载，下载完成后生效"
-                                .to_string()
+                            tr(
+                                view.lang,
+                                "重复 URL 已跳过；已自动重载，新列表首次需联网下载，下载完成后生效",
+                                "Duplicate URLs were skipped; reloaded automatically. New lists need an initial download and take effect once downloaded",
+                            )
+                            .to_string()
                         } else {
-                            "重复 URL 已跳过；代理未运行，下次启动生效".to_string()
+                            tr(
+                                view.lang,
+                                "重复 URL 已跳过；代理未运行，下次启动生效",
+                                "Duplicate URLs were skipped; the proxy is not running, so changes take effect on next start",
+                            )
+                            .to_string()
                         };
-                        page.message = Some(Message::ok(format!(
-                            "已从 {} 导入 {} 条（{tail}）",
-                            path.display(),
-                            added
-                        )));
+                        page.message = Some(Message::ok(crate::trf!(view.lang, "已从 {} 导入 {} 条（{}）", "Imported from {}: {} lists added ({})", path.display(), added, tail)));
                         ops.push(Action::Refresh);
                     }
-                    Err(e) => page.message = Some(Message::err(format!("导入失败：{e}"))),
+                    Err(e) => {
+                        page.message = Some(Message::err(crate::trf!(view.lang, "导入失败：{}", "Import failed: {}", e)))
+                    }
                 },
                 Err(e) => {
-                    page.message = Some(Message::err(format!(
-                        "读取 {} 失败：{e}",
-                        path.display()
-                    )))
+                    page.message = Some(Message::err(crate::trf!(view.lang, "读取 {} 失败：{}", "Failed to read {}: {}", path.display(), e)))
                 }
             }
             ui.close();
@@ -629,24 +686,26 @@ fn list_item(
                     if ui
                         .add_enabled_ui(!running, |ui| super::switch(ui, &mut on))
                         .inner
-                        .on_hover_text("启用/禁用该列表")
-                        .on_disabled_hover_text("请停止代理以修改此设置")
+                        .on_hover_text(tr(view.lang, "启用/禁用该列表", "Enable/disable this list"))
+                        .on_disabled_hover_text(tr(view.lang, "请停止代理以修改此设置", "Stop the proxy to change this setting"))
                         .clicked()
                     {
                         match backend.config().toggle_filter_list(&list.url, on) {
                             Ok(()) => {
-                                let suffix = apply_list_change(view.running(), false, ops);
-                                page.message = Some(Message::ok(format!(
-                                    "已{}：{}{}",
-                                    if on { "启用" } else { "禁用" },
-                                    list.name,
-                                    suffix
-                                )));
+                                let suffix = apply_list_change(view.lang, view.running(), false, ops);
+                                page.message = Some(Message::ok(crate::trf!(view.lang, "已{}：{}{}", "{}: {}{}", tr(
+                                        view.lang,
+                        if on {
+                            tr(view.lang, "启用", "Enabled")
+                        } else {
+                            tr(view.lang, "禁用", "Disabled")
+                        },
+                                        if on { "Enabled" } else { "Disabled" }
+                                    ), list.name, suffix)));
                                 ops.push(Action::Refresh);
                             }
                             Err(e) => {
-                                page.message =
-                                    Some(Message::err(format!("切换过滤器失败：{e}")));
+                                page.message = Some(Message::err(crate::trf!(view.lang, "切换过滤器失败：{}", "Failed to toggle filter list: {}", e)));
                             }
                         }
                     }
@@ -667,7 +726,7 @@ fn list_item(
                         bottom: 1,
                     })
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new("受信任").small().color(success));
+                        ui.label(egui::RichText::new(tr(view.lang, "受信任", "Trusted")).small().color(success));
                     });
             }
 
@@ -686,11 +745,15 @@ fn list_item(
             let btn_w = ((ui.available_width() - gap) * 0.5).max(60.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                if icon_button(ui, Icon::Copy, "复制链接", btn_w).clicked() {
+                if icon_button(ui, Icon::Copy, tr(view.lang, "复制链接", "Copy link"), btn_w).clicked() {
                     ui.ctx().copy_text(list.url.clone());
-                    page.message = Some(Message::ok("已复制链接"));
+                    page.message = Some(Message::ok(tr(
+                        view.lang,
+                        "已复制链接",
+                        "Link copied to clipboard",
+                    )));
                 }
-                if icon_button(ui, Icon::Globe, "在浏览器中打开", btn_w).clicked() {
+                if icon_button(ui, Icon::Globe, tr(view.lang, "在浏览器中打开", "Open in browser"), btn_w).clicked() {
                     ops.push(Action::OpenLink(list.url.clone()));
                 }
             });
@@ -722,16 +785,28 @@ fn add_filter_list_section(
     if running {
         let _ = ui.add_enabled(
             false,
-            egui::Button::new("+ 添加过滤列表").min_size(egui::vec2(full, 0.0)),
+            egui::Button::new(tr(view.lang, "+ 添加过滤列表", "+ Add filter list"))
+                .min_size(egui::vec2(full, 0.0)),
         );
         ui.label(
-            egui::RichText::new("请停止代理以修改此设置")
+            egui::RichText::new(tr(
+                view.lang,
+                "请停止代理以修改此设置",
+                "Stop the proxy to change this setting",
+            ))
                 .small()
                 .color(crate::theme::palette_of(ui).muted),
         );
         return;
     }
-    if primary_button(ui, Icon::Plus, "添加过滤列表", full).clicked() {
+    if primary_button(
+        ui,
+        Icon::Plus,
+        tr(view.lang, "添加过滤列表", "Add filter list"),
+        full,
+    )
+    .clicked()
+    {
         page.add_open = !page.add_open;
     }
     if !page.add_open {
@@ -746,23 +821,30 @@ fn add_filter_list_section(
             .desired_width(f32::INFINITY),
     );
     ui.add_space(6.0);
-    ui.label(egui::RichText::new("名称").small());
+    ui.label(egui::RichText::new(tr(view.lang, "名称", "Name")).small());
     ui.add(
         egui::TextEdit::singleline(&mut page.new_name)
-            .hint_text("可留空（默认用 URL）")
+            .hint_text(tr(
+                view.lang,
+                "可留空（默认用 URL）",
+                "Optional (defaults to the URL)",
+            ))
             .desired_width(f32::INFINITY),
     );
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         let mut trusted = page.new_trusted;
-        let _ = super::switch(ui, &mut trusted)
-            .on_hover_text("受信任列表可使用 trusted- 脚本等强能力，恶意来源请勿开启。");
+        let _ = super::switch(ui, &mut trusted).on_hover_text(tr(
+            view.lang,
+            "受信任列表可使用 trusted- 脚本等强能力，恶意来源请勿开启。",
+            "Trusted lists may use powerful features such as trusted- scripts; never enable this for untrusted sources.",
+        ));
         page.new_trusted = trusted;
-        ui.label("受信任");
+        ui.label(tr(view.lang, "受信任", "Trusted"));
     });
     ui.add_space(8.0);
-    if primary_button(ui, Icon::Plus, "添加", full).clicked() {
-        match validate_new_list(&page.new_name, &page.new_url) {
+    if primary_button(ui, Icon::Plus, tr(view.lang, "添加", "Add"), full).clicked() {
+        match validate_new_list(view.lang, &page.new_name, &page.new_url) {
             Ok((name, url)) => {
                 let list = FilterList {
                     name,
@@ -774,14 +856,14 @@ fn add_filter_list_section(
                 };
                 match backend.config().add_filter_list(list) {
                     Ok(()) => {
-                        let suffix = apply_list_change(view.running(), true, ops);
-                        page.message = Some(Message::ok(format!("已添加自定义列表{suffix}")));
+                        let suffix = apply_list_change(view.lang, view.running(), true, ops);
+                        page.message = Some(Message::ok(crate::trf!(view.lang, "已添加自定义列表{}", "Custom filter list added{}", suffix)));
                         page.clear_form();
                         page.add_open = false;
                         ops.push(Action::Refresh);
                     }
                     Err(e) => {
-                        page.message = Some(Message::err(format!("添加失败：{e}")));
+                        page.message = Some(Message::err(crate::trf!(view.lang, "添加失败：{}", "Failed to add list: {}", e)));
                     }
                 }
             }
@@ -808,21 +890,35 @@ mod tests {
 
     #[test]
     fn validate_new_list_rules() {
-        assert!(validate_new_list("", "").is_err());
-        assert!(validate_new_list("名字", "   ").is_err());
-        assert!(validate_new_list("名字", "ftp://x/list.txt").is_err());
-        assert!(validate_new_list("名字", "file:///c:/list.txt").is_err());
+        assert!(validate_new_list(Lang::ZhCn, "", "").is_err());
+        assert!(validate_new_list(Lang::ZhCn, "名字", "   ").is_err());
+        assert!(validate_new_list(Lang::ZhCn, "名字", "ftp://x/list.txt").is_err());
+        assert!(validate_new_list(Lang::ZhCn, "名字", "file:///c:/list.txt").is_err());
 
-        let (name, url) = validate_new_list(" 我的列表 ", " https://example.test/list.txt ").unwrap();
+        let (name, url) =
+            validate_new_list(Lang::ZhCn, " 我的列表 ", " https://example.test/list.txt ").unwrap();
         assert_eq!(name, "我的列表");
         assert_eq!(url, "https://example.test/list.txt");
 
         // 名称留空 → 用 URL 兜底（配置里 name 只是展示字段）
-        let (name, _) = validate_new_list("   ", "http://example.test/a.txt").unwrap();
+        let (name, _) = validate_new_list(Lang::ZhCn, "   ", "http://example.test/a.txt").unwrap();
         assert_eq!(name, "http://example.test/a.txt");
 
         // 大小写不敏感
-        assert!(validate_new_list("x", "HTTPS://example.test/a.txt").is_ok());
+        assert!(validate_new_list(Lang::ZhCn, "x", "HTTPS://example.test/a.txt").is_ok());
+        // 非中文语种：官方词表无该校验句式 ⇒ 回退英文，不夹中文；zh-TW 回退简体中文
+        let en_err = validate_new_list(Lang::EnUs, "", "").unwrap_err();
+        assert_eq!(en_err, "URL cannot be empty");
+        for lang in [Lang::DeDe, Lang::JaJp, Lang::RuRu, Lang::FrFr, Lang::HuHu, Lang::ZhTw] {
+            let err = validate_new_list(lang, "", "").unwrap_err();
+            assert!(!err.is_empty(), "{lang:?}");
+            let has_cjk = err.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+            if lang == Lang::ZhTw {
+                assert!(has_cjk, "zh-TW 应回退简体中文：{err}");
+            } else {
+                assert!(!has_cjk, "{lang:?} 不得夹中文：{err}");
+            }
+        }
     }
 
     /// 下拉项必须覆盖原版 7 个类型且默认「通用」（go-ref `FilterLists/index.tsx:43,52`）。
@@ -832,7 +928,7 @@ mod tests {
         assert_eq!(kinds.len(), 7);
         assert_eq!(kinds[0], FilterListType::General);
         assert_eq!(kinds[6], FilterListType::Custom);
-        assert!(kinds.iter().all(|k| !filter_type_label(k).is_empty()));
+        assert!(kinds.iter().all(|k| !filter_type_label(crate::i18n::Lang::ZhCn, k).is_empty()));
         assert_eq!(FiltersPage::new().type_filter, FilterListType::General);
         assert!(!FiltersPage::new().add_open, "新增表单默认收起");
     }
@@ -841,7 +937,8 @@ mod tests {
     fn add_toggle_remove_through_config_store() {
         let dir = zen_core::test_support::unique_dir("gui-filters");
         let config = std::sync::Arc::new(super::tests::fresh_config(&dir));
-        let (name, url) = validate_new_list("测试列表", "https://example.test/l.txt").unwrap();
+        let (name, url) =
+            validate_new_list(Lang::ZhCn, "测试列表", "https://example.test/l.txt").unwrap();
         config
             .add_filter_list(zen_core::config::FilterList {
                 name,
@@ -903,7 +1000,7 @@ mod tests {
             .unwrap();
         let json = config.export_custom_filter_lists().unwrap();
         let path = dir.join("filter-lists.json");
-        write_transfer_file(&path, &json).unwrap();
+        write_transfer_file(Lang::ZhCn, &path, &json).unwrap();
         let read_back = std::fs::read_to_string(&path).unwrap();
         assert_eq!(read_back, json);
 
@@ -922,19 +1019,30 @@ mod tests {
     #[test]
     fn list_changes_reload_only_while_running() {
         let mut ops: Vec<Action> = Vec::new();
-        let stopped = apply_list_change(false, false, &mut ops);
+        let stopped = apply_list_change(Lang::ZhCn, false, false, &mut ops);
         assert!(ops.is_empty(), "未运行时不应触发重载");
         assert!(stopped.contains("下次启动生效"));
 
-        let running = apply_list_change(true, false, &mut ops);
+        let running = apply_list_change(Lang::ZhCn, true, false, &mut ops);
         assert_eq!(ops, vec![Action::ReloadRules], "运行中应触发一次热重载");
         assert!(running.contains("无需重启代理"));
 
         // 新增/导入的新列表：重载只让它进规则集，正文要等后台下载。
         let mut ops2: Vec<Action> = Vec::new();
-        let download = apply_list_change(true, true, &mut ops2);
+        let download = apply_list_change(Lang::ZhCn, true, true, &mut ops2);
         assert_eq!(ops2, vec![Action::ReloadRules]);
         assert!(download.contains("下载完成后生效"));
+        // 非中文语种：英文兜底（zh-TW 回退简体中文）
+        let mut ops3: Vec<Action> = Vec::new();
+        let en_stopped = apply_list_change(Lang::EnUs, false, true, &mut ops3);
+        assert_eq!(en_stopped, " (proxy not running; takes effect on next start)");
+        assert!(ops3.is_empty());
+        for lang in [Lang::DeDe, Lang::JaJp, Lang::RuRu, Lang::FrFr, Lang::HuHu] {
+            let text = apply_list_change(lang, false, false, &mut ops3);
+            assert!(text.contains("next start"), "{lang:?}: {text}");
+            assert!(!text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "{lang:?}: {text}");
+        }
+        assert!(apply_list_change(Lang::ZhTw, false, false, &mut ops3).contains("下次启动生效"));
     }
 
     /// 导出失败分支：目标路径是目录时 `write_transfer_file` 必须报错，不能静默吞掉。
@@ -942,8 +1050,14 @@ mod tests {
     fn write_transfer_file_reports_error_on_bad_target() {
         let dir = zen_core::test_support::unique_dir("gui-filters-badtarget");
         std::fs::create_dir_all(&dir).unwrap();
-        let err = write_transfer_file(&dir, "{}").expect_err("目录不能当文件写");
+        let err = write_transfer_file(Lang::ZhCn, &dir, "{}").expect_err("目录不能当文件写");
         assert!(!err.trim().is_empty(), "错误信息不能为空：{err}");
+        let en = write_transfer_file(Lang::EnUs, &dir, "{}").expect_err("目录不能当文件写");
+        assert!(!en.trim().is_empty());
+        // 前缀必须是英文；后面的 OS 错误文本（如 Windows 的“拒绝访问。”）由系统按系统语言给出，
+        // 不属于界面翻译层，测试只约束本模块生成的模板部分。
+        assert!(en.starts_with("Failed to write file"), "英文前缀缺失：{en}");
+        assert!(!en.contains("写文件"), "英文模板夹中文：{en}");
     }
 }
 

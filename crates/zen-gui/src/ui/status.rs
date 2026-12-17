@@ -14,7 +14,7 @@
 use super::logs::LogsPage;
 use super::{format_age_ms, format_uptime, note, now_ms, short_text, Action, AppView, Message};
 use crate::backend::ListUpdateState;
-use crate::i18n::{t, Lang};
+use crate::i18n::{t, tr, Lang};
 use zen_core::types::{FilterAction, RequestLogEntry};
 
 /// 系统代理开关旁的说明。退出时 `GuiApp::begin_quit` 会按开关状态自动还原
@@ -368,7 +368,7 @@ fn request_card(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // 右＝时间（muted）；左＝进程名 Tag（muted、超长省略、悬停看全名）。
                     ui.label(
-                        egui::RichText::new(format_age_ms(entry.timestamp_ms, now))
+                        egui::RichText::new(format_age_ms(entry.timestamp_ms, now, lang))
                             .color(pal.muted)
                             .size(10.5),
                     );
@@ -486,10 +486,8 @@ const UNKNOWN_PROCESS_ZH: &str = "未知（可能是系统进程）";
 const UNKNOWN_PROCESS_EN: &str = "Unknown (probably a system process)";
 
 fn unknown_process_label(lang: Lang) -> &'static str {
-    match lang {
-        Lang::ZhCn => UNKNOWN_PROCESS_ZH,
-        Lang::EnUs => UNKNOWN_PROCESS_EN,
-    }
+    // 防御: 官方 v0.31.2 词表没有「未知进程」key，10 语种回退英文而非留中文/空串；zh-TW 回退简体｜依据: 官方 zh-CN 词表 162 key 无该文案（crates/zen-gui/src/i18n.rs 单测逐 key 断言）｜移除: 官方词表或自建词表接入该文案后
+    tr(lang, UNKNOWN_PROCESS_ZH, UNKNOWN_PROCESS_EN)
 }
 
 /// 进程名：`client_name` 为空或占位 `unknown` 时回落到固定文案。
@@ -668,10 +666,15 @@ fn list_update_label(lang: Lang, state: &Option<ListUpdateState>) -> String {
         Some(ListUpdateState::Updating) => {
             t(lang, "列表更新：正在更新…", "List update: updating…").to_string()
         }
-        Some(ListUpdateState::Updated { rules }) => match lang {
-            Lang::ZhCn => format!("列表更新：已更新 {rules} 条规则"),
-            Lang::EnUs => format!("List update: updated {rules} rules"),
-        },
+        Some(ListUpdateState::Updated { rules }) => {
+            // 防御: 官方词表无「列表更新结果」带参句式，10 语种回退英文、zh-TW 回退简体｜依据: 官方 zh-CN 词表 162 key 无该句式（crates/zen-gui/src/i18n.rs 单测逐 key 断言）｜移除: 该句式进入词表后
+            crate::trf!(
+                lang,
+                "列表更新：已更新 {} 条规则",
+                "List update: updated {} rules",
+                rules
+            )
+        }
         Some(ListUpdateState::Failed { .. }) => t(
             lang,
             "列表更新：失败（继续用缓存版）",
@@ -691,46 +694,37 @@ fn sync_label(lang: Lang, state: &crate::backend::SubscriptionSyncState) -> Opti
     }
     let ms = state.last_round_ms;
     Some(if state.running {
-        match lang {
-            Lang::ZhCn => format!(
-                "订阅核对：正在核对 {} 条（后台进行，不影响启动）",
-                state.due
-            ),
-            Lang::EnUs => format!(
-                "Subscription check: checking {} list(s) in background",
-                state.due
-            ),
-        }
+        // 防御: 官方词表无「订阅核对」带参句式，10 语种回退英文、zh-TW 回退简体｜依据: 官方 zh-CN 词表 162 key 无该句式（crates/zen-gui/src/i18n.rs 单测逐 key 断言）｜移除: 该句式进入词表后
+        crate::trf!(
+            lang,
+            "订阅核对：正在核对 {} 条（后台进行，不影响启动）",
+            "Subscription check: checking {} list(s) in background",
+            state.due
+        )
     } else if state.updated > 0 {
-        match lang {
-            Lang::ZhCn => format!(
-                "订阅核对：已更新 {} 条（核对 {} 条，{} ms）",
-                state.updated, state.checked, ms
-            ),
-            Lang::EnUs => format!(
-                "Subscription check: {} updated ({} checked, {} ms)",
-                state.updated, state.checked, ms
-            ),
-        }
+        // 防御: 官方词表无「订阅核对」带参句式，10 语种回退英文、zh-TW 回退简体｜依据: 官方 zh-CN 词表 162 key 无该句式（crates/zen-gui/src/i18n.rs 单测逐 key 断言）｜移除: 该句式进入词表后
+        crate::trf!(
+            lang,
+            "订阅核对：已更新 {} 条（核对 {} 条，{} ms）",
+            "Subscription check: {} updated ({} checked, {} ms)",
+            state.updated, state.checked, ms
+        )
     } else if state.failed > 0 {
-        match lang {
-            Lang::ZhCn => format!(
-                "订阅核对：本轮无变化（失败 {} 条，下轮重试）",
-                state.failed
-            ),
-            Lang::EnUs => format!(
-                "Subscription check: no changes ({} failed, retried next round)",
-                state.failed
-            ),
-        }
+        // 防御: 官方词表无「订阅核对」带参句式，10 语种回退英文、zh-TW 回退简体｜依据: 官方 zh-CN 词表 162 key 无该句式（crates/zen-gui/src/i18n.rs 单测逐 key 断言）｜移除: 该句式进入词表后
+        crate::trf!(
+            lang,
+            "订阅核对：本轮无变化（失败 {} 条，下轮重试）",
+            "Subscription check: no changes ({} failed, retried next round)",
+            state.failed
+        )
     } else {
-        match lang {
-            Lang::ZhCn => format!("订阅核对：本轮无变化（核对 {} 条，{} ms）", state.checked, ms),
-            Lang::EnUs => format!(
-                "Subscription check: no changes ({} checked, {} ms)",
-                state.checked, ms
-            ),
-        }
+        // 防御: 官方词表无「订阅核对」带参句式，10 语种回退英文、zh-TW 回退简体｜依据: 官方 zh-CN 词表 162 key 无该句式（crates/zen-gui/src/i18n.rs 单测逐 key 断言）｜移除: 该句式进入词表后
+        crate::trf!(
+            lang,
+            "订阅核对：本轮无变化（核对 {} 条，{} ms）",
+            "Subscription check: no changes ({} checked, {} ms)",
+            state.checked, ms
+        )
     })
 }
 

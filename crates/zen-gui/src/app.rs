@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use crate::backend::Backend;
-use crate::i18n::{t, Lang};
+use crate::i18n::{t, tr, Lang};
 use crate::instance::WakeWatch;
 use crate::quit::QuitWatch;
 use crate::tray::{Tray, TrayAction};
@@ -232,10 +232,10 @@ impl GuiApp {
         self.last_refresh = Instant::now();
         // BUG-22：列表后台更新完成/失败时主动告知一次（不阻塞界面、不重复刷屏）。
         if let Some((kind, text)) =
-            list_update_toast(&self.last_list_update, &self.view.list_update)
+            list_update_toast(self.view.lang, &self.last_list_update, &self.view.list_update)
         {
             if kind == ToastKind::Error {
-                zen_core::log::write("WARN", &format!("列表更新失败（界面已提示）：{text}"));
+                zen_core::log::write("WARN", &format!("list update failed (shown in UI): {text}"));
             }
             self.toasts.push(kind, text);
         }
@@ -341,7 +341,11 @@ impl GuiApp {
             egui::Panel::top("zen_message_bar").show(ui, |ui| {
                 ui.horizontal(|ui| {
                     crate::ui::note(ui, msg);
-                    if ui.small_button("×").on_hover_text("关闭提示").clicked() {
+                    if ui
+                        .small_button("×")
+                        .on_hover_text(t(self.view.lang, "关闭提示", "Close notification"))
+                        .clicked()
+                    {
                         dismiss = true;
                     }
                 });
@@ -471,12 +475,16 @@ impl GuiApp {
         self.run_ops(ops, &ctx);
         // 通知画在最上层（Area 自带 Order::Foreground），不阻挡底下的操作。
         // 配色跟随用户主题偏好（与 BUG-24 引导窗同一取色口径，不用 egui 当帧解析结果）。
-        self.toasts
-            .show(&ctx, &crate::theme::palette_for(self.theme, ctx.theme()));
+        self.toasts.show(
+            &ctx,
+            &crate::theme::palette_for(self.theme, ctx.theme()),
+            self.view.lang,
+        );
     }
 
     /// 首启引导窗：说明 + 根证书安装入口。
     fn draw_intro(&mut self, ctx: &egui::Context, ops: &mut Vec<Action>) {
+        let lang = self.view.lang;
         // BUG-24：显式用当前主题调色板构造窗口 Frame，不再依赖 egui 默认 Window frame
         // （默认 frame 读 ctx style；改前证据：深色页面下浅底深字的截图，
         //  存于本地测试临时目录，不随仓库分发）。
@@ -487,7 +495,7 @@ impl GuiApp {
         // Go .bp6-dialog-header：浅 #ffffff / 深 #2f343c（blueprint.css:5743/5777）。
         let title_frame = egui::Frame::window(&window_style).fill(pal.window_header);
         let mut open = true;
-        egui::Window::new("欢迎使用 Zen（首次启动）")
+        egui::Window::new(t(lang, "欢迎使用 Zen（首次启动）", "Welcome to Zen (first run)"))
             .collapsible(false)
             .resizable(false)
             .frame(window_frame)
@@ -496,34 +504,64 @@ impl GuiApp {
             .show(ctx, |ui| {
                 // 窗口内容整体套用调色板：文字、按钮、链接都走 Go 值（不继承可能错位的 ctx 样式）。
                 *ui.visuals_mut() = pal.visuals();
-                ui.label("Zen 通过本地代理拦截广告与跟踪器，界面与代理都在这一个进程里。");
+                ui.label(t(
+                    lang,
+                    "Zen 通过本地代理拦截广告与跟踪器，界面与代理都在这一个进程里。",
+                    "Zen blocks ads and trackers through a local proxy; the UI and the proxy run in this same process.",
+                ));
                 ui.add_space(6.0);
-                ui.label("要过滤 HTTPS 站点，需要把 Zen 的本地根证书装进「当前用户」信任库：");
+                ui.label(t(
+                    lang,
+                    "要过滤 HTTPS 站点，需要把 Zen 的本地根证书装进「当前用户」信任库：",
+                    "To filter HTTPS sites, install Zen's local root certificate into the Current User trust store:",
+                ));
                 let ca_line = match &self.settings.ca_store {
-                    CaStoreState::Installed => "● 根证书已安装（证书库实际状态）".to_string(),
-                    CaStoreState::NotInstalled => {
-                        "○ 根证书尚未安装（HTTPS 站点会报证书错误）".to_string()
-                    }
-                    CaStoreState::Error(err) => format!("⚠ 读取证书库状态失败：{err}"),
-                    CaStoreState::Unknown | CaStoreState::Checking => {
-                        "… 正在读取根证书库状态".to_string()
-                    }
+                    CaStoreState::Installed => t(
+                        lang,
+                        "● 根证书已安装（证书库实际状态）",
+                        "● Root certificate installed (actual certificate store state)",
+                    )
+                    .to_string(),
+                    CaStoreState::NotInstalled => t(
+                        lang,
+                        "○ 根证书尚未安装（HTTPS 站点会报证书错误）",
+                        "○ Root certificate not installed (HTTPS sites will show certificate errors)",
+                    )
+                    .to_string(),
+                    CaStoreState::Error(err) => crate::trf!(lang, "⚠ 读取证书库状态失败：{}", "⚠ Failed to read the certificate store: {}", err),
+                    CaStoreState::Unknown | CaStoreState::Checking => t(
+                        lang,
+                        "… 正在读取根证书库状态",
+                        "… Reading the root certificate store",
+                    )
+                    .to_string(),
                 };
                 ui.label(
                     egui::RichText::new(ca_line).small(),
                 );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button("安装根证书并开始").clicked() {
+                    if ui
+                        .button(t(
+                            lang,
+                            "安装根证书并开始",
+                            "Install root certificate and get started",
+                        ))
+                        .clicked()
+                    {
                         ops.push(Action::InstallCa);
                         self.intro = false;
                     }
-                    if ui.button("稍后再说").clicked() {
+                    if ui.button(t(lang, "稍后再说", "Maybe later")).clicked() {
                         self.intro = false;
                     }
                 });
                 ui.label(
-                    egui::RichText::new("随时可在「设置 → 根证书」里安装或卸载。")
+                    egui::RichText::new(t(
+                        lang,
+                        "随时可在「设置 → 根证书」里安装或卸载。",
+                        "You can install or remove it at any time in Settings → Root Certificate.",
+                    ))
                         .weak()
                         .small(),
                 );
@@ -583,7 +621,7 @@ impl GuiApp {
                 painter.text(
                     egui::pos2(rect.right() - 20.0, rect.center().y),
                     egui::Align2::CENTER_CENTER,
-                    "捐赠",
+                    t(self.view.lang, "捐赠", "Donate"),
                     egui::FontId::proportional(13.0),
                     pal.text,
                 );
@@ -599,6 +637,7 @@ impl GuiApp {
 
     /// 消费后台任务消息。
     fn drain(&mut self) {
+        let lang = self.view.lang;
         let mut msgs: Vec<UiMsg> = Vec::new();
         {
             let mut queue = self.queue.lock();
@@ -612,13 +651,16 @@ impl GuiApp {
                     self.message = None;
                     self.toasts.push(
                         ToastKind::Success,
-                        format!("代理已启动：127.0.0.1:{port}"),
+                        crate::trf!(lang, "代理已启动：127.0.0.1:{}", "Proxy started: 127.0.0.1:{}", port),
                     );
                     self.dirty = true;
                 }
                 UiMsg::Stopped => {
                     self.message = None;
-                    self.toasts.push(ToastKind::Success, "代理已停止");
+                    self.toasts.push(
+                        ToastKind::Success,
+                        t(lang, "代理已停止", "Proxy stopped"),
+                    );
                     self.dirty = true;
                 }
                 UiMsg::Reloaded => {
@@ -626,7 +668,11 @@ impl GuiApp {
                     // BUG-22：缓存版已生效，联网更新在后台跑；文案如实反映"已可用 + 正在更新"。
                     self.toasts.push(
                         ToastKind::Success,
-                        "规则已重新载入（缓存版），正在后台更新列表…",
+                        t(
+                            lang,
+                            "规则已重新载入（缓存版），正在后台更新列表…",
+                            "Rules reloaded (cached version); updating lists in the background…",
+                        ),
                     );
                     self.dirty = true;
                 }
@@ -635,7 +681,11 @@ impl GuiApp {
                     self.message = None;
                     self.toasts.push(
                         ToastKind::Success,
-                        if on { "已开启系统代理" } else { "已关闭系统代理" },
+                        if on {
+                            t(lang, "已开启系统代理", "System proxy enabled")
+                        } else {
+                            t(lang, "已关闭系统代理", "System proxy disabled")
+                        },
                     );
                     self.dirty = true;
                 }
@@ -644,9 +694,9 @@ impl GuiApp {
                     self.settings.autostart = on;
                     self.settings.autostart_error = None;
                     self.message = Some(Message::ok(if on {
-                        "已开启开机自启"
+                        t(lang, "已开启开机自启", "Autostart enabled")
                     } else {
-                        "已关闭开机自启"
+                        t(lang, "已关闭开机自启", "Autostart disabled")
                     }));
                 }
                 UiMsg::CaInstalled => {
@@ -656,11 +706,17 @@ impl GuiApp {
                     if let Err(e) = self.backend.config().set_ca_installed(true) {
                         self.toasts.push(
                             ToastKind::Error,
-                            format!("证书已安装，但写入配置失败：{e}"),
+                            crate::trf!(lang, "证书已安装，但写入配置失败：{}", "Certificate installed, but saving the setting failed: {}", e),
                         );
                     } else {
-                        self.toasts
-                            .push(ToastKind::Success, "证书已安装到当前用户根证书存储");
+                        self.toasts.push(
+                            ToastKind::Success,
+                            t(
+                                lang,
+                                "证书已安装到当前用户根证书存储",
+                                "Certificate installed into the current user's root store",
+                            ),
+                        );
                     }
                 }
                 UiMsg::CaUninstalled => {
@@ -669,11 +725,17 @@ impl GuiApp {
                     if let Err(e) = self.backend.config().set_ca_installed(false) {
                         self.toasts.push(
                             ToastKind::Error,
-                            format!("证书已卸载，但写入配置失败：{e}"),
+                            crate::trf!(lang, "证书已卸载，但写入配置失败：{}", "Certificate removed, but saving the setting failed: {}", e),
                         );
                     } else {
-                        self.toasts
-                            .push(ToastKind::Success, "证书已从当前用户根证书存储卸载");
+                            self.toasts.push(
+                                ToastKind::Success,
+                                t(
+                                    lang,
+                                    "证书已从当前用户根证书存储卸载",
+                                    "Certificate removed from the current user's root store",
+                                ),
+                            );
                     }
                 }
                 UiMsg::CaStore(result) => {
@@ -691,13 +753,19 @@ impl GuiApp {
                                 );
                                 self.toasts.push(
                                     ToastKind::Error,
-                                    "未检测到 Zen 根证书：HTTPS 站点会报证书错误。到「设置 → 根证书」安装后再试",
+                                    t(
+                                        lang,
+                                        "未检测到 Zen 根证书：HTTPS 站点会报证书错误。到「设置 → 根证书」安装后再试",
+                                        "Zen root certificate not found: HTTPS sites will show certificate errors. Install it in Settings → Root Certificate and try again.",
+                                    ),
                                 );
                             }
                             CaStoreState::Error(err) => {
                                 zen_core::zlog_warn!("启动检查：读取根证书库失败：{err}");
-                                self.toasts
-                                    .push(ToastKind::Error, format!("读取根证书库失败：{err}"));
+                                self.toasts.push(
+                                    ToastKind::Error,
+                                    crate::trf!(lang, "读取根证书库失败：{}", "Failed to read the root certificate store: {}", err),
+                                );
                             }
                             _ => {}
                         }
@@ -705,7 +773,7 @@ impl GuiApp {
                 }
                 UiMsg::UpdateChecked(check) => {
                     // 更新检查结果同时留在设置页（下帧仍可见）与 toast。
-                    let text = check.status_text();
+                    let text = crate::ui::update_status_text(lang, &check);
                     let kind = if check.error.is_some() {
                         ToastKind::Error
                     } else {
@@ -717,11 +785,11 @@ impl GuiApp {
                 }
                 UiMsg::Error { op, msg } => {
                     // 失败必须显示，不静默
-                    let text = format!("{op}失败：{msg}");
-                    if op == "设置开机自启" {
+                    let text = crate::trf!(lang, "{}失败：{}", "{} failed: {}", op_label(lang, op), msg);
+                    if op == "autostart" {
                         // 设置页自己的错误仍用顶部条（同时把复选框退回注册表真实值）。
                         self.message = Some(Message::err(text));
-                        self.settings.refresh_autostart();
+                        self.settings.refresh_autostart(lang);
                     } else {
                         // 其余关键事件走非阻塞 toast（右下角），不挡操作。
                         self.message = None;
@@ -733,6 +801,7 @@ impl GuiApp {
     }
 
     fn run_ops(&mut self, ops: Vec<Action>, ctx: &egui::Context) {
+        let lang = self.view.lang;
         for op in ops {
             match op {
                 Action::Start => self.spawn_start(ctx),
@@ -740,18 +809,18 @@ impl GuiApp {
                 Action::ReloadRules => self.spawn_reload(ctx),
                 Action::SetSystemProxy(on) => self.spawn_system_proxy(ctx, on),
                 Action::SetAutostart(on) => {
-                    self.spawn_blocking_op(ctx, "设置开机自启", move || {
+                    self.spawn_blocking_op(ctx, "autostart", move || {
                         crate::sysints::set_autostart(on).map(|()| UiMsg::Autostart(on))
                     })
                 }
                 Action::InstallCa => {
                     let backend = self.backend.clone();
-                    self.spawn_blocking_op(ctx, "安装证书", move || {
+                    self.spawn_blocking_op(ctx, "install-ca", move || {
                         let pem = backend.ca_pem()?;
                         crate::sysints::install_ca(&pem).map(|()| UiMsg::CaInstalled)
                     })
                 }
-                Action::UninstallCa => self.spawn_blocking_op(ctx, "卸载证书", move || {
+                Action::UninstallCa => self.spawn_blocking_op(ctx, "uninstall-ca", move || {
                     crate::sysints::uninstall_ca().map(|()| UiMsg::CaUninstalled)
                 }),
                 Action::RefreshCaStore => self.request_ca_store_refresh(ctx),
@@ -767,7 +836,7 @@ impl GuiApp {
                         let msg = match backend.check_for_update().await {
                             Ok(check) => UiMsg::UpdateChecked(check),
                             Err(e) => UiMsg::Error {
-                                op: "检查更新",
+                                op: "check-update",
                                 msg: format!("{e}"),
                             },
                         };
@@ -781,38 +850,50 @@ impl GuiApp {
                 Action::OpenUrl(url) => self.open_url(url),
                 Action::SetLang(lang) => match self.backend.config().set_locale(lang.locale().to_string()) {
                     Ok(()) => {
-                        self.message = Some(Message::ok(format!("界面语言已切换：{}", lang.display_name())));
+                        // 提示文案用官方 settings.language.label 词条（12 语种均译）拼语言自称，
+                        // 避免切到新语种后状态栏仍固定中文。
+                        // 防御: 官方词表若缺语言名 key，只显示语言自称而不是空串/旧中文｜依据: 官方 v0.31.2 该 key 12 语种齐备（crates/zen-gui/src/i18n.rs 单测断言）｜移除: 官方词表校验改在编译期后
+                        let switched = match crate::i18n::tr_key(lang, "settings.language.label") {
+                            Some(label) => format!("{label}: {}", lang.display_name()),
+                            None => lang.display_name().to_string(),
+                        };
+                        self.message = Some(Message::ok(switched));
                         self.dirty = true;
                     }
                     Err(e) => {
-                        self.message = Some(Message::err(format!("保存语言设置失败：{e}")));
+                        self.message = Some(Message::err(crate::trf!(lang, "保存语言设置失败：{}", "Failed to save the language setting: {}", e)));
                     }
                 },
                 Action::SetTheme(theme) => match self.backend.config().set_ui_theme(theme) {
                     Ok(()) => {
                         self.theme = theme;
                         let name = match theme {
-                            UiTheme::Auto => "跟随系统",
-                            UiTheme::Light => "浅色",
-                            UiTheme::Dark => "深色",
+                            UiTheme::Auto => t(lang, "跟随系统", "System"),
+                            UiTheme::Light => t(lang, "浅色", "Light"),
+                            UiTheme::Dark => t(lang, "深色", "Dark"),
                         };
-                        self.message =
-                            Some(Message::ok(format!("界面主题已切换：{name}（已保存到配置 ui.theme）")));
+                        self.message = Some(Message::ok(crate::trf!(lang, "界面主题已切换：{}（已保存到配置 ui.theme）", "Interface theme switched to {} (saved to ui.theme)", name)));
                         self.dirty = true;
                         ctx.request_repaint();
                     }
                     Err(e) => {
-                        self.message = Some(Message::err(format!("保存主题设置失败：{e}")));
+                        self.message = Some(Message::err(crate::trf!(lang, "保存主题设置失败：{}", "Failed to save the theme setting: {}", e)));
                     }
                 },
                 Action::OpenLink(url) => match crate::open_url::open_url(&url) {
-                    Ok(()) => self
-                        .toasts
-                        .push(ToastKind::Success, format!("已在浏览器打开：{url}")),
+                    Ok(()) => self.toasts.push(
+                        ToastKind::Success,
+                        crate::trf!(lang, "已在浏览器打开：{}", "Opened in browser: {}", url),
+                    ),
                     Err(err) => {
-                        zen_core::log::write("WARN", &format!("打开链接失败（{url}）：{err}"));
-                        self.toasts
-                            .push(ToastKind::Error, format!("打开链接失败：{err}"));
+                        zen_core::log::write(
+                            "WARN",
+                            &format!("failed to open link ({url}): {err}"),
+                        );
+                        self.toasts.push(
+                            ToastKind::Error,
+                            crate::trf!(lang, "打开链接失败：{}", "Failed to open link: {}", err),
+                        );
                     }
                 },
                 Action::Refresh => self.dirty = true,
@@ -837,7 +918,7 @@ impl GuiApp {
             let msg = match backend.check_for_update().await {
                 Ok(check) => UiMsg::UpdateChecked(check),
                 Err(e) => UiMsg::Error {
-                    op: "启动检查更新",
+                    op: "startup-check-update",
                     msg: format!("{e}"),
                 },
             };
@@ -848,14 +929,24 @@ impl GuiApp {
     /// 用系统默认浏览器打开 URL；失败落日志 + 红色 toast（禁止静默）。
     fn open_url(&mut self, url: &'static str) {
         match crate::open_url::open_url(url) {
-            Ok(()) => self
-                .toasts
-                .push(ToastKind::Success, "已在浏览器打开更新日志 / 发布页"),
+            Ok(()) => self.toasts.push(
+                ToastKind::Success,
+                t(
+                    self.view.lang,
+                    "已在浏览器打开更新日志 / 发布页",
+                    "Opened the changelog / release page in your browser",
+                ),
+            ),
             Err(err) => {
-                zen_core::log::write("WARN", &format!("打开更新日志失败（{url}）：{err}"));
-                eprintln!("[警告] 打开更新日志失败（{url}）：{err}");
-                self.toasts
-                    .push(ToastKind::Error, format!("打开更新日志失败：{err}"));
+                zen_core::log::write(
+                    "WARN",
+                    &format!("failed to open changelog ({url}): {err}"),
+                );
+                eprintln!("[warn] failed to open changelog ({url}): {err}");
+                self.toasts.push(
+                    ToastKind::Error,
+                    crate::trf!(self.view.lang, "打开更新日志失败：{}", "Failed to open the changelog: {}", err),
+                );
             }
         }
     }
@@ -882,13 +973,13 @@ impl GuiApp {
                             );
                             let _ = backend.stop().await;
                             UiMsg::Error {
-                                op: "设置系统代理",
+                                op: "system-proxy",
                                 msg: format!("{e}"),
                             }
                         }
                     }
                 }
-                Err(e) => UiMsg::Error { op: "启动代理", msg: format!("{e}") },
+                Err(e) => UiMsg::Error { op: "start-proxy", msg: format!("{e}") },
             };
             push_msg(&queue, &ctx, msg);
         });
@@ -910,7 +1001,7 @@ impl GuiApp {
                     }
                     UiMsg::Stopped
                 }
-                Err(e) => UiMsg::Error { op: "停止代理", msg: format!("{e}") },
+                Err(e) => UiMsg::Error { op: "stop-proxy", msg: format!("{e}") },
             };
             push_msg(&queue, &ctx, msg);
         });
@@ -923,7 +1014,7 @@ impl GuiApp {
         self.rt.spawn(async move {
             let msg = match backend.reload_rules().await {
                 Ok(()) => UiMsg::Reloaded,
-                Err(e) => UiMsg::Error { op: "重载规则", msg: format!("{e}") },
+                Err(e) => UiMsg::Error { op: "reload-rules", msg: format!("{e}") },
             };
             push_msg(&queue, &ctx, msg);
         });
@@ -936,7 +1027,7 @@ impl GuiApp {
         self.rt.spawn(async move {
             let msg = match backend.set_system_proxy(enable).await {
                 Ok(()) => UiMsg::SystemProxy(enable),
-                Err(e) => UiMsg::Error { op: "设置系统代理", msg: format!("{e}") },
+                Err(e) => UiMsg::Error { op: "system-proxy", msg: format!("{e}") },
             };
             push_msg(&queue, &ctx, msg);
         });
@@ -990,7 +1081,7 @@ impl GuiApp {
             Err(err) => {
                 // 托盘失败不致命：关窗退回"直接退出"的老行为，主功能不受影响。
                 zen_core::zlog_warn!("托盘图标创建失败（关窗将直接退出）：{err}");
-                eprintln!("[警告] 托盘图标创建失败（关窗将直接退出）：{err}");
+                eprintln!("[warn] failed to create tray icon (closing the window will exit): {err}");
             }
         }
         // 唤醒事件：别的实例启动时用 `notify_existing()` 置位它，这里收到后显示窗口
@@ -1123,7 +1214,11 @@ impl GuiApp {
             TrayAction::Hide => self.hide_to_tray(ctx),
             TrayAction::StartProxy => {
                 if self.backend.stats().is_running() {
-                    self.message = Some(Message::ok("代理已在运行"));
+                    self.message = Some(Message::ok(t(
+                        self.view.lang,
+                        "代理已在运行",
+                        "The proxy is already running",
+                    )));
                 } else {
                     self.spawn_start(ctx);
                 }
@@ -1134,7 +1229,11 @@ impl GuiApp {
                 if self.backend.stats().is_running() {
             self.spawn_stop(ctx, "tray");
                 } else {
-                    self.message = Some(Message::ok("代理当前未运行"));
+                    self.message = Some(Message::ok(t(
+                        self.view.lang,
+                        "代理当前未运行",
+                        "The proxy is not running",
+                    )));
                 }
                 self.dirty = true;
                 ctx.request_repaint();
@@ -1263,6 +1362,7 @@ pub(crate) fn startup_update_check_enabled(policy: zen_core::config::UpdatePolic
 /// 抽成纯函数：GUI 离屏测试用 MockBackend（不联网、无状态），造不出"更新完成"，
 /// 但"状态迁移 → 提示"的映射必须可验证，不能只靠真实网络跑一遍。
 fn list_update_toast(
+    lang: Lang,
     prev: &Option<crate::backend::ListUpdateState>,
     cur: &Option<crate::backend::ListUpdateState>,
 ) -> Option<(ToastKind, String)> {
@@ -1273,7 +1373,7 @@ fn list_update_toast(
     match cur {
         Some(ListUpdateState::Updated { rules }) => Some((
             ToastKind::Success,
-            format!("列表更新完成，已更新 {rules} 条规则"),
+            crate::trf!(lang, "列表更新完成，已更新 {} 条规则", "List update complete: {} rules updated", rules),
         )),
         // 后台（启动/周期）失败不弹：缓存版照常生效，每次启动都报错是噪音。
         // `toast=false` 时状态页那一行仍会显示失败原因。
@@ -1283,7 +1383,7 @@ fn list_update_toast(
         }
         Some(ListUpdateState::Failed { message, toast: true }) => Some((
             ToastKind::Error,
-            format!("列表更新失败（继续使用缓存版）：{message}"),
+            crate::trf!(lang, "列表更新失败（继续使用缓存版）：{}", "List update failed (cached rules kept): {}", message),
         )),
         // Updating / 回到空闲：不弹（进度由状态页一行展示，避免每次重载都刷 toast）。
         _ => None,
@@ -1293,6 +1393,23 @@ fn list_update_toast(
 fn push_msg(queue: &Arc<Mutex<VecDeque<UiMsg>>>, ctx: &egui::Context, msg: UiMsg) {
     queue.lock().push_back(msg);
     ctx.request_repaint();
+}
+
+/// 后台操作内部键（ASCII，便于日志/测试稳定匹配）→ 当前语言可读名。
+fn op_label(lang: Lang, op: &'static str) -> &'static str {
+    match op {
+        "autostart" => t(lang, "设置开机自启", "Set autostart"),
+        "install-ca" => t(lang, "安装证书", "Install certificate"),
+        "uninstall-ca" => t(lang, "卸载证书", "Uninstall certificate"),
+        "check-update" => t(lang, "检查更新", "Check for updates"),
+        "startup-check-update" => t(lang, "启动检查更新", "Startup update check"),
+        "system-proxy" => t(lang, "设置系统代理", "Set system proxy"),
+        "start-proxy" => t(lang, "启动代理", "Start proxy"),
+        "stop-proxy" => t(lang, "停止代理", "Stop proxy"),
+        "reload-rules" => t(lang, "重载规则", "Reload rules"),
+        // 防御: 未知内部键原样显示（非空 ASCII），不 panic、不留空串｜依据: 内部键全集见 app.rs run_ops/spawn_* 调用点｜移除: op 改为枚举后
+        _ => op,
+    }
 }
 
 impl eframe::App for GuiApp {
@@ -1531,6 +1648,30 @@ mod tests {
     }
 
     #[test]
+    fn language_switch_to_new_locales_is_persisted_and_applied() {
+        for lang in Lang::all() {
+            let (mut app, backend, _runtime, ctx) = app_with_backend();
+            app.run_ops(vec![Action::SetLang(lang)], &ctx);
+            assert_eq!(backend.config().locale(), lang.locale());
+            app.dirty = true;
+            run_frame(&ctx, &mut app);
+            assert_eq!(app.view.lang, lang);
+            assert_eq!(
+                Tab::Settings.label(app.view.lang),
+                crate::i18n::tr_key(lang, "app.tabs.settings").unwrap()
+            );
+            if lang != Lang::ZhCn {
+                assert_ne!(Tab::Settings.label(lang), "设置", "{lang:?} 页签应已本地化");
+            }
+            assert_eq!(Lang::from_locale(&backend.config().locale()), lang);
+            // 状态栏提示随目标语言（官方 settings.language.label + 语言自称）
+            let label = crate::i18n::tr_key(lang, "settings.language.label").unwrap();
+            let expected_message = format!("{label}: {}", lang.display_name());
+            assert_eq!(app.message_text(), Some(expected_message.as_str()));
+        }
+    }
+
+    #[test]
     fn list_update_toast_only_on_transition() {
         use crate::backend::ListUpdateState;
         let none: Option<ListUpdateState> = None;
@@ -1545,19 +1686,32 @@ mod tests {
             message: "超时".to_string(),
             toast: false,
         });
-        assert_eq!(list_update_toast(&none, &updating), None, "开始更新不弹 toast");
-        let (kind, text) = list_update_toast(&updating, &updated).expect("完成必须提示");
+        assert_eq!(list_update_toast(Lang::ZhCn, &none, &updating), None, "开始更新不弹 toast");
+        let (kind, text) = list_update_toast(Lang::ZhCn, &updating, &updated).expect("完成必须提示");
         assert_eq!(kind, ToastKind::Success);
         assert!(text.contains("7 条"), "{text}");
-        let (kind, text) = list_update_toast(&updating, &failed).expect("失败必须提示");
+        let (kind, text) = list_update_toast(Lang::ZhCn, &updating, &failed).expect("失败必须提示");
         assert_eq!(kind, ToastKind::Error);
         assert!(text.contains("超时"), "{text}");
         assert_eq!(
-            list_update_toast(&None, &failed_bg),
+            list_update_toast(Lang::ZhCn, &None, &failed_bg),
             None,
             "后台失败不得弹 toast（只进状态页）"
         );
-        assert_eq!(list_update_toast(&updated, &updated), None, "同一状态不重复弹");
+        assert_eq!(list_update_toast(Lang::ZhCn, &updated, &updated), None, "同一状态不重复弹");
+        // 非中文语种：英文提示（zh-TW 回退简体中文）
+        let (_, en_text) = list_update_toast(Lang::EnUs, &updating, &updated).expect("完成必须提示");
+        assert_eq!(en_text, "List update complete: 7 rules updated");
+        // 失败原因文本来自后端（此处用英文输入，验证模板本身不含中文；中文原因属数据不属界面模板）
+        let failed_en = Some(ListUpdateState::Failed {
+            message: "timeout".to_string(),
+            toast: true,
+        });
+        let (_, de_text) = list_update_toast(Lang::DeDe, &updating, &failed_en).expect("失败必须提示");
+        assert!(de_text.contains("List update failed") && de_text.contains("timeout"), "{de_text}");
+        assert!(!de_text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "{de_text}");
+        let (_, tw_text) = list_update_toast(Lang::ZhTw, &updating, &updated).expect("完成必须提示");
+        assert!(tw_text.contains("列表更新完成"), "{tw_text}");
     }
 
     #[test]
