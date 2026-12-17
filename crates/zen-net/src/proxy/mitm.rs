@@ -451,6 +451,8 @@ pub(crate) async fn start(
             Some(Arc::new(server::InterimQueue::new()))
         };
         let interim_for_service = interim_sink.clone();
+        // 2026-12-16 用户令（m00900）：h1 连接是否已处理过请求（仅 h1 首请求可被断连；h2 恒 true）。
+        let first_request = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let service = service_fn(move |request: Request<Incoming>| {
             let ctx = ctx.clone();
             let host = host.clone();
@@ -462,6 +464,14 @@ pub(crate) async fn start(
             let interim = interim_for_service.clone();
             // 请求详情面板的客户端进程信息：连接建立时已反查，这里只随每次内层请求透传。
             let client = client.clone();
+            // 2026-12-16 用户令（m00001/m00900）：仅不透明 HEAD 探测走传输层断开；
+            // h1 只允许本连接首请求（复用连接上断连会触发浏览器自动重发），h2 的流重置不触发重发。
+            let is_opaque_head = server::is_opaque_head_probe(request.method(), request.headers());
+            let is_first_on_conn = if alpn.as_deref() == Some(b"h2") {
+                true
+            } else {
+                first_request.swap(false, std::sync::atomic::Ordering::Relaxed)
+            };
             async move {
                 let mut request = request;
                 if alpn.as_deref() == Some(b"h2") {
@@ -512,27 +522,24 @@ pub(crate) async fn start(
                 } else {
                     (None, None)
                 };
-                // 与 server.rs 一致：handle_mitm_request 不返回错误，用 Infallible 规避
-                // `Box<dyn Error>` 在 hyper `Into<Box<dyn Error + Send + Sync>>` 上的
-                // 生命周期推断问题。
-                Ok::<Response<RespBody>, std::convert::Infallible>(
-                    server::alpn_reuse::with_preconnected(
-                        preconnected,
-                        server::tls_mimic::with_spec(
-                            spec,
-                            server::h2_egress::with_prefs(
-                                prefs,
-                                server::h2_style::with_style(style, async move {
-                                    server::handle_mitm_request(
-                                        ctx, request, &host, port, client, raw_head,
-                                    )
-                                    .await
-                                }),
-                            ),
+                let response = server::alpn_reuse::with_preconnected(
+                    preconnected,
+                    server::tls_mimic::with_spec(
+                        spec,
+                        server::h2_egress::with_prefs(
+                            prefs,
+                            server::h2_style::with_style(style, async move {
+                                server::handle_mitm_request(
+                                    ctx, request, &host, port, client, raw_head,
+                                )
+                                .await
+                            }),
                         ),
-                    )
-                    .await,
+                    ),
                 )
+                .await;
+                // 与 serve_client 一致：被拦的不透明 HEAD 探测在传输层断开（h2 只 reset 该流）。
+                server::maybe_abort_blocked_head(is_opaque_head, is_first_on_conn, response)
             }
         });
 

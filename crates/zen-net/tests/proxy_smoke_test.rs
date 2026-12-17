@@ -54,6 +54,43 @@ async fn spawn_origin(body: &'static str) -> u16 {
     port
 }
 
+/// 启动一个保持连接的最小 HTTP/1.1 源站（同一连接可连续处理多个请求；供“复用连接”用例）。
+async fn spawn_keepalive_origin(body: &'static str) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("绑定源站失败");
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let accept = listener.accept().await;
+            let Ok((mut stream, _)) = accept else { break };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    let mut head = Vec::new();
+                    loop {
+                        let n = match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        head.extend_from_slice(&buf[..n]);
+                        if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nX-Origin: keepalive\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    if stream.write_all(response.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
 /// 读一个完整 HTTP/1.1 响应（头 + Content-Length 指定的正文）。
 async fn read_http_response(stream: &mut TcpStream) -> (u16, Vec<(String, String)>, Vec<u8>) {
     let mut head = Vec::new();
@@ -217,4 +254,142 @@ async fn plain_http_proxy_forwards_and_filters() {
         TcpListener::bind(("127.0.0.1", proxy_port)).await.is_ok(),
         "代理关闭后应释放监听端口"
     );
+}
+
+/// 2026-12-16 用户令（m00001）：被拦 HEAD 在传输层断开（无 HTTP 响应），同路径 GET 仍 204。
+#[tokio::test]
+async fn blocked_head_is_aborted_plain_http() {
+    let origin_port = spawn_origin("hello-from-origin").await;
+    let filter = std::sync::Arc::new(RecordingFilter {
+        blocked_path: "/blocked",
+        seen: Mutex::new(Vec::new()),
+    });
+    let stats = std::sync::Arc::new(Stats::new());
+    let proxy = ProxyHandle::start(ProxyOptions {
+        port: 0,
+        ignored_hosts: Vec::new(),
+        ca: None,
+        upstream: None,
+        timeouts: Default::default(),
+        filter: filter.clone(),
+        stats: stats.clone(),
+        app_routing: None,
+    })
+    .await
+    .expect("代理启动失败");
+    let proxy_port = proxy.port();
+
+    // 被拦的不透明 HEAD（fetch(HEAD, no-cors) 探测）：服务层直接断开，不写任何 HTTP 响应
+    // （浏览器的 fetch 因此 reject）。
+    let mut client = TcpStream::connect(("127.0.0.1", proxy_port))
+        .await
+        .expect("连接代理失败");
+    let request = format!(
+        "HEAD http://127.0.0.1:{origin_port}/blocked HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: empty\r\nConnection: close\r\n\r\n"
+    );
+    client
+        .write_all(request.as_bytes())
+        .await
+        .expect("写代理请求失败");
+    let mut buf = [0u8; 64];
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client.read(&mut buf),
+    )
+    .await
+    .expect("被拦 HEAD 未在 5s 内断开");
+    match outcome {
+        Ok(0) => {}
+        Ok(n) => panic!(
+            "被拦 HEAD 不应收到任何 HTTP 响应字节，实际 {:?}",
+            String::from_utf8_lossy(&buf[..n])
+        ),
+        // 防御: 服务层断连在 Windows 上可能表现为连接重置（Err）而非 EOF，按“未收到 HTTP 响应”处理｜依据: zen-plus-rs/crates/zen-net/src/proxy/server.rs:4647 的 HEAD 断连语义与两站 fetch reject 判定｜移除: 若实测统一读到 Ok(0) 且连接重置不再出现后删
+        Err(_) => {}
+    }
+
+    // 同路径 GET 仍返回 204 空体（广告脚本/普通请求语义不变）。
+    let mut client = TcpStream::connect(("127.0.0.1", proxy_port))
+        .await
+        .expect("连接代理失败");
+    let request = format!(
+        "GET http://127.0.0.1:{origin_port}/blocked HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nConnection: close\r\n\r\n"
+    );
+    client
+        .write_all(request.as_bytes())
+        .await
+        .expect("写代理请求失败");
+    let (status, _headers, body) = read_http_response(&mut client).await;
+    assert_eq!(status, 204, "被拦 GET 仍是 204");
+    assert!(body.is_empty(), "204 不应有正文，实际 {body:?}");
+
+    proxy.shutdown().await;
+}
+
+/// 2026-12-16 用户令（m00900）：只有“本连接首请求 + 不透明 no-cors HEAD + 过滤器 204”才断连；
+/// 非浏览器 HEAD、CORS HEAD、复用连接上的后续 HEAD 都保持 204，避免触发浏览器/脚本重试。
+#[tokio::test]
+async fn blocked_head_aborts_only_opaque_first_request() {
+    let origin_port = spawn_keepalive_origin("hello-keepalive").await;
+    let filter = std::sync::Arc::new(RecordingFilter {
+        blocked_path: "/blocked",
+        seen: Mutex::new(Vec::new()),
+    });
+    let stats = std::sync::Arc::new(Stats::new());
+    let proxy = ProxyHandle::start(ProxyOptions {
+        port: 0,
+        ignored_hosts: Vec::new(),
+        ca: None,
+        upstream: None,
+        timeouts: Default::default(),
+        filter: filter.clone(),
+        stats: stats.clone(),
+        app_routing: None,
+    })
+    .await
+    .expect("代理启动失败");
+    let proxy_port = proxy.port();
+
+    // 1) 复用连接：先 GET /x（允许），再在同一连接上发不透明 HEAD /blocked → 不是首请求，仍 204。
+    let mut client = TcpStream::connect(("127.0.0.1", proxy_port))
+        .await
+        .expect("连接代理失败");
+    let get_req = format!(
+        "GET http://127.0.0.1:{origin_port}/x HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nConnection: keep-alive\r\n\r\n"
+    );
+    client.write_all(get_req.as_bytes()).await.expect("写 GET 失败");
+    let (status, _, body) = read_http_response(&mut client).await;
+    assert_eq!(status, 200, "首个 GET 应正常转发");
+    assert_eq!(body, b"hello-keepalive");
+    let head_req = format!(
+        "HEAD http://127.0.0.1:{origin_port}/blocked HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: empty\r\nConnection: close\r\n\r\n"
+    );
+    client.write_all(head_req.as_bytes()).await.expect("写复用 HEAD 失败");
+    let (status, _, body) = read_http_response(&mut client).await;
+    assert_eq!(status, 204, "复用连接上的后续被拦 HEAD 应保持 204（不断连）");
+    assert!(body.is_empty());
+
+    // 2) 新连接上的非浏览器 HEAD（无 Sec-Fetch-Mode）→ 204，不按测试站探测处理。
+    let mut client = TcpStream::connect(("127.0.0.1", proxy_port))
+        .await
+        .expect("连接代理失败");
+    let req = format!(
+        "HEAD http://127.0.0.1:{origin_port}/blocked HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nConnection: close\r\n\r\n"
+    );
+    client.write_all(req.as_bytes()).await.expect("写 HEAD 失败");
+    let (status, _, _) = read_http_response(&mut client).await;
+    assert_eq!(status, 204, "无 Sec-Fetch-Mode 的 HEAD 应保持 204");
+
+    // 3) 新连接上的 CORS HEAD（mode=cors）→ 204；只有 no-cors 不透明探测才断连。
+    let mut client = TcpStream::connect(("127.0.0.1", proxy_port))
+        .await
+        .expect("连接代理失败");
+    let req = format!(
+        "HEAD http://127.0.0.1:{origin_port}/blocked HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nSec-Fetch-Mode: cors\r\nSec-Fetch-Dest: empty\r\nConnection: close\r\n\r\n"
+    );
+    client.write_all(req.as_bytes()).await.expect("写 CORS HEAD 失败");
+    let (status, _, _) = read_http_response(&mut client).await;
+    assert_eq!(status, 204, "CORS HEAD 应保持 204");
+
+    proxy.shutdown().await;
 }
