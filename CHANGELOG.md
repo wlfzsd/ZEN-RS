@@ -4,10 +4,57 @@
 
 本文件记录 ZEN-RS 的版本更新。版本号三处一致：`Cargo.toml`（`[workspace.package] version`）↔ git tag `vX.Y.Z` ↔ GitHub Release tag；**每次发布 GitHub 必须同时上传该版本最新成品 exe 与 `SHA256SUMS.txt`**，具体步骤见 [`docs/RELEASE_PROCESS.md`](docs/RELEASE_PROCESS.md)。实测数字与口径详见 [`README.md`](README.md) 与 [`docs/COMPARISON_OFFICIAL.md`](docs/COMPARISON_OFFICIAL.md)。
 
-## v0.4.0 — 未发布（预留，2026-12-17）
+## v0.4.0 — 2026-12-17
 
-- 本分支 `docs/v0.4.0-fixes` **仅做文档修正，不含功能变更、未 bump 版本号**（`Cargo.toml` 仍 0.3.0）；v0.4.0 的最终合并项、版本号与发布说明待 Lead/发布 owner 定稿后填写，**本节内容未定，不构成发布承诺**。
-- 候选 / 待用户裁决项（i18n、selfupdate、`opt/load-20261217`、E1 raw v2/v3、leaf_off、B05、tree-alt/raw-alt、m00900 HEAD-abort 等）逐项见 [`docs/PENDING_DECISIONS.md`](docs/PENDING_DECISIONS.md)；是否合入及默认行为由用户/Lead 裁决，本文不预先宣称已支持。
+相对 **v0.3.0**（`b5e8464`）的更新：i18n 多语言、selfupdate 自更新（检查+下载+校验+暂存）、m00900 HEAD-abort 与文档修复四个分支合入（`release/v0.4.0` → `master`，发布提交 ``v0.4.0` tag 所指提交（`release/v0.4.0` → `master`）`，tag `v0.4.0`）；**不含** E1 raw v2/v3、`opt/load-20261217`、leaf_off、P1-a、B05、tree-alt/raw-alt（均未合入，见 [`docs/PENDING_DECISIONS.md`](docs/PENDING_DECISIONS.md)）；**不改过滤判定**（B05 未合入，33k 语料规则数与判定基线不变）。
+
+### 新增与变更
+
+- **界面多语言 i18n（12 语种全 UI）**（`feat/i18n-full-20261217`：`27eede5` + `5cd3cb3`；`crates/zen-gui/src/i18n.rs` + `crates/zen-gui/src/locales/*.json` 12 份官方 v0.31.2 词表 + 全 UI 接线；`docs/I18N.md` 随分支入仓）：
+  - 语言下拉 12 项（en-US / de-DE / kk-KZ / ru-RU / zh-CN / zh-TW / ja-JP / it-IT / tr-TR / fr-FR / vi-VN / hu-HU，顺序同官方）。
+  - 回退规则：zh-CN 中文；en-US 英文；zh-TW 先官方反查、未命中回退简体中文；其余 10 语种先官方反查、未命中回退英文（不出现中文/空串）。`t`/`ts`/`tr` 统一实现，`trf!` 负责 `{}` 动态模板插值。
+  - 覆盖：UI 生产段裸中文 **191 → 0**（15:10 审计口径：`app.rs` 首屏/向导/toast、`ui/settings.rs`、`ui/filters.rs`、`ui/logs.rs`、`ui/rules.rs`、`ui/status.rs`、`ui/mod.rs`、`ui/toast.rs` 全部接入；旧报告“125 条”为旧脚本把首个 `#[cfg(test)]` 当生产段结尾的少算）。词表 12 份各 162 key、无空值、`{{...}}` 占位符一致（单测逐 key 锁定）。
+  - **残余（如实）**：官方仅 162 key，移植新增文案不在官方词表 → 10 语种显示英文、zh-TW 显示简体（有意兜底，非机器猜译）；`main.rs`/`quit.rs`/`tray.rs`/`fonts.rs`/`sysints.rs`/`open_url.rs`/`backend.rs` 等外围非界面中文 159 条（69 条未接线）不随语言切换，部分后端/系统错误串经 toast 仍可能显示中文；后端 `internal/i18n` 错误页词表未接入；未做真实 GUI 截图/像素级复验（更长外文可能影响控件宽度/换行，现有 6 个离屏渲染测试通过）。
+- **自更新：检查 + 自动下载 + SHA-256 校验 + 暂存**（`cand/selfupdate-v0.4.0-20261217`：`86ef7d6` + `7b5ae26`；`zen-core/src/update.rs`、`zen-net/src/selfupdate.rs`、`zen-net/src/app.rs`、`zen-gui/src/{app.rs,backend.rs,ui/settings.rs}`、`docs/SELFUPDATE.md`）：
+  - 默认源：`update.manifestUrl` 为空（默认、GUI 无入口）时查 `api.github.com/repos/wlfzsd/ZEN-RS/releases/latest`；`manifestUrl` 非空保留旧 manifest 只读路径（不下载）。
+  - 策略语义不变：`Prompt`（默认）只检查并报告有新版、不下载；`Automatic`（设置页「自动下载更新」开）有新版且能取得 SHA-256 凭据时自动下载→校验→写暂存记录；`Disabled` 不检查、不联网。
+  - 完整性：优先 Release asset 元数据 `digest`（`sha256:...`），否则下载同 Release 的 `SHA256SUMS.txt` 解析对应条目；**两者都拿不到 → 拒绝自动下载并显示原因**。流式写 `.part` 边写边算 SHA-256；上限 128 MiB（同时校验资产元数据 size、Content-Length、流式字节数）；超时 600 s；最多 5 次重定向。校验通过 → rename + 写 `staged.json`（`verified=true`）；不符 → 隔离为 `<asset>.sha256-mismatch-<ms>`，不写 `staged.json`，期望/实际摘要与隔离路径写入 `download_error` 与日志。
+  - 暂存位置：应用数据目录 `updates\<version>\`（默认 `%LOCALAPPDATA%\Zen\updates\vX.Y.Z\`；`ZEN_PLUS_DATA_DIR` 可覆盖）；`coalesce_check` 单飞锁 + 60 s 短窗合并（GUI 启动检查与 zen-net 定时检查同时到点只发一轮请求、只下载一次）；设置页切到「开」时 `ensure_update_scheduler()` 并立即查一次。
+  - **不自动安装**：不替换运行中的 exe、不重启、不建计划任务/启动项；GUI 明示「不会自动安装或替换正在运行的 exe（自动替换/重启未实现）」。未做代码签名验证、增量更新、回滚旧版本；暂存不自动清理；`manifestUrl` 自定义源不自动下载。
+  - **默认行为变化（产品确认后合入，如实披露）**：默认策略仍为 `Prompt`，但启动约 10 s 后会在后台 GET GitHub Releases API（旧版 `manifestUrl` 为空时不联网）；离线/被墙/限流会以红色 Error toast 呈现失败原因（不静默）；更新 HTTP **不走系统代理/环境变量/应用上游代理**（代理用户可能无法更新）；重定向允许 https→http 且任意主机（仅暂存不自动安装，SHA 凭据与资产同源时完整性保证被削弱）；无 x64 资产时回退选任意非校验 `.exe`（可能选到 arm64）；预发布版本比较忽略 `-`/`+` 后缀（`0.4.0-rc.1 == 0.4.0`；默认 `/releases/latest` 不受影响）。未对真实 GitHub 资产做端到端下载/安装实测（测试为本地 `TcpListener` mock HTTP，离线可复跑）；真实 GUI 启动 toast/按钮全链路未验证。
+- **被拦不透明 HEAD 探测传输层断开（m00900）**（`cand/head-abort-20261217@7645bb9`：`crates/zen-net/src/proxy/{mitm.rs,server.rs}` + `tests/proxy_smoke_test.rs`，3 文件 +345/−26）：
+  - 触发条件（同时满足）：`method == HEAD` 且 `Sec-Fetch-Mode == "no-cors"`（不透明 HEAD 探测）；h1 为**本连接首请求**、h2 恒 true；上游响应 `204` 且带 `BlockedByFilter`（由 `block_response` 插入）→ 不向客户端写 204 响应头/体，直接在传输层断开（h1 关闭连接；h2 reset 流）。普通 GET/POST 被拦仍为 204；源站 204（非 `BlockedByFilter`）不误伤；仅 h1/明文路径在 `mitm.rs`/`server.rs` 统一判定点处理。
+  - 测试：新增 6 个单测（`head_abort_tests`）+ 2 个集成测试（`blocked_head_is_aborted_plain_http`、`blocked_head_aborts_only_opaque_first_request`）；移植自测 `zen-net --lib` 304/0/2、`proxy_smoke_test` 3、`mitm_alpn_test` 13，EXIT=0；明文 h1 回环 7 场景探针 PASS。
+  - **已知取舍与风险（如实）**：h1 只在连接**首请求**可断——复用连接上的后续不透明 HEAD 仍回 204（在不破坏前序响应/保真前提下无法追溯断开；此取舍已披露）；MITM 与 h2 的阻塞 HEAD 未做运行时探针（按代码路径 + vendored hyper 源码静态论证）；未做真机 Chrome（明文 + HTTPS/MITM，h1 fresh/reused 与 h2）blocked 判定复测；合入时 s4-reqp 独立 S4 仍在进行（结论以 Lead 通报为准）。
+- **文档修复与口径校正**（`docs/v0.4.0-fixes@3455b7f`，5 文件 +221/−25）：修正 v0.3.0 发布事实（发布提交 `b5e8464`、v0.2.0 tag `5685080`/父 `333b6e5`、`b937747` 非发布提交、`RuleTail` 布局表述、README Release 行 `0.2.0→0.3.0`、自更新/语言现状措辞）；`docs/COMPARISON_OFFICIAL.md` 新增「v0.3.0 最新口径 §0」并把 T1/F 内容降级为历史；`docs/ARCHITECTURE.md` 头与 CLI 补 `--autostart`；新增 [`docs/PENDING_DECISIONS.md`](docs/PENDING_DECISIONS.md)（未合入/待裁决台账）；v0.3.0 Release notes 中 E1 表述与 load-opt 提交号（应为 `opt/load-20261217@fbe7a65`）的勘误记入本文件「勘误（v0.3.0 发布后补记）」节（已发布 Release 正文为不可变历史，不改）。
+- **版本**：`Cargo.toml` `[workspace.package] version` 0.3.0 → **0.4.0**；`Cargo.lock` 5 个 `zen-*` 包同步；`--version` → `zen-plus-rs 0.4.0`。发布提交 ``v0.4.0` tag 所指提交（`release/v0.4.0` → `master`）`（tag `v0.4.0`，master/Release 同指向）；发布前 `release/v0.4.0` 合并顺序：`feat/i18n-full-20261217` → `cand/selfupdate-v0.4.0-20261217` → `cand/head-abort-20261217` → `docs/v0.4.0-fixes`（i18n 与 selfupdate 在 `zen-gui/src/{app.rs,ui/settings.rs}` 的 2 处冲突/自动合并已逐处合并：保留 i18n 的 12 语种文案与 `t/trf!` 回退 + selfupdate 的 `has_failure()`/暂存/下载失败状态/后台逻辑；`ui/mod.rs::update_status_text` 的非中文文案补入暂存/下载失败/自动下载状态；未丢失任一边）。
+
+### 验证摘要（本轮合并树，release 配置）
+
+- 合并：4 个分支按序 `merge --no-ff`，仅 2 个文件 2 处内容冲突（`zen-gui/src/app.rs`、`zen-gui/src/ui/settings.rs`）+ `zen-gui/src/ui/mod.rs` 1 处状态文案合并；其余自动合并；`git diff --check`（CRLF 例外）通过。
+- `cargo check --workspace --tests`：EXIT=0（80.8 s，隔离 target `E:\zen-target-release-v0.4.0`）。
+- `cargo check --workspace --tests`：**EXIT=0**（80.8 s，隔离 target `E:\zen-target-release-v0.4.0`）。测试（均 release、同一 target；日志 `final\release_v0.4.0\logs\`）：`-p zen-gui` **133 passed / 0 failed**（2 个 test-result：127+6；178.8 s）；`-p zen-core --lib update` **21 passed / 0 failed**（33.7 s）；`-p zen-net --lib selfupdate` **17 passed / 0 failed**（84.6 s）；`--test update_check_config` **6 passed / 0 failed**（26.0 s）；`-p zen-net --lib` **321 passed / 0 failed / 2 ignored**（8.7 s）；`--test proxy_smoke_test` **3 passed / 0 failed**（28.2 s）；`--test mitm_alpn_test` **13 passed / 0 failed**（33.7 s）；8 个步骤全部 EXIT=0（`ALL_OK=True`；`logs\validation_runner.out.txt`）。**未跑**：`build.ps1 test --workspace` 全量 workspace（约 10 分钟，时间窗不足）、zen-filter real-rules 集成/E2E、33k parity、ABBA/内存——v0.4.0 未改规则引擎/判定，沿用 v0.3.0 口径，不冒充本轮实测。
+- 冒烟：`--version` → `zen-plus-rs 0.4.0`（EXIT 0）；`--help` EXIT 0；未知参数 EXIT 2；见下"升级与回退"与 README 状态表。
+- 未重跑（沿用 v0.3.0 口径与既有报告，不冒充本轮实测）：33k 语料判定对拍、ABBA、内存、真实浏览器整轮、八项验收、soak、87 万规则 24h、真实 GUI 交互/截图。v0.4.0 未合入任何引擎/规则改动，判定基线口径同 v0.3.0（32B 后 235.72 B/规则、full_x 70.19 µs 等仍为 v0.3.0 实测锚点；不含本轮重测）。
+
+### 未合入 / 未做（如实）
+
+- **未合入（待用户裁决/已否决，全部列于 [`docs/PENDING_DECISIONS.md`](docs/PENDING_DECISIONS.md)）**：`opt/load-20261217@fbe7a65`（load −94.36 ms/−10.26%，但 full_x 均值 +2.77%/p99 +6.39% 未过速度门，待用户拍板）；E1 raw v2 `8ed68ce`（live −33.64 MB，仅 default-off 可选、S4 PASS-WITH-RISK，未合入）与 v3 `3fb6324`（post-warm −30.50 MB，G2 FAIL、G4 R1 未修，不默认合入）；leaf_off `f72c479` 与 P1-a step16 `678022e`（请求延迟回退，否决/不推荐）；B05 `20cab6c`（用户未授权）；tree-alt / raw-alt（仅模型研究、无产品原型）；`opt/buildfreeze-v2`、`opt/domain-index-fbprobe`、`opt/arch-e1`、`parity/zenplus-latest` 等已否决/审计分支。E1 v2/v3、load-opt 的收益/代价与报告锚点见 PENDING_DECISIONS §3–§5。
+- **未做**：真实 GUI 截图/像素级复验（i18n 更长文案）；真机 Chrome blocked 判定复测（HEAD-abort）；真实"有更新"Release 的端到端自动下载/升级；`manifestUrl` 旧路径动态 e2e（静态+既有测试）；代码签名/增量更新/回滚；自更新暂存自动清理。
+- v0.2.0/v0.3.0 已列未测项继续有效：87 万规则量级 + 24 h 稳态内存/长稳、HTTPS 解密热态、真实浏览器整轮长测（当前树未复跑）、八项验收对象为 12-13 冻结 exe；32B 延迟为放宽窗 preliminary、app 层 OS 内存差在噪声内、≤220 B/规则未达（235.72 B）。
+
+### 已知限制（v0.4.0 新增/延续）
+
+- **自更新只到暂存**：不自动安装/替换/重启；默认 `Prompt` 启动约 10 s 后联网 GET GitHub（离线/被墙/限流错误 toast）；更新 HTTP 不走系统代理/环境变量/应用上游代理；重定向可降级到 http 任意主机；无 x64 资产时回退任意非校验 exe；预发布版本比较忽略后缀；暂存不自动清理；无代码签名验证。
+- **i18n**：官方 162 key 之外的移植新增文案 10 语种回退英文、zh-TW 回退简体；外围非界面中文 159 条（69 未接线）不随语言切换（CLI/托盘/部分错误串可能中文）；已知观感问题；未做真实窗口/像素复验。
+- **HEAD-abort**：h1 仅连接首请求断，复用连接后续不透明 HEAD 仍 204；MITM/h2 无运行时探针；真机 Chrome 未复测。
+- 沿用 v0.3.0：32B 边界（2 GiB 规则上限、>125 来源 filter spill、1 MiB 级回退仅单测/静态审阅；33k 实测零回退零 spill）；延迟为放宽窗 preliminary；app 层内存差在噪声内（不得宣称省 2.7/6.4 MiB）；其余见 v0.3.0「已知限制」。
+
+### 升级与回退
+
+- 升级：在 [Releases](https://github.com/wlfzsd/ZEN-RS/releases) 下载 `zen-plus-rs-v0.4.0-windows-x64.exe`（用 `SHA256SUMS.txt` 校验）→ 退出正在运行的 ZEN-RS → 用新 exe 替换旧文件（保留旧 exe 备份）→ 启动。**发布时点用户运行中的 v0.3.0 实例（PID 36744，14:07:39 启动）未被触碰/覆盖**；`E:\zen-target\release\zen-plus-rs-v0.3.0.exe` 保持不变。
+- 回退：退出新实例，重新打开保留的旧 exe（v0.3.0 资产在 Releases 保留）；配置 / 数据目录 `%AppData%\Zen`、`%LocalAppData%\Zen` 与旧版兼容；`updates\` 暂存目录可留可删，不影响旧版运行。
+
 
 ## v0.3.0 — 2026-12-17
 
