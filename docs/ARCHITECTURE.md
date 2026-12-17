@@ -1,4 +1,4 @@
-# status=active | date=2026-12-17 | verified_at=2026-12-17 17:20 | depends=Cargo.toml#sha256:582339955eb6f8c2,README.md#sha256:a0b51bfb0f02535c,CHANGELOG.md#sha256:1b0a506a8942ac94 | supersedes= | scope=ZEN-RS v0.3.0 architecture (b5e8464; crates, proxy pipeline, data flow)；v0.4.0 增补：i18n（zen-gui/src/i18n.rs、locales/）、selfupdate（zen-core/src/update.rs、zen-net/src/selfupdate.rs）、HEAD-abort（zen-net/src/proxy/）；v0.4.1 增补：托盘显示修复（zen-gui/src/tray_show.rs、app.rs/tray.rs）与 --debug-instance（zen-gui/src/main.rs）——总览正文未重写
+# status=active | date=2026-12-17 | verified_at=2026-12-17 23:30 | depends=Cargo.toml#sha256:d64f556b4c4e3440,README.md#sha256:7c0f876de9071977,CHANGELOG.md#sha256:a58e32b1871393ed | supersedes= | scope=ZEN-RS v0.3.0 architecture (b5e8464; crates, proxy pipeline, data flow)；v0.4.0 增补：i18n（zen-gui/src/i18n.rs、locales/）、selfupdate（zen-core/src/update.rs、zen-net/src/selfupdate.rs）、HEAD-abort（zen-net/src/proxy/）；v0.4.1 增补：托盘显示修复（zen-gui/src/tray_show.rs、app.rs/tray.rs）与 --debug-instance（zen-gui/src/main.rs）——总览正文未重写
 
 # ZEN-RS 架构说明
 
@@ -6,7 +6,7 @@ ZEN-RS 是 [Zen](https://github.com/irbis-sh/zen-desktop)（Go + Wails + WebView
 系统级代理广告拦截与隐私防护工具。整个应用是**单进程**：代理核心、规则引擎、过滤器同步与
 egui 界面运行在同一个可执行文件里，不依赖 WebView2/Edge，也没有单独的守护进程或浏览器扩展。
 
-本文是工程结构说明；与官方版本的实测对比、数字和口径见 [COMPARISON_OFFICIAL.md](COMPARISON_OFFICIAL.md)。
+本文是工程结构说明；与 zen-desktop 的实测对比、数字和口径见 [COMPARISON_ZENDESKTOP.md](COMPARISON_ZENDESKTOP.md)。
 
 ## 1. 数据流
 
@@ -67,7 +67,7 @@ zen-net：转发上游、改写响应、注入元素隐藏 / 脚本 / CSP，回�
   规则修饰符只读该上下文，不重新解析 URL。
 
 规则语义以官方 Go 实现为参照；对拍测试与差异说明见 `crates/zen-rules/tests/` 与
-`docs/COMPARISON_OFFICIAL.md` 的 §6.2–§6.3（已对齐/未并入清单）。
+`docs/COMPARISON_ZENDESKTOP.md` 的 §6.2–§6.3（已对齐/未并入清单）。
 
 ## 4. 代理与网络层
 
@@ -105,7 +105,7 @@ zen-net：转发上游、改写响应、注入元素隐藏 / 脚本 / CSP，回�
 - Rust 单元/集成测试覆盖规则解析与匹配、代理协议、过滤器、界面渲染与实例退出；
   本轮发布快照的测试计数见 README。
 - 真实网络/长稳/验收证据来自内部测试记录，已把可公开的方法与数字汇总到
-  [COMPARISON_OFFICIAL.md](COMPARISON_OFFICIAL.md)；原始日志与探针数据保存在项目交付包，
+  [COMPARISON_ZENDESKTOP.md](COMPARISON_ZENDESKTOP.md)；原始日志与探针数据保存在项目交付包，
   不随公开仓库发布。
 - **未验证边界**：Windows 之外的平台未支持；QUIC/ECH 未实现；87 万条规则、HTTPS 解密热态、
   真实浏览器整轮长测的 24 小时稳态仍未验证；受信脚本并集未启用、iframe 文档注入与

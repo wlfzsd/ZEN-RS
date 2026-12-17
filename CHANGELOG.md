@@ -1,8 +1,26 @@
-# status=active | date=2026-12-17 | verified_at=2026-12-17 17:20 | depends=Cargo.toml#sha256:582339955eb6f8c2 | supersedes= | scope=ZEN-RS 版本更新日志（v0.2.0 起，最新 v0.4.1；发布流程见 docs/RELEASE_PROCESS.md）
+# status=active | date=2026-12-17 | verified_at=2026-12-17 23:35 | depends=Cargo.toml#sha256:d64f556b4c4e3440 | supersedes= | scope=ZEN-RS 版本更新日志（v0.2.0 起，最新 v0.4.2；发布流程见 docs/RELEASE_PROCESS.md）
 
 # 更新日志（CHANGELOG）
 
-本文件记录 ZEN-RS 的版本更新。版本号三处一致：`Cargo.toml`（`[workspace.package] version`）↔ git tag `vX.Y.Z` ↔ GitHub Release tag；**每次发布 GitHub 必须同时上传该版本最新成品 exe 与 `SHA256SUMS.txt`**，具体步骤见 [`docs/RELEASE_PROCESS.md`](docs/RELEASE_PROCESS.md)。实测数字与口径详见 [`README.md`](README.md) 与 [`docs/COMPARISON_OFFICIAL.md`](docs/COMPARISON_OFFICIAL.md)。
+本文件记录 ZEN-RS 的版本更新。版本号三处一致：`Cargo.toml`（`[workspace.package] version`）↔ git tag `vX.Y.Z` ↔ GitHub Release tag；**每次发布 GitHub 必须同时上传该版本最新成品 exe 与 `SHA256SUMS.txt`**，具体步骤见 [`docs/RELEASE_PROCESS.md`](docs/RELEASE_PROCESS.md)。实测数字与口径详见 [`README.md`](README.md) 与 [`docs/COMPARISON_ZENDESKTOP.md`](docs/COMPARISON_ZENDESKTOP.md)。
+
+## v0.4.2 — 2026-12-17
+
+**本版无功能代码变更**：exe 由 **v0.4.1 的同一份功能代码**重建（`8ccd104` 及其父），仅版本号 `0.4.1 → 0.4.2`；变更全部在文档与发布元数据（README 按 round5 同口径实测重写、对比文档更名与口径更正、版本号与发布资产）。过滤/代理/规则判定/界面/自更新/多语言行为与 v0.4.1 相同。
+
+### 文档与口径
+
+- **README 中英文重写**（按 2026-12-17 round5 同口径实测与审校）：按“是什么 / 能解决什么问题 / 与 zen-desktop v0.31.2 的同口径实测 / 原包流量能力 / 仍落后之处 / 测量边界 / 下载与使用”组织，去掉模板式标题；全文统一称 zen-desktop 并带链接（不写“官方/official”）；补同口径实测表（T4 工作集 291.90 vs 427.71 MB、−31.75%；私有提交 297.37 vs 466.87 MB、−36.31%；T1 引擎净工作集 256.93 vs 260.16 MB、−1.24%；装载+收尾 1,324.7 vs 702.2 ms、zen-desktop 约为 53%；峰值 374.65 vs 427.71 MB、−12.40%，装载期瞬间 374.65 vs 294.39 MB、+27.27%）；注明请求速度 82.5 µs 是 2026-12-17 01:11 的 T1 旧测、v0.4.1/v0.4.2 未重测；把“202 对 236 字节/条”跨量具对比标注作废（改引 T4 留存）；规则数 864,775 vs 867,567 的差异注明来自解析语义；数据来源 `final\mem_round5_20261217\same_ruler\SAME_RULER_VERDICT_20261217.md`。
+- **对比文档更名与更正**：`docs/COMPARISON_ZENDESKTOP.md`（原 `docs/COMPARISON_*_OFFICIAL.md` 更名）；顶部加 round5 同口径更正（旧“zen-desktop 内存更省 / 高 16.5%”结论作废，§0–§10 降级为历史口径记录），`docs/ARCHITECTURE.md`、本文件与 README 的链接同步更新；`depends` 更新为最终 README / CHANGELOG 哈希。
+- **版本与发布**：`Cargo.toml` `[workspace.package] version` 0.4.1 → **0.4.2**；`Cargo.lock` 5 个 `zen-*` 包同步；`--version` → `zen-plus-rs 0.4.2`；成品 exe 与 `SHA256SUMS.txt` 上传到 GitHub Release `v0.4.2`；旧资产（v0.4.1 / v0.4.0 / v0.3.0 / v0.2.0）保留在 Releases 页面；用户运行中的 v0.4.1（PID 83352）未被触碰。
+
+### 验证摘要（本版，无功能改动）
+
+- 构建：隔离 target `E:\zen-target-release-v0.4.2`，`build.ps1 build --release` 退出码 0、耗时 120.6 s（23:22:54–23:24:55）；产物 21,413,376 B，sha256 `32f46e4b5adfa6d2deeb96e2e92337ef94507ffef6e8c7ae767a8d56f13fb14c`；`SHA256SUMS.txt` 102 B（sha256 `fd208a967b1b04630725060ecc383463670fede2ec03d13ecba4178ebfa3a754`；日志 `final\release_v0.4.2\logs\`）。
+- 冒烟（`Start-Process -Wait`，`final\release_v0.4.2\smoke\`）：`--version` → `zen-plus-rs 0.4.2`（exit 0）；`--help` exit 0；未知参数 `--no-such-flag-v042` exit 2；`--debug-instance --version` / `--debug-instance --help` exit 0（输出同普通模式，不启动常驻 GUI）。
+- 文档检查：README 禁用词（“官方 / official / 你是谁 / 你能干什么”）0 命中；旧对比文档名残留 0；占位哈希 0；README 本地文档链接均存在；`git diff --check`（CRLF 例外）通过。
+- 未跑：全量 `cargo test --workspace` / 33k parity / ABBA / 内存 / 真实浏览器与长稳——本版无功能代码改动，功能验证沿用 v0.4.1 及其独立 S4（见下节）；本版只做构建 + 冒烟 + 文档核对。同口径实测数字为 2026-12-17 22:19–22:23 round5 的 headless 引擎数据（`final\mem_round5_20261217\same_ruler\SAME_RULER_VERDICT_20261217.md`），不是本版 exe 的重新测量；速度 82.5 µs 为 01:11 T1 旧测。
+- 升级：非强制（与 v0.4.1 行为相同）；升级先退出旧版、用 v0.4.2 替换旧 exe（可保留旧 exe 改名备份）；回退同理。配置/数据目录 `%AppData%\Zen`、`%LocalAppData%\Zen` 兼容。
 
 ## v0.4.1 — 2026-12-17
 
@@ -64,7 +82,7 @@
   - 触发条件（同时满足）：`method == HEAD` 且 `Sec-Fetch-Mode == "no-cors"`（不透明 HEAD 探测）；h1 为**本连接首请求**、h2 恒 true；上游响应 `204` 且带 `BlockedByFilter`（由 `block_response` 插入）→ 不向客户端写 204 响应头/体，直接在传输层断开（h1 关闭连接；h2 reset 流）。普通 GET/POST 被拦仍为 204；源站 204（非 `BlockedByFilter`）不误伤；仅 h1/明文路径在 `mitm.rs`/`server.rs` 统一判定点处理。
   - 测试：新增 6 个单测（`head_abort_tests`）+ 2 个集成测试（`blocked_head_is_aborted_plain_http`、`blocked_head_aborts_only_opaque_first_request`）；移植自测 `zen-net --lib` 304/0/2、`proxy_smoke_test` 3、`mitm_alpn_test` 13，EXIT=0；明文 h1 回环 7 场景探针 PASS。
   - **已知取舍与风险（如实）**：h1 只在连接**首请求**可断——复用连接上的后续不透明 HEAD 仍回 204（若测试站复用已预热连接，可能判“未拦截”假阴性；在不破坏前序响应/保真前提下的取舍）；**通用站点行为变化**：任意被拦 URL 的 `no-cors` HEAD 且为新连接首请求（h2 为任意流）由 204 变为网络错误，未限制 `Sec-Fetch-Dest`（`document` 等也断）；`Sec-Fetch-Mode` 值大小写敏感（`No-Cors` 仍 204）、缺失/非 `no-cors` 或 `same-origin` 仍 204。MITM 与 h2 的阻塞 HEAD 未做运行时探针（按代码路径 + vendored hyper 源码静态论证）；未做真机 Chrome（明文 + HTTPS/MITM，h1 fresh/reused 与 h2）blocked 判定复测。**独立 S4（s4-reqp，`HEAD_ABORT_S4_INDEPENDENT.md`，15:30）：PASS-WITH-RISK / 0 blocker**；复跑 304/0/2、proxy_smoke 3、mitm_alpn 13、h2 2+1 一致；13 CASE 探针 `PROBE=PASS`（含第二个新连接、keep-alive fresh HEAD、document dest、大小写变体、same-origin）；合入条件为 release notes 披露上述取舍与通用 HEAD 行为变化、真机 Chrome/MITM/h2 列为已知未测（本 Release 说明已披露）。
-- **文档修复与口径校正**（`docs/v0.4.0-fixes@3455b7f`，5 文件 +221/−25）：修正 v0.3.0 发布事实（发布提交 `b5e8464`、v0.2.0 tag `5685080`/父 `333b6e5`、`b937747` 非发布提交、`RuleTail` 布局表述、README Release 行 `0.2.0→0.3.0`、自更新/语言现状措辞）；`docs/COMPARISON_OFFICIAL.md` 新增「v0.3.0 最新口径 §0」并把 T1/F 内容降级为历史；`docs/ARCHITECTURE.md` 头与 CLI 补 `--autostart`；新增 [`docs/PENDING_DECISIONS.md`](docs/PENDING_DECISIONS.md)（未合入/待裁决台账）；v0.3.0 Release notes 中 E1 表述与 load-opt 提交号（应为 `opt/load-20261217@fbe7a65`）的勘误记入本文件「勘误（v0.3.0 发布后补记）」节（已发布 Release 正文为不可变历史，不改）。
+- **文档修复与口径校正**（`docs/v0.4.0-fixes@3455b7f`，5 文件 +221/−25）：修正 v0.3.0 发布事实（发布提交 `b5e8464`、v0.2.0 tag `5685080`/父 `333b6e5`、`b937747` 非发布提交、`RuleTail` 布局表述、README Release 行 `0.2.0→0.3.0`、自更新/语言现状措辞）；`docs/COMPARISON_ZENDESKTOP.md`（v0.4.2 更名前为对比文档 `COMPARISON_*`）新增「v0.3.0 最新口径 §0」并把 T1/F 内容降级为历史；`docs/ARCHITECTURE.md` 头与 CLI 补 `--autostart`；新增 [`docs/PENDING_DECISIONS.md`](docs/PENDING_DECISIONS.md)（未合入/待裁决台账）；v0.3.0 Release notes 中 E1 表述与 load-opt 提交号（应为 `opt/load-20261217@fbe7a65`）的勘误记入本文件「勘误（v0.3.0 发布后补记）」节（已发布 Release 正文为不可变历史，不改）。
 - **版本**：`Cargo.toml` `[workspace.package] version` 0.3.0 → **0.4.0**；`Cargo.lock` 5 个 `zen-*` 包同步；`--version` → `zen-plus-rs 0.4.0`。发布提交 ``v0.4.0` tag 所指提交（`release/v0.4.0` → `master`）`（tag `v0.4.0`，master/Release 同指向）；发布前 `release/v0.4.0` 合并顺序：`feat/i18n-full-20261217` → `cand/selfupdate-v0.4.0-20261217` → `cand/head-abort-20261217` → `docs/v0.4.0-fixes`（i18n 与 selfupdate 在 `zen-gui/src/{app.rs,ui/settings.rs}` 的 2 处冲突/自动合并已逐处合并：保留 i18n 的 12 语种文案与 `t/trf!` 回退 + selfupdate 的 `has_failure()`/暂存/下载失败状态/后台逻辑；`ui/mod.rs::update_status_text` 的非中文文案补入暂存/下载失败/自动下载状态；未丢失任一边）。
 
 ### 验证摘要（本轮合并树，release 配置）
@@ -173,7 +191,7 @@
 
 - 非 UTF-8 响应（GBK / Shift_JIS / UTF-16 等）识别、解码、回写对齐 Go 版；`$~all` 拒收；extendedcss 规则包同步官方最新（IIFE 包装）；配置迁移（v0.26.1 / v0.27.0）与 AdGuard 默认 Windows 地址；导入配置后重启仅代理在跑才带 `--start`；规则树节点计数尾哨兵修复（>65535 边界已加回归测试）；上游基准 / 更新日志地址改到 v0.31.2 / fork。
 - 六处重复计算 / 多余拷贝清理（DUP 组）：复用已解析 URL 与脱敏结果、缩小首字节探测请求体、无 `#include` 时按字节跳过扫描、新缓存列表数据移动而非复制、GUI 日志按需加载、读配置单字段不再克隆整份配置。
-- 文档 / 基准：`docs/COMPARISON_OFFICIAL.md` 更新 T1 口径与独立基准；README 同步。
+- 文档 / 基准：`docs/COMPARISON_ZENDESKTOP.md`（v0.4.2 更名）更新 T1 口径与独立基准；README 同步。
 
 ### 未合入 / 未做（如实）
 

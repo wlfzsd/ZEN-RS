@@ -3713,7 +3713,7 @@ dependencies = [
 
 [[package]]
 name = "zen-core"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "dirs 7.0.0",
  "flate2",
@@ -3730,7 +3730,7 @@ dependencies = [
 
 [[package]]
 name = "zen-filter"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "base64",
  "brotli",
@@ -3753,7 +3753,7 @@ dependencies = [
 
 [[package]]
 name = "zen-gui"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "base64",
  "eframe",
@@ -3772,7 +3772,7 @@ dependencies = [
 
 [[package]]
 name = "zen-net"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "base64",
@@ -3809,7 +3809,7 @@ dependencies = [
 
 [[package]]
 name = "zen-rules"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "fancy-regex",
  "http",

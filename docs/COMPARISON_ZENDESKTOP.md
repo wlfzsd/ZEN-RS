@@ -1,8 +1,12 @@
-# status=active | date=2026-12-17 | verified_at=2026-12-17 17:20 | depends=README.md#sha256:a0b51bfb0f02535c,CHANGELOG.md#sha256:1b0a506a8942ac94 | supersedes= | scope=ZEN-RS v0.3.0 (b5e8464) latest性能口径 §0（v0.4.0/v0.4.1 未改引擎/判定、未重跑基准，沿用本口径；v0.4.1 含 O2-only 收尾并行，finalize 收益见 CHANGELOG）；§1–§8 为 2026-12-16 T1/F 历史基准与源码审计（非 v0.3.0 数字）
+# status=active | date=2026-12-17 | verified_at=2026-12-17 23:30 | depends=README.md#sha256:7c0f876de9071977,CHANGELOG.md#sha256:a58e32b1871393ed | supersedes= | scope=ZEN-RS v0.4.2 对比文档：顶部 round5 同口径更正 + §0 为 v0.3.0–v0.4.1 时点历史口径 + §1–§9 为 2026-12-16 T1/F 历史基准与源码审计 + §10 复现与证据
 
-# ZEN-RS 与官方 Zen 对比评测（v0.31.2）
+# ZEN-RS 与 zen-desktop 对比评测（v0.31.2）
 
-> **§1–§8 为 2026-12-16 T1/F 历史口径；v0.3.0 最新口径见 §0。** 评测日期：2026-12-16 ｜ 对象：本仓库集成分支 `integration/verified-20261216`（引擎优化线 c1–c4 + 架构 A/C1/C2/B/A-fix + F `opt/arch-f@880eb55` + 对齐/审计修复）vs 官方 [`irbis-sh/zen-desktop`](https://github.com/irbis-sh/zen-desktop) v0.31.2（`16cbee0`，2026-12-03）；数值含独立复验干净窗（17:46–17:51，ABBA 交替）、合并后短窗复测（18:25–18:29）与 F 合入后静默 ABBA（20:09–20:11）；并补充 T1 集成分支 `integration/next-20261217`（T1 代码 `cae7606`，文档另行提交；flat-first + `$cookie` 精确名索引，不含 `$cookie` 目标域联动）上的 flat-first / `$cookie` 索引独立复验与独立基准核验（flat-first 与其它基准并发、非严格静默窗；`$cookie` 独立 ABBA rounds=1、load 14–63%，候选分支；T1 组合树独立 delta 复验 PASS-WITH-RISK（21 案对拍通过；独立基准实测 10 形状、37 strict 行、1 quad、单机；35 槽位两臂 n=2、3 形状 base n=1：full_x finalize −10.11%/total −5.17%、latency −11.38%、live_heap −0.25%～−0.26%；≤1,800 ms/≤220 B 仍未达））
+> **口径更正（2026-12-17 round5 同口径实测）**：本文 §0–§10 中“规则数据每规则 Rust 仍高约 16.5%”“zen-desktop 的 `heap_alloc` 202.4 B/条低于 Rust 的 235.72 B/条”“不能简单说谁更省”等表述，是**引擎内部堆口径**（量具不同、规则数 864,775 vs 867,567 不同），**不能当作整进程实际内存结论**。同口径 OS 实测（2026-12-17 22:19–22:23，n=4/侧，无界面引擎）以 README “和 zen-desktop v0.31.2 的同口径实测”小节为准：T4 留存工作集 291.90 vs 427.71 MB（−31.75%）、私有提交 297.37 vs 466.87 MB（−36.31%）；装载后引擎净占用基本持平（工作集 256.93 vs 260.16 MB，−1.24%）；装载+收尾 702.2 vs 1,324.7 ms（zen-desktop 耗时约 53%）；装载期峰值 ZEN-RS 更高（374.65 vs 294.39 MB，+27.27%）。**旧“zen-desktop 内存更省 / 高 16.5%”结论作废**；本文 §0–§10 保留为历史过程与引擎内部口径记录，不得再作对外结论引用。本文历史段落中的旧称（指 [zen-desktop](https://github.com/irbis-sh/zen-desktop)）对外统一写 zen-desktop。
+>
+> **§1–§8 为 2026-12-16 T1/F 历史口径；v0.3.0–v0.4.1 时点口径见 §0（历史，当前对外结论以上方 round5 更正与 README 为准）；§10 为复现与证据。**
+
+> **§1–§8 为 2026-12-16 T1/F 历史口径；v0.3.0–v0.4.1 时点口径见 §0（历史）；§10 为复现与证据。** 评测日期：2026-12-16 ｜ 对象：本仓库集成分支 `integration/verified-20261216`（引擎优化线 c1–c4 + 架构 A/C1/C2/B/A-fix + F `opt/arch-f@880eb55` + 对齐/审计修复）vs [`irbis-sh/zen-desktop`](https://github.com/irbis-sh/zen-desktop) v0.31.2（`16cbee0`，2026-12-03）；数值含独立复验干净窗（17:46–17:51，ABBA 交替）、合并后短窗复测（18:25–18:29）与 F 合入后静默 ABBA（20:09–20:11）；并补充 T1 集成分支 `integration/next-20261217`（T1 代码 `cae7606`，文档另行提交；flat-first + `$cookie` 精确名索引，不含 `$cookie` 目标域联动）上的 flat-first / `$cookie` 索引独立复验与独立基准核验（flat-first 与其它基准并发、非严格静默窗；`$cookie` 独立 ABBA rounds=1、load 14–63%，候选分支；T1 组合树独立 delta 复验 PASS-WITH-RISK（21 案对拍通过；独立基准实测 10 形状、37 strict 行、1 quad、单机；35 槽位两臂 n=2、3 形状 base n=1：full_x finalize −10.11%/total −5.17%、latency −11.38%、live_heap −0.25%～−0.26%；≤1,800 ms/≤220 B 仍未达））
 > 补充参照：官方 master `cda33d2`（2026-12-15，比 v0.31.2 多 11 个提交，其中至少 8 个代码修复）；本移植的 Go 基线 fork [`wlfzsd/zen-plus`](https://github.com/wlfzsd/zen-plus) v3.2.3（`873a144`）= 官方 v0.25.1 + 89 提交。
 
 本文回答两个问题：
@@ -12,9 +16,9 @@
 
 ---
 
-## 0. v0.3.0 最新口径（2026-12-17 发布；优先于下文 §1–§8 的 2026-12-16 T1/F 历史数据）
+## 0. v0.3.0–v0.4.1 时点口径（历史；当前对外结论以顶部 round5 更正与 README 为准）
 
-> **本节是当前正式版口径**；§1–§8 保留 2026-12-16 独立复验/合并后短窗/F 静默 ABBA 与 T1 flat-first/`$cookie` 索引的详细过程与原始表，**全部是历史窗口，不是 v0.3.0 数字**，不得与本节跨窗相加/相减。§9 的"可直接引用"亦已标为 T1/F 历史，v0.3.0 引用请看本节末尾。
+> **本节是 v0.3.0–v0.4.1 时点的历史口径**（不是当前对外结论；当前以顶部 round5 同口径更正与 README 为准）；§1–§8 保留 2026-12-16 独立复验/合并后短窗/F 静默 ABBA 与 T1 flat-first/`$cookie` 索引的详细过程与原始表，**全部是历史窗口，不是 v0.3.0 数字**，不得与本节跨窗相加/相减。§9 的"可直接引用"亦已标为 T1/F 历史。
 >
 > 组成：**v0.3.0 = v0.2.0（tag `5685080`，其父 `333b6e5`）+ 夜间 6 项（`integration/night-20261217@7b10d57`）+ Rule 40B→32B（`fc4e1e6` + R1 `6d24403`）+ 发布文档 `b5e8464`**。官方参照：`irbis-sh/zen-desktop` v0.31.2（`16cbee0`）。官方同窗数据 = 2026-12-17 01:11–01:12 official-vs-T1 ABBA（`final\official_compare_20261217\OFFICIAL_COMPARE_20261217.md`）；**同窗 official-vs-v0.3.0 ABBA 尚未补测**——下表中 v0.3.0 对官方的比值一律为**跨窗推算**。
 
@@ -22,7 +26,7 @@
 |---|---:|---:|---|
 | 匹配均值（33k full_x） | 103.83 µs（01:11 同窗；p50 62.95 / p95 315.9） | **70.19 µs**（base 82.60 → −15.0%；p99 未测） | 夜间 6 项组合 ABBA：base `5685080`→night `7b10d57`，单 quad、n=2/臂、28/28 strict；S4 独立复验 −12.01%（p50 −16.97%、p95 −8.32%）；**同窗 T1 82.53 vs 官方 103.83 = 0.795×（−20.5%，吞吐≈1.26×）**；**v0.3.0/官方 ≈0.68× 为跨窗推算** |
 | 装载+finalize（33k full_x，11 文件 / 52.4 MB） | 727.4 ms（load 639.1 + finalize 88.3；01:11 同窗） | **1,280.1 ms**（**finalize 391.1 ms**）；base 1,747.6 / finalize 832.2 → total −26.7% / finalize −53.0% | 夜间 ABBA 单 quad、n=2/臂；S4 独立：finalize −50.91%、total −25.44%；**跨窗推算** total ≈1.76× 官方（仍慢约 0.55 s）；同窗 T1 1,751.1 ms = 2.41× 官方；finalize 391.1 vs 官方 88.3 ms ≈4.4×（阶段口径不同，仅量级参考）。此前 ≤1,800 ms 参考线：夜间组合 1,280.1 已低于该线，但 n=2 方向性证据，目标是否正式关闭由 Lead/发布口径定 |
-| 规则数据 live heap / 每规则（33k） | `heap_alloc` 167.5 MiB ≈202.4 B/规则（口径不同） | **203.84 MB / 235.72 B·条⁻¹**（v0.2.0 210.49 MB / 243.41 B → −6.74 MB / −7.80 B，−3.20%） | 32B 独立 ABBA（`32B_FINAL_VERIFY.md`）：base 210.58→cand 203.84 MB；S4 独立 210,580,178→203,838,787 B（−3.20%）；**≤220 B 未达**（差约 15.7 B）；规则数据每规则 Rust 仍高约 16.5%（跨口径，不可当严格同口径结论）；不得写“内存全面更省” |
+| 规则数据 live heap / 每规则（33k） | `heap_alloc` 167.5 MiB ≈202.4 B/规则（口径不同） | **203.84 MB / 235.72 B·条⁻¹**（v0.2.0 210.49 MB / 243.41 B → −6.74 MB / −7.80 B，−3.20%） | 32B 独立 ABBA（`32B_FINAL_VERIFY.md`）：base 210.58→cand 203.84 MB；S4 独立 210,580,178→203,838,787 B（−3.20%）；**≤220 B 未达**（差约 15.7 B）；旧口径“规则数据每规则 Rust 仍高约 16.5%”已作废（跨量具、跨规则数，不能相减，不能当实际内存差距）；同口径留存以顶部 round5 更正为准 |
 | app 进程层（32B） | — | 稳态 private −0.20 MiB、idle WS −0.76 MiB（n=3/臂，±1.5 MiB 噪声内）；PeakWS −2.16 MiB、PeakPaged −0.35 MiB | **OS 进程层差在噪声内：不得宣称 app 省 2.7/6.4 MiB**；只证 live heap 省 6.74 MB、OS 不升高、峰值略低 |
 | 夜间 6 项其它 | — | 33k full_x private WS 266.3→264.1 MB；live≈210.5 MB 持平；响应四形状均值 none −50.3%、hit −30.3%；注入 ASSETS real 104.4→19.8 µs（5.26×） | `final\night_integration_20261217\INTEGRATION_REPORT.md` §4；live 收益来自 32B 而非夜间项 |
 
@@ -31,7 +35,7 @@
 **v0.3.0 可直接引用的结论**（带限定）：
 1. 同 33k 语料/同请求头，官方 v0.31.2 均值 103.83 µs（01:11 同窗）；同窗 T1 82.53 µs（约低 20.5%，吞吐≈1.26×）；v0.3.0 夜间 6 项组合均值 **70.19 µs**（比 base 82.60 低 15.0%）；**v0.3.0 相对官方 ≈0.68× 为跨窗推算，不是同窗对照**；32B 对四形状无一致回退、不作更快宣称。
 2. 同语料装载+finalize：官方 727.4 ms（同窗），同窗 T1 1,751.1 ms（2.41×）；v0.3.0 为 **1,280.1 ms**（finalize 832.2→**391.1 ms**，−53.0%；total −26.7%）；**跨窗推算**仍约为官方 1.76×（慢约 0.55 s）；此前 ≤1,800 ms 参考线已被夜间组合数值越过，但为单 quad、n=2/臂方向性证据，同窗 official-vs-v0.3.0 未测。
-3. 32B 把规则数据 live heap 从 210.58 降到 **203.84 MB**（243.51→**235.72 B/条**，−6.74 MB/−7.80 B）；**≤220 B 未达**（差约 15.7 B）；app 进程层 OS 内存差在噪声内（private −0.20 MiB、idle WS −0.76 MiB，n=3/臂），**不得宣称 app 省 6.74 MB**；规则数据每规则仍高于官方 `heap_alloc`（202.4 B，口径不同）约 16.5%。
+3. 32B 把规则数据 live heap 从 210.58 降到 **203.84 MB**（243.51→**235.72 B/条**，−6.74 MB/−7.80 B）；**≤220 B 未达**（差约 15.7 B）；app 进程层 OS 内存差在噪声内（private −0.20 MiB、idle WS −0.76 MiB，n=3/臂），**不得宣称 app 省 6.74 MB**；旧口径“规则数据每规则仍高于 `heap_alloc`（202.4 B，口径不同）约 16.5%”已作废（跨量具，不能相减）；同口径留存见顶部 round5 更正。
 4. 判定一致性：夜间 7 形状 parity PASS（请求 TSV/verdict/detail 同基线、响应 APPLIED diff=0）；32B 11 形状 TSV 逐字节同；规则数 864,775、parse_errors 2,389、dedup 101,198 不变；B05 未合入。
 5. 未合入/待裁决候选统一台账见 `docs/PENDING_DECISIONS.md`（i18n、selfupdate、opt/load-20261217、E1 raw v2/v3、leaf_off、B05、tree-alt/raw-alt、m00900 HEAD-abort 等）——均为“未合入/已否决/待授权”，不得写成已支持或已发布。
 
