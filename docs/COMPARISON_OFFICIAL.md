@@ -1,8 +1,8 @@
-# status=active | date=2026-12-16 | verified_at=2026-12-17 00:15 | depends=README.md#sha256:3632237e55b537de | supersedes= | scope=ZEN-RS integration branch (+ T1: flat-first + $cookie exact-name index) vs official zen-desktop v0.31.2 engine/proxy benchmark and source audit
+# status=active | date=2026-12-17 | verified_at=2026-12-17 15:13 | depends=README.md#sha256:711f9372789f2c83,CHANGELOG.md#sha256:f0d04a4fc300ea21 | supersedes= | scope=ZEN-RS v0.3.0 (b5e8464) latest口径 §0；§1–§8 为 2026-12-16 T1/F 历史基准与源码审计（非 v0.3.0 数字）
 
 # ZEN-RS 与官方 Zen 对比评测（v0.31.2）
 
-> 评测日期：2026-12-16 ｜ 对象：本仓库集成分支 `integration/verified-20261216`（引擎优化线 c1–c4 + 架构 A/C1/C2/B/A-fix + F `opt/arch-f@880eb55` + 对齐/审计修复）vs 官方 [`irbis-sh/zen-desktop`](https://github.com/irbis-sh/zen-desktop) v0.31.2（`16cbee0`，2026-12-03）；数值含独立复验干净窗（17:46–17:51，ABBA 交替）、合并后短窗复测（18:25–18:29）与 F 合入后静默 ABBA（20:09–20:11）；并补充 T1 集成分支 `integration/next-20261217`（T1 代码 `cae7606`，文档另行提交；flat-first + `$cookie` 精确名索引，不含 `$cookie` 目标域联动）上的 flat-first / `$cookie` 索引独立复验与独立基准核验（flat-first 与其它基准并发、非严格静默窗；`$cookie` 独立 ABBA rounds=1、load 14–63%，候选分支；T1 组合树独立 delta 复验 PASS-WITH-RISK（21 案对拍通过；独立基准实测 10 形状、37 strict 行、1 quad、单机；35 槽位两臂 n=2、3 形状 base n=1：full_x finalize −10.11%/total −5.17%、latency −11.38%、live_heap −0.25%～−0.26%；≤1,800 ms/≤220 B 仍未达））
+> **§1–§8 为 2026-12-16 T1/F 历史口径；v0.3.0 最新口径见 §0。** 评测日期：2026-12-16 ｜ 对象：本仓库集成分支 `integration/verified-20261216`（引擎优化线 c1–c4 + 架构 A/C1/C2/B/A-fix + F `opt/arch-f@880eb55` + 对齐/审计修复）vs 官方 [`irbis-sh/zen-desktop`](https://github.com/irbis-sh/zen-desktop) v0.31.2（`16cbee0`，2026-12-03）；数值含独立复验干净窗（17:46–17:51，ABBA 交替）、合并后短窗复测（18:25–18:29）与 F 合入后静默 ABBA（20:09–20:11）；并补充 T1 集成分支 `integration/next-20261217`（T1 代码 `cae7606`，文档另行提交；flat-first + `$cookie` 精确名索引，不含 `$cookie` 目标域联动）上的 flat-first / `$cookie` 索引独立复验与独立基准核验（flat-first 与其它基准并发、非严格静默窗；`$cookie` 独立 ABBA rounds=1、load 14–63%，候选分支；T1 组合树独立 delta 复验 PASS-WITH-RISK（21 案对拍通过；独立基准实测 10 形状、37 strict 行、1 quad、单机；35 槽位两臂 n=2、3 形状 base n=1：full_x finalize −10.11%/total −5.17%、latency −11.38%、live_heap −0.25%～−0.26%；≤1,800 ms/≤220 B 仍未达））
 > 补充参照：官方 master `cda33d2`（2026-12-15，比 v0.31.2 多 11 个提交，其中至少 8 个代码修复）；本移植的 Go 基线 fork [`wlfzsd/zen-plus`](https://github.com/wlfzsd/zen-plus) v3.2.3（`873a144`）= 官方 v0.25.1 + 89 提交。
 
 本文回答两个问题：
@@ -12,7 +12,32 @@
 
 ---
 
-## 1. 结论速览
+## 0. v0.3.0 最新口径（2026-12-17 发布；优先于下文 §1–§8 的 2026-12-16 T1/F 历史数据）
+
+> **本节是当前正式版口径**；§1–§8 保留 2026-12-16 独立复验/合并后短窗/F 静默 ABBA 与 T1 flat-first/`$cookie` 索引的详细过程与原始表，**全部是历史窗口，不是 v0.3.0 数字**，不得与本节跨窗相加/相减。§9 的"可直接引用"亦已标为 T1/F 历史，v0.3.0 引用请看本节末尾。
+>
+> 组成：**v0.3.0 = v0.2.0（tag `5685080`，其父 `333b6e5`）+ 夜间 6 项（`integration/night-20261217@7b10d57`）+ Rule 40B→32B（`fc4e1e6` + R1 `6d24403`）+ 发布文档 `b5e8464`**。官方参照：`irbis-sh/zen-desktop` v0.31.2（`16cbee0`）。官方同窗数据 = 2026-12-17 01:11–01:12 official-vs-T1 ABBA（`final\official_compare_20261217\OFFICIAL_COMPARE_20261217.md`）；**同窗 official-vs-v0.3.0 ABBA 尚未补测**——下表中 v0.3.0 对官方的比值一律为**跨窗推算**。
+
+| 维度 | 官方 v0.31.2 | v0.3.0 实测 | 口径与判读 |
+|---|---:|---:|---|
+| 匹配均值（33k full_x） | 103.83 µs（01:11 同窗；p50 62.95 / p95 315.9） | **70.19 µs**（base 82.60 → −15.0%；p99 未测） | 夜间 6 项组合 ABBA：base `5685080`→night `7b10d57`，单 quad、n=2/臂、28/28 strict；S4 独立复验 −12.01%（p50 −16.97%、p95 −8.32%）；**同窗 T1 82.53 vs 官方 103.83 = 0.795×（−20.5%，吞吐≈1.26×）**；**v0.3.0/官方 ≈0.68× 为跨窗推算** |
+| 装载+finalize（33k full_x，11 文件 / 52.4 MB） | 727.4 ms（load 639.1 + finalize 88.3；01:11 同窗） | **1,280.1 ms**（**finalize 391.1 ms**）；base 1,747.6 / finalize 832.2 → total −26.7% / finalize −53.0% | 夜间 ABBA 单 quad、n=2/臂；S4 独立：finalize −50.91%、total −25.44%；**跨窗推算** total ≈1.76× 官方（仍慢约 0.55 s）；同窗 T1 1,751.1 ms = 2.41× 官方；finalize 391.1 vs 官方 88.3 ms ≈4.4×（阶段口径不同，仅量级参考）。此前 ≤1,800 ms 参考线：夜间组合 1,280.1 已低于该线，但 n=2 方向性证据，目标是否正式关闭由 Lead/发布口径定 |
+| 规则数据 live heap / 每规则（33k） | `heap_alloc` 167.5 MiB ≈202.4 B/规则（口径不同） | **203.84 MB / 235.72 B·条⁻¹**（v0.2.0 210.49 MB / 243.41 B → −6.74 MB / −7.80 B，−3.20%） | 32B 独立 ABBA（`32B_FINAL_VERIFY.md`）：base 210.58→cand 203.84 MB；S4 独立 210,580,178→203,838,787 B（−3.20%）；**≤220 B 未达**（差约 15.7 B）；规则数据每规则 Rust 仍高约 16.5%（跨口径，不可当严格同口径结论）；不得写“内存全面更省” |
+| app 进程层（32B） | — | 稳态 private −0.20 MiB、idle WS −0.76 MiB（n=3/臂，±1.5 MiB 噪声内）；PeakWS −2.16 MiB、PeakPaged −0.35 MiB | **OS 进程层差在噪声内：不得宣称 app 省 2.7/6.4 MiB**；只证 live heap 省 6.74 MB、OS 不升高、峰值略低 |
+| 夜间 6 项其它 | — | 33k full_x private WS 266.3→264.1 MB；live≈210.5 MB 持平；响应四形状均值 none −50.3%、hit −30.3%；注入 ASSETS real 104.4→19.8 µs（5.26×） | `final\night_integration_20261217\INTEGRATION_REPORT.md` §4；live 收益来自 32B 而非夜间项 |
+
+**边界（v0.3.0）**：夜间 6 项：单 quad、n=2/臂、28/28 `compiler_seen=0`（strict）；未测 p99、峰值内存、长稳、真实 app/浏览器 e2e、全 workspace 全量测试；5k load +5.6% 未定性；S4 独立 PASS-WITH-RISK / 0 blocker（`INTEGRATION_S4_VERDICT.md`），`zen-rules`+`zen-filter` 64 target `615 passed / 0 failed / 17 ignored`。32B：四形状延迟 full_x +0.32%、true_miss +1.47%、res_hit +2.02%、hit 首批 +2.27%（追加 hit-only −4.91%），CI 均跨 0（放宽窗 ABBA，n=4/臂，CPU 34–63%，preliminary）→ **无一致回退、不作更快宣称**；2 GiB 规则上限、>125 来源 filter spill、1 MiB 级真实规则回退仅合成单测/静态审阅覆盖（33k 语料 max_raw_len 23,054 / max_pattern_end 5,424 → 零回退零 spill）；11 形状 TSV 逐字节同、`393+121` 测试通过（`32B_FINAL_VERIFY.md`、`S4_32B_VERIFY.md`）。v0.3.0 未重跑真实浏览器整轮 / 八项验收 / soak / 87 万配置 24h。历史缺口变化：zstd 8 MiB 窗口上限已在 v0.2.0 合入（见 CHANGELOG v0.2.0）；§6.3 相关行是 12-16 T1/F 状态。
+
+**v0.3.0 可直接引用的结论**（带限定）：
+1. 同 33k 语料/同请求头，官方 v0.31.2 均值 103.83 µs（01:11 同窗）；同窗 T1 82.53 µs（约低 20.5%，吞吐≈1.26×）；v0.3.0 夜间 6 项组合均值 **70.19 µs**（比 base 82.60 低 15.0%）；**v0.3.0 相对官方 ≈0.68× 为跨窗推算，不是同窗对照**；32B 对四形状无一致回退、不作更快宣称。
+2. 同语料装载+finalize：官方 727.4 ms（同窗），同窗 T1 1,751.1 ms（2.41×）；v0.3.0 为 **1,280.1 ms**（finalize 832.2→**391.1 ms**，−53.0%；total −26.7%）；**跨窗推算**仍约为官方 1.76×（慢约 0.55 s）；此前 ≤1,800 ms 参考线已被夜间组合数值越过，但为单 quad、n=2/臂方向性证据，同窗 official-vs-v0.3.0 未测。
+3. 32B 把规则数据 live heap 从 210.58 降到 **203.84 MB**（243.51→**235.72 B/条**，−6.74 MB/−7.80 B）；**≤220 B 未达**（差约 15.7 B）；app 进程层 OS 内存差在噪声内（private −0.20 MiB、idle WS −0.76 MiB，n=3/臂），**不得宣称 app 省 6.74 MB**；规则数据每规则仍高于官方 `heap_alloc`（202.4 B，口径不同）约 16.5%。
+4. 判定一致性：夜间 7 形状 parity PASS（请求 TSV/verdict/detail 同基线、响应 APPLIED diff=0）；32B 11 形状 TSV 逐字节同；规则数 864,775、parse_errors 2,389、dedup 101,198 不变；B05 未合入。
+5. 未合入/待裁决候选统一台账见 `docs/PENDING_DECISIONS.md`（i18n、selfupdate、opt/load-20261217、E1 raw v2/v3、leaf_off、B05、tree-alt/raw-alt、m00900 HEAD-abort 等）——均为“未合入/已否决/待授权”，不得写成已支持或已发布。
+
+---
+
+## 1. 结论速览（T1/F 历史窗口；v0.3.0 见 §0）
 
 | 维度 | 官方 v0.31.2 | ZEN-RS 旧基线 `e445f3e` | ZEN-RS 集成分支 | 判读 |
 |---|---|---|---|---|
@@ -245,9 +270,9 @@
 
 ---
 
-## 9. 可直接引用的结论（项目介绍用）
+## 9. 可直接引用的结论（T1/F 历史口径；v0.3.0 请用 §0）
 
-> 以下每句都带限定，建议原样使用；不要删掉“同语料/单机/官方 v0.31.2/同请求头”。
+> **以下为 2026-12-16 T1/F 历史口径，不是 v0.3.0 数字**；v0.3.0 可直接引用的结论见 §0。每句带限定，建议原样使用；不要删掉“同语料/单机/官方 v0.31.2/同请求头”。
 
 1. **速度**：在同 33,303 URL、11 文件语料（52.4 MB）、同为 Script 子资源且第三方语义对齐（`Sec-Fetch-Site: cross-site`）的 99,909 次样本上，独立复验干净窗测到：官方 Zen v0.31.2 引擎均值 **106.85 µs**（99.4–107.5）、旧基线 ZEN-RS **347.59 µs（约 3.25×）**；并入引擎优化线 c1–c4 与架构 A/C1/C2/B 后，**c4 101.50 µs（0.950×）、arch2 97.52 µs（0.913×）**，合并后短窗 **90.35 µs vs 官方 101.98 µs（约 0.89×）**；bare 空条件 **56.02 µs vs 官方 89.07 µs（约 0.63×）**。数字是单窗测量、随负载漂移（官方 99.4–107.5），**应写“约 0.9×”，不要当稳定常数**；旧窗 102.39 / 332.56 µs 已由 ABBA 复验取代。
 2. **装载**：同语料下旧基线装载+finalize **2,687 ms**（抖动 2,396–2,687），arch2 **2,065 ms**（合并后短窗 1,953 ms），F 合入后 **1,840.5 ms**（静默 ABBA 均值，单跑 1,755–1,926；finalize −20.1%），官方 **684.9 ms**（旧窗）/ 1,164.6 ms（短窗，load 抖动 625–1,084）；目标 ≤1,800 ms 未达；**flat-first 独立复验**再降 finalize 933.28→826.38 ms（−11.45%）、total 同窗 1,870.13→1,749.40 ms（−6.46%；独立基准复核 usable −10.82% / −2.59%，strict-alone −11.61% / −6.57%）、每规则 243.38 B；**≤1,800 ms 仍未稳达**；F 与 flat-first 已并入 T1、E1 未合、1b-B 待评估；T1 组合树独立基准（10 形状、37 strict 行、1 quad、单机；35 槽位两臂 n=2、3 形状 base n=1）：full_x finalize 950.40→854.30 ms（−10.11%）、total 1,894.16→1,796.31 ms（−5.17%）、load −0.19%、延迟均值 93.01→82.43 µs（−11.38%）、live_heap −0.25%～−0.26%；33k res_hit −74.41%、res_miss −66.43%，5k true_miss −66.00%、res_hit −79.40%，bare_x finalize −11.56%；不跨窗相加相减；阶段口径不同，按量级参考。
@@ -267,3 +292,4 @@
 - 源码审计：官方 v0.31.2 / master `cda33d2` / fork `873a144` 与 Rust 集成分支的逐文件核对（G1–G16、PO/OF/G 对齐审计与行号证据）；内部审计/复验文档不随公开仓库发布。F 最终候选证据（独立终审、实施报告）与 T1 独立复验/独立基准核验证据均为内部交付包，不随公开仓库发布。
 - 历史数字：项目 `docs/` 中 12-09～12-16 的性能/内存/长稳报告与历史审计台账；本轮不重复其原始日志，只引用已核对的条目与限定。
 - 复现最短路径：同语料同 URL；官方 `zenbench engine -corpus <corpus> -urls <urls> -repeat 3`（`BENCH_PROFILE=full|bare`）；Rust 同头 S-only match-only 3 轮（`DIAG_PROFILE=full|bare`、`ZEN_PARITY_FETCH_SITE=cross-site`、`ZEN_PARITY_LATENCY_LIMIT=33303`）；ABBA 正反交替至少 2 轮，并同窗测官方；不以单次数字或跨窗绝对值下结论。
+- **v0.3.0 证据（2026-12-17）**：夜间 6 项 `final\night_integration_20261217\INTEGRATION_REPORT.md` / `INTEGRATION_S4_VERDICT.md`（PASS-WITH-RISK / 0 blocker）；32B `final\mem_round3_20261217\32B_FINAL_VERIFY.md`、`final\mem_verify_20261217\S4_32B_VERIFY.md`；官方同窗 `final\official_compare_20261217\OFFICIAL_COMPARE_20261217.md`（01:11–01:12）；发布事实 `final\release_v0.3.0\RELEASE_v0.3.0_REPORT.md`、`final\omission_audit_20261217\RELEASE_DOC_OMISSION_AUDIT.md`；待裁决台账 `docs/PENDING_DECISIONS.md`。这些内部报告/交付包不随公开仓库发布。
