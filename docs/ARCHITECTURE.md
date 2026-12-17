@@ -1,4 +1,4 @@
-# status=active | date=2026-12-17 | verified_at=2026-12-17 15:12 | depends=Cargo.toml#sha256:817f6721b598b026 | supersedes= | scope=ZEN-RS v0.3.0 architecture (b5e8464; crates, proxy pipeline, data flow)
+# status=active | date=2026-12-17 | verified_at=2026-12-17 15:42 | depends=Cargo.toml#sha256:0f477f9d7ebaf907 | supersedes= | scope=ZEN-RS v0.3.0 architecture (b5e8464; crates, proxy pipeline, data flow)；v0.4.0 增补：i18n（zen-gui/src/i18n.rs、locales/）、selfupdate（zen-core/src/update.rs、zen-net/src/selfupdate.rs）、HEAD-abort（zen-net/src/proxy/）——总览正文未重写
 
 # ZEN-RS 架构说明
 

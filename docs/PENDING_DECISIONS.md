@@ -1,4 +1,4 @@
-# status=active | date=2026-12-17 | verified_at=2026-12-17 15:16 | depends=README.md#sha256:711f9372789f2c83,CHANGELOG.md#sha256:f0d04a4fc300ea21 | supersedes= | scope=未合入候选 / 待用户裁决项台账（v0.3.0 发布后快照；不构成“已支持/已发布”声明）
+# status=active | date=2026-12-17 | verified_at=2026-12-17 15:42 | depends=README.md#sha256:0a4fbdd62ff7c4a6,CHANGELOG.md#sha256:f0b710f2d654f463 | supersedes= | scope=未合入候选 / 待用户裁决项台账（v0.4.0 发布后快照；i18n/selfupdate/head-abort 已合入 v0.4.0；不构成“已支持/已发布”声明）
 
 # 未合入候选与待裁决项（PENDING DECISIONS；含 v0.4.0 已合入记录）
 
