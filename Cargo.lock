@@ -3760,6 +3760,7 @@ dependencies = [
  "egui",
  "parking_lot 0.13.0",
  "png",
+ "raw-window-handle",
  "serde_json",
  "tokio",
  "tray-icon",

@@ -39,6 +39,7 @@ mod quit;
 mod sysints;
 mod theme;
 mod tray;
+mod tray_show;
 mod ui;
 
 /// 控制台挂载：release 版是 Windows 子系统（GUI），双击/Start-Process 启动默认**没有**控制台，
@@ -136,6 +137,9 @@ const USAGE: &str = "\
   --start           开窗后立即启动代理
   --hidden          不显示窗口，只跑代理 + 系统代理（Ctrl+C 或 --quit 退出）
   --headless        完全不初始化界面，只跑代理（供自动测试；Ctrl+C 或 --quit 退出）
+  --debug-instance  调试模式（GUI 模式，不弹额外控制台）：跳过单实例互斥，绝不唤醒/激活/弹起
+                    已运行实例，可与其它实例并存；启动日志写明“调试模式：…”。用于隔离验证：
+                    搭配 --data-dir <独立目录>（必要时 --port 0）；正常启动不要带此旗标
   --port N          覆盖配置里的代理端口（0 = 自动）
   --ca-dir DIR      覆盖共享 CA 目录（默认 %LocalAppData%\\Zen\\ca；所有实例共用）
   --dump-rules FILE 规则装载后把规则集指纹 JSON 写到 FILE 并立即退出（不建界面、不占端口）
@@ -167,6 +171,8 @@ struct Options {
     start: bool,
     hidden: bool,
     headless: bool,
+    /// `--debug-instance`：调试/隔离测试实例（跳过单实例互斥，不唤醒已运行实例）。
+    debug_instance: bool,
     uninstall_ca: bool,
     install_ca: bool,
     ca_status: bool,
@@ -189,6 +195,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--start" => opts.start = true,
             "--hidden" => opts.hidden = true,
             "--headless" => opts.headless = true,
+            "--debug-instance" => opts.debug_instance = true,
             "--uninstall-ca" => opts.uninstall_ca = true,
             "--install-ca" => opts.install_ca = true,
             "--ca-status" => opts.ca_status = true,
@@ -260,17 +267,18 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     Ok(opts)
 }
 
-/// 该命令行是否需要控制台输出：GUI 模式（无参数 / `--start` / `--port N` / 路径类覆盖
-/// `--ca-dir`、`--data-dir`）不需要，界面日志写 `data\logs`；其余开关（`--headless/--hidden/
-/// --version/--help/--quit/--autostart/--uninstall-ca/--install-ca/--dump-rules`）以及未知/拼错参数都需要，
-/// 才能把结果与错误显示出来。
+/// 该命令行是否需要控制台输出：GUI 模式（无参数 / `--start` / `--debug-instance` / `--port N` /
+/// 路径类覆盖 `--ca-dir`、`--data-dir`）不需要，界面日志写 `data\logs`；其余开关（`--headless/
+/// --hidden/--version/--help/--quit/--autostart/--uninstall-ca/--install-ca/--dump-rules`）以及
+/// 未知/拼错参数都需要，才能把结果与错误显示出来。
+/// `--debug-instance` 归 GUI 模式：不额外弹控制台，其“调试模式…”行写隔离数据目录的日志文件。
 fn console_output_wanted(args: &[String]) -> bool {
     args.iter()
         .any(|arg| {
             arg.starts_with('-')
                 && !matches!(
                     arg.as_str(),
-                    "--start" | "--port" | "--ca-dir" | "--data-dir"
+                    "--start" | "--debug-instance" | "--port" | "--ca-dir" | "--data-dir"
                 )
         })
 }
@@ -549,11 +557,16 @@ fn notify_running_instance() -> Result<bool, String> {
     Ok(false)
 }
 
-/// 只有 GUI 模式需要单实例锁：`--headless/--hidden/--uninstall-ca/--install-ca/--ca-status` 保持可多开
-/// （既有 smoke 脚本与并行测试依赖这一行为）。
+/// 只有 GUI 模式需要单实例锁：`--headless/--hidden/--debug-instance/--uninstall-ca/--install-ca/
+/// --ca-status` 保持可多开（既有 smoke 脚本与并行测试依赖这一行为）。
+///
+/// `--debug-instance`（v0.4.1）必须返回 false：这样 `acquire_gui_instance` 在调用
+/// `instance::acquire()` 之前就返回 None，**既不会抢锁、也绝不会走到 `notify_running_instance()`**
+/// （不会唤醒/激活用户正在运行的主实例）；无该旗标时行为不变。
 fn gui_needs_single_instance(opts: &Options) -> bool {
     !opts.headless
         && !opts.hidden
+        && !opts.debug_instance
         && !opts.uninstall_ca
         && !opts.install_ca
         && !opts.ca_status
@@ -568,6 +581,16 @@ fn run(opts: Options) -> i32 {
         }
     }
     init_logging();
+    // `--debug-instance`：启动日志明确写一行“调试模式…”（落 `<data-dir>\logs\zen-plus-rs.log`；
+    // 该旗标归 GUI 模式不弹控制台）。写日志在 `init_logging` 之后、其它启动动作之前。
+    if opts.debug_instance {
+        let data_dir = zen_core::paths::data_dir_path()
+            .map(|dir| dir.display().to_string())
+            .unwrap_or_else(|_| "<无法解析>".to_string());
+        zen_core::zlog_info!(
+            "调试模式：--debug-instance 已启用（跳过单实例互斥；不调用 notify_running_instance、不唤醒/不激活/不弹起已运行实例；可与其它实例并存；data_dir={data_dir}）"
+        );
+    }
 
     // 单进程双角色：界面线程（main）+ 代理线程（tokio 多线程运行时）。
     // worker_threads=2：只为代理连接服务，默认按 CPU 核数开线程会白占栈内存。
@@ -691,7 +714,7 @@ fn run(opts: Options) -> i32 {
     if opts.hidden {
         return run_hidden(&runtime, backend);
     }
-    run_gui(runtime, backend, opts.start)
+    run_gui(runtime, backend, opts.start, opts.debug_instance)
 }
 
 /// 日志：文件 + 内存环形缓冲都初始化；失败只告警，不阻断启动。
@@ -880,10 +903,14 @@ fn load_window_icon() -> egui::IconData {
 }
 
 /// 界面模式：窗口 450x670，关闭后优雅停止代理。
+///
+/// `debug_instance`＝`--debug-instance`：传给 `GuiApp::new` 用于门控 `ZEN_DEBUG_TRAY_SELFTEST`
+/// 自测钩子（仅调试实例生效）；其它行为与普通 GUI 相同。
 fn run_gui(
     runtime: tokio::runtime::Runtime,
     backend: Arc<dyn Backend>,
     start_on_launch: bool,
+    debug_instance: bool,
 ) -> i32 {
     let rt_handle = runtime.handle().clone();
 
@@ -920,6 +947,7 @@ fn run_gui(
                 rt_handle,
                 start_on_launch,
                 fonts_ok,
+                debug_instance,
             );
             Ok(Box::new(app))
         }),
@@ -1028,6 +1056,86 @@ mod tests {
         assert!(!gui_needs_single_instance(
             &parse_args(&args(&["--uninstall-ca"])).unwrap()
         ));
+        // v0.4.1：--debug-instance 归 GUI 模式但必须跳过单实例互斥（不唤醒/不激活主实例）。
+        assert!(!gui_needs_single_instance(
+            &parse_args(&args(&["--debug-instance"])).unwrap()
+        ));
+    }
+
+    #[test]
+    fn debug_instance_parses_and_is_gui_mode() {
+        let opts = parse_args(&args(&["--debug-instance"])).unwrap();
+        assert!(opts.debug_instance, "--debug-instance 应被解析");
+        assert!(!opts.headless && !opts.hidden && !opts.quit && !opts.version && !opts.help);
+        // GUI 模式：不额外弹控制台（与无参数/--start/路径覆盖同一档）。
+        assert!(!console_output_wanted(&args(&["--debug-instance"])));
+        assert!(!console_output_wanted(&args(&[
+            "--debug-instance",
+            "--data-dir",
+            r"D:\ZenTrayDebug",
+            "--port",
+            "0"
+        ])));
+        // 跳过单实例互斥；acquire_gui_instance 在拿锁/notify 之前就直接返回 None。
+        assert!(!gui_needs_single_instance(&opts));
+        assert!(
+            acquire_gui_instance(&opts).is_none(),
+            "--debug-instance 不得抢单实例锁、不得走 notify_running_instance"
+        );
+        // 帮助文本必须列出该旗标。
+        assert!(
+            USAGE.contains("--debug-instance"),
+            "USAGE 应列出 --debug-instance"
+        );
+    }
+
+    #[test]
+    fn debug_instance_combinations_and_boundaries() {
+        // 重复旗标幂等；与 --start / 独立数据目录 / 自动端口组合。
+        let opts = parse_args(&args(&[
+            "--debug-instance",
+            "--debug-instance",
+            "--start",
+            "--data-dir",
+            r"D:\ZenDbg",
+            "--port",
+            "0",
+        ]))
+        .unwrap();
+        assert!(opts.debug_instance && opts.start);
+        assert_eq!(opts.data_dir.as_deref(), Some(r"D:\ZenDbg"));
+        assert_eq!(opts.port, Some(0));
+        assert!(!gui_needs_single_instance(&opts));
+        assert!(!console_output_wanted(&args(&[
+            "--debug-instance",
+            "--start",
+            "--data-dir",
+            r"D:\ZenDbg",
+            "--port",
+            "0"
+        ])));
+        // 与 --hidden / --headless 组合无害：仍可多开（但 hidden+headless 互斥口径不变）。
+        assert!(!gui_needs_single_instance(
+            &parse_args(&args(&["--debug-instance", "--hidden"])).unwrap()
+        ));
+        assert!(!gui_needs_single_instance(
+            &parse_args(&args(&["--debug-instance", "--headless"])).unwrap()
+        ));
+        assert!(
+            parse_args(&args(&["--debug-instance", "--hidden", "--headless"])).is_err(),
+            "hidden+headless 仍互斥"
+        );
+        // 带值写法/未知旗标/坏端口仍拒绝，不改既有参数错误口径。
+        assert!(parse_args(&args(&["--debug-instance=1"])).is_err());
+        assert!(parse_args(&args(&["--debug-instance", "--nope"])).is_err());
+        assert!(parse_args(&args(&["--debug-instance", "--port", "abc"])).is_err());
+        // 普通模式不变：无旗标 / 仅 --start（即使带 --data-dir）仍需要单实例锁。
+        assert!(gui_needs_single_instance(&parse_args(&args(&[])).unwrap()));
+        assert!(gui_needs_single_instance(
+            &parse_args(&args(&["--start", "--data-dir", r"D:\ZenDbg"])).unwrap()
+        ));
+        let normal = parse_args(&args(&["--start"])).unwrap();
+        assert!(!normal.debug_instance, "普通模式不得被误标为调试实例");
     }
 
     #[test]
@@ -1037,6 +1145,8 @@ mod tests {
         assert!(!console_output_wanted(&args(&["--start"])));
         assert!(!console_output_wanted(&args(&["--port", "8080"])));
         assert!(!console_output_wanted(&args(&["--start", "--port", "0"])));
+        // v0.4.1：--debug-instance 属 GUI 模式，不额外弹控制台。
+        assert!(!console_output_wanted(&args(&["--debug-instance"])));
         for flag in [
             "--headless",
             "--hidden",
