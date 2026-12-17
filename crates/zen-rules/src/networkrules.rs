@@ -485,6 +485,65 @@ struct PartialDisable {
     domains: Vec<Domain>,
 }
 
+// ── badfilter 并行扫描（O2，loadopt-safe 2026-12-17）：只读扫描搬进工作线程，落账/摘除仍在主线程按原顺序执行。
+//
+// 串行扫描段（[`NetworkRules::apply_badfilters`]）对每条主规则做：
+// `fnv1a32(raw)` + `full_by_key` 查表（整条禁用），未命中再 `disable_key()` + `partial_by_key` 查表。
+// 两项输入（`Rule` 切片、`registry`/两张索引表）都是只读共享，命中结果只携带
+// `Arc::as_ptr` 身份 / 原文借用 / 域级 `(key, text, domains)`，由主线程逐一落账，
+// 保持 `state.full` 内容、`state.partial` 各键下的 push 顺序与原串行循环逐位一致。
+
+/// 单条规则的 badfilter 扫描结果（`'a` 借用被扫规则的原文，避免命中前就 `to_string`）。
+enum BadfilterScanHit<'a> {
+    None,
+    Full { id: usize, raw: &'a str },
+    Partial { key: u32, text: String, domains: Vec<Domain> },
+}
+
+/// 扫描一条规则（与串行循环内联的两段判定逐行等价；`id` 为 `retain_by_identity` 用的元素身份）。
+fn scan_badfilter_rule<'a>(
+    id: usize,
+    rule: &'a Rule,
+    full_by_key: &HashMap<u32, Vec<usize>, FnvBuild>,
+    partial_by_key: &HashMap<u32, Vec<usize>, FnvBuild>,
+    registry: &BadfilterRegistry,
+) -> BadfilterScanHit<'a> {
+    let raw = rule.raw();
+    if !full_by_key.is_empty() {
+        if let Some(indices) = full_by_key.get(&crate::rule::fnv1a32(raw.as_bytes(), 0x811c_9dc5)) {
+            if indices.iter().any(|&index| registry.entries()[index].full_text == raw) {
+                return BadfilterScanHit::Full { id, raw };
+            }
+        }
+    }
+    if !partial_by_key.is_empty() {
+        let key = rule.disable_key();
+        if let Some(indices) = partial_by_key.get(&key) {
+            if let Some((text, domains)) = NetworkRules::match_partial(registry, indices, rule) {
+                return BadfilterScanHit::Partial { key, text, domains };
+            }
+        }
+    }
+    BadfilterScanHit::None
+}
+
+/// `ZEN_BADFILTER_THREADS`：并行 badfilter 扫描线程数；未设用 `available_parallelism`（上限 8）。
+/// `ZEN_BADFILTER_PARALLEL=0` 强制走原串行路径（对照/回退开关）。
+const BADFILTER_PARALLEL_MIN: usize = 8192;
+
+fn badfilter_threads() -> usize {
+    if std::env::var_os("ZEN_BADFILTER_PARALLEL").is_some_and(|v| v == "0") {
+        return 1;
+    }
+    match std::env::var("ZEN_BADFILTER_THREADS") {
+        Ok(text) => text.parse::<usize>().unwrap_or(1).clamp(1, 64),
+        Err(_) => std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8),
+    }
+}
+
 impl DisableState {
     /// 该规则对该主机是否被 badfilter 域级禁用（请求期热路径）。
     fn is_disabled(&self, rule: &Rule, host: &str) -> bool {
@@ -1774,26 +1833,84 @@ impl NetworkRules {
         let mut drop_ids: std::collections::HashSet<usize, FnvBuild> =
             std::collections::HashSet::with_hasher(FnvBuild);
 
-        for rule in build.primary.all_slice() {
-            let raw = rule.raw();
-            if !full_by_key.is_empty() {
-                if let Some(indices) =
-                    full_by_key.get(&crate::rule::fnv1a32(raw.as_bytes(), 0x811c_9dc5))
-                {
-                    if indices.iter().any(|&index| entries[index].full_text == raw) {
-                        drop_ids.insert(Arc::as_ptr(rule) as usize);
+        // O2（loadopt-safe 2026-12-17）：规则数够多且线程数 >1 时把只读扫描搬进工作线程；
+        // 命中按 chunk 顺序回主线程落账，`state.full` 内容与 `state.partial` 各键下顺序与串行逐位一致。
+        let scan_threads = badfilter_threads();
+        let primary_all = build.primary.all_slice();
+        if scan_threads > 1 && primary_all.len() >= BADFILTER_PARALLEL_MIN {
+            let chunk = primary_all
+                .len()
+                .div_ceil(scan_threads.saturating_mul(4))
+                .max(512);
+            let hits: Vec<Vec<BadfilterScanHit<'_>>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(primary_all.len().div_ceil(chunk));
+                for chunk_rules in primary_all.chunks(chunk) {
+                    let full_by_key = &full_by_key;
+                    let partial_by_key = &partial_by_key;
+                    let registry = &registry;
+                    handles.push(scope.spawn(move || {
+                        // 稀疏回传：只带命中项（本语料 45/865k），不把 ~53 万条 None 占位
+                        // 跨线程搬回（会多占 ~12–13MB 瞬时峰值）。
+                        chunk_rules
+                            .iter()
+                            .filter_map(|rule| {
+                                match scan_badfilter_rule(
+                                    Arc::as_ptr(rule) as usize,
+                                    rule,
+                                    full_by_key,
+                                    partial_by_key,
+                                    registry,
+                                ) {
+                                    BadfilterScanHit::None => None,
+                                    hit => Some(hit),
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect()
+            });
+            for hit in hits.into_iter().flatten() {
+                match hit {
+                    BadfilterScanHit::None => {}
+                    BadfilterScanHit::Full { id, raw } => {
+                        drop_ids.insert(id);
                         state.full.insert(raw.to_string());
                         disabled += 1;
-                        continue;
+                    }
+                    BadfilterScanHit::Partial { key, text, domains } => {
+                        state
+                            .partial
+                            .entry(key)
+                            .or_default()
+                            .push(PartialDisable { text, domains });
                     }
                 }
             }
-            if !partial_by_key.is_empty() {
-                if let Some(indices) = partial_by_key.get(&rule.disable_key()) {
-                    if let Some((text, domains)) = Self::match_partial(&registry, indices, rule) {
+        } else {
+            for rule in primary_all {
+                match scan_badfilter_rule(
+                    Arc::as_ptr(rule) as usize,
+                    rule,
+                    &full_by_key,
+                    &partial_by_key,
+                    &registry,
+                ) {
+                    BadfilterScanHit::None => {}
+                    BadfilterScanHit::Full { id, raw } => {
+                        drop_ids.insert(id);
+                        state.full.insert(raw.to_string());
+                        disabled += 1;
+                    }
+                    BadfilterScanHit::Partial { key, text, domains } => {
                         state
                             .partial
-                            .entry(rule.disable_key())
+                            .entry(key)
                             .or_default()
                             .push(PartialDisable { text, domains });
                     }
