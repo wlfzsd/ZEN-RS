@@ -55,3 +55,7 @@ windows-sys = { version = "0.101", features = [
 # default-features=false 关掉 Linux 的 libappindicator（本程序只发 Windows 版，
 # 关掉可少解析 gtk 依赖；Windows 后端不受特性开关影响）。
 tray-icon = { version = "0.24", default-features = false }
+# v0.4.1 托盘显示修复：从 `eframe::Frame`（实现 `HasWindowHandle`）取本进程主窗口 HWND，
+# 做延迟 Focus 之外的 Win32 原生恢复/置前兜底（见 src/tray_show.rs）。
+# 版本与 eframe→winit/egui-winit 已锁定的 0.6.2 一致，不新增传递依赖树。
+raw-window-handle = "0.6"

@@ -147,6 +147,20 @@ mod imp {
                 Err(_) => None,
             }
         }
+
+        /// 自测钩子（仅 `ZEN_DEBUG_TRAY_SELFTEST=1` 且 `--debug-instance` 的调试实例用）：
+        /// 把动作放进**与真实托盘事件相同的 pending 队列**，由 `poll` → `handle_tray_action`
+        /// 原路径消费——不合成鼠标、不另起一条测试专用分支。
+        pub fn inject_for_selftest(&self, action: TrayAction) -> bool {
+            match self.pending.lock() {
+                Ok(mut q) => {
+                    q.push_back(action);
+                    true
+                }
+                // 防御: 事件线程若 panic 毒化互斥量，自测如实报失败而不是 panic｜依据: tray.rs:146 同款毒化处理｜移除: 事件线程改为无锁通道后删掉
+                Err(_) => false,
+            }
+        }
     }
 
     /// 解码内嵌 PNG → (RGBA8 字节, 宽, 高)。
@@ -203,6 +217,11 @@ mod imp {
 
         pub fn poll(&self) -> Option<TrayAction> {
             None
+        }
+
+        /// 非 Windows 无托盘：自测注入如实返回 false（调用方据此记 FAIL，不静默）。
+        pub fn inject_for_selftest(&self, _action: TrayAction) -> bool {
+            false
         }
     }
 }

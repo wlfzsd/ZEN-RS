@@ -98,7 +98,7 @@ zen-net：转发上游、改写响应、注入元素隐藏 / 脚本 / CSP，回�
   可用 `ZEN_PLUS_CONFIG_DIR` / `ZEN_PLUS_DATA_DIR` 覆盖（环境变量名保持兼容）。
 - `config.json` 与 Go 版逐键兼容，可直接沿用旧配置；迁移逻辑在 `zen-core/src/migrations.rs`
   （legacy 迁移包含 v0.26.1 空操作与 v0.27.0，对齐 Go/官方行为）。
-- 命令行支持 `--start`、`--headless --port`、`--quit`、`--version`、`--autostart on|off|status` 等；`--headless` 不修改系统代理。
+- 命令行支持 `--start`、`--headless --port`、`--debug-instance`、`--quit`、`--version`、`--autostart on|off|status` 等；`--headless` 不修改系统代理；`--debug-instance` 归 GUI 模式并跳过单实例互斥（不唤醒/不激活已运行实例，可与其他实例并存；用于隔离调试，需配合独立 `--data-dir`）。
 
 ## 7. 验证与证据边界
 

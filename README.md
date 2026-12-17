@@ -62,6 +62,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 build --release
 .\target\release\zen-plus-rs.exe            # 正常启动（窗口；首次使用按界面提示安装/信任 CA）
 .\target\release\zen-plus-rs.exe --start    # 启动并自动开启代理
 .\target\release\zen-plus-rs.exe --headless --port 8899   # 只跑代理，不开窗口（脚本/服务场景）
+.\target\release\zen-plus-rs.exe --debug-instance --data-dir E:\ZenDebug --port 0   # 隔离调试实例（跳过单实例互斥，可与正式实例并存）
 .\target\release\zen-plus-rs.exe --version
 ```
 
@@ -71,6 +72,8 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 build --release
   管理根证书。**沙箱/测试实例禁止执行 `--install-ca`**（会污染当前用户根证书库）。
 - 代理端口、PAC 端口、忽略的主机、上游代理保存后需重启代理生效（界面会提示）。
 - `--headless` 不修改系统代理与根证书；`--start` 才会启用系统代理。
+- **托盘与窗口**：左键点托盘图标或菜单「显示窗口」会恢复被最小化、从托盘隐藏或被其他窗口遮挡的窗口并带到前台（不永久置顶，结束后不带 `WS_EX_TOPMOST`）；X 关闭仍是隐藏到托盘，菜单「隐藏窗口」/退出语义不变。
+- **`--debug-instance`（v0.4.1 起）**：调试实例模式，归 GUI 模式（不额外弹控制台，但 `--help` 列出）。跳过单实例互斥，绝不调用 `notify_running_instance()`，不唤醒/不激活/不弹起正在运行的正式实例，可与其他实例并存；启动日志写一行「调试模式：…」。仅用于隔离测试，建议搭配独立 `--data-dir <目录>`（必要时 `--port 0`）。无该旗标时普通模式的单实例唤醒行为不变。另有仅调试用的环境变量 `ZEN_DEBUG_TRAY_SELFTEST=1`（仅 `--debug-instance` 下生效）：启动约 2 s 后自动执行托盘显示自测（最小化→显示→隐藏→显示），结果以 `ZEN_TRAY_SELFTEST result=PASS|FAIL` 写入日志；普通实例忽略该变量。
 
 ## 状态与验证（截至 2026-12-17，v0.4.0 发布）
 

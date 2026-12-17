@@ -17,6 +17,7 @@ use crate::i18n::{t, tr, Lang};
 use crate::instance::WakeWatch;
 use crate::quit::QuitWatch;
 use crate::tray::{Tray, TrayAction};
+use crate::tray_show;
 use crate::ui::toast::{self, ToastKind};
 use crate::ui::{self, Action, AppView, Message};
 use crate::ui::settings::CaStoreState;
@@ -75,6 +76,75 @@ impl Tab {
     }
 }
 
+/// 托盘/唤醒「显示窗口」的后续帧兜底状态（见 `show_window` / `poll_pending_show`）。
+///
+/// 为什么需要：`show_window` 同帧发 `Visible(true)+Minimized(false)+Focus` 后，
+/// `ViewportCommand` 要等 `logic` 返回才由 eframe/egui-winit 应用；再下一逻辑帧才有机会
+/// 观察真实结果并补发 Focus / 做 Win32 原生兜底（隐藏时靠 `ctx.request_repaint()` 唤醒）。
+struct PendingShow {
+    /// 本进程主窗口 HWND（`None` = 离屏测试/窗口尚未就绪，只做延迟 Focus，不调 Win32）。
+    hwnd: Option<isize>,
+    started: Instant,
+    next_at: Instant,
+    attempts: u32,
+    /// 达标后连续确认的帧数（≥2 才收尾，防止刚恢复又被系统/后续命令抢回）。
+    confirmations: u32,
+    last: Option<tray_show::ShowState>,
+    actions: tray_show::NativeActions,
+}
+
+/// `ZEN_DEBUG_TRAY_SELFTEST=1` 自测状态机阶段（仅 `--debug-instance` 生效）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelftestPhase {
+    /// 等窗口就绪稳定。
+    WaitReady,
+    /// 已原生最小化，等一帧观察最小化态。
+    MinimizeObserved,
+    /// 已把 `TrayAction::Show` 放进托盘队列，等恢复后观察。
+    AfterMinimizeShown,
+    /// 已 `hide_to_tray`，等一帧观察隐藏态。
+    HideObserved,
+    /// 已把 `TrayAction::Show` 放进托盘队列，等恢复后观察。
+    AfterHideShown,
+    /// 再等 1.5s 复核仍在前台且无 TOPMOST。
+    FinalWait,
+    Done,
+}
+
+/// 调试自测状态机（`app.rs::tray_selftest_step`）。只记录 Win32 原生观测值与 PASS/FAIL 结论。
+struct TraySelftest {
+    phase: SelftestPhase,
+    next_at: Instant,
+    minimize_before: Option<tray_show::ShowState>,
+    minimize_after: Option<tray_show::ShowState>,
+    hide_before: Option<tray_show::ShowState>,
+    hide_after: Option<tray_show::ShowState>,
+    final_state: Option<tray_show::ShowState>,
+    minimize_ok: bool,
+    hide_ok: bool,
+    final_ok: bool,
+    note: String,
+}
+
+impl TraySelftest {
+    fn new() -> Self {
+        Self {
+            phase: SelftestPhase::WaitReady,
+            // 等窗口创建 + 首帧绘制 + 托盘就绪后再开始（≈2s）。
+            next_at: Instant::now() + Duration::from_millis(2000),
+            minimize_before: None,
+            minimize_after: None,
+            hide_before: None,
+            hide_after: None,
+            final_state: None,
+            minimize_ok: false,
+            hide_ok: false,
+            final_ok: false,
+            note: String::new(),
+        }
+    }
+}
+
 /// eframe 应用。
 pub struct GuiApp {
     backend: Arc<dyn Backend>,
@@ -109,6 +179,17 @@ pub struct GuiApp {
     wake: Option<WakeWatch>,
     /// 窗口是否已隐藏到托盘（隐藏期间 eframe 只跑 logic、不跑绘制）
     hidden: bool,
+    /// 本进程主窗口 HWND（每帧 `logic` 从 `eframe::Frame` 的 `HasWindowHandle` 取；
+    /// 离屏测试 / 无窗口时为 None，此时所有 Win32 兜底安全跳过）。
+    window_hwnd: Option<isize>,
+    /// 最近一帧 winit 缓存的窗口状态 `(has_focus, is_visible, is_minimized)`，仅日志/自测用。
+    last_winit_state: Option<(bool, bool, bool)>,
+    /// 托盘/唤醒「显示窗口」的后续帧兜底（延迟 Focus + Win32 恢复/置前，成功后清除）。
+    pending_show: Option<PendingShow>,
+    /// 是否 `--debug-instance` 启动（调试实例；仅影响日志与自测门控，不改变其它行为）。
+    debug_instance: bool,
+    /// `ZEN_DEBUG_TRAY_SELFTEST=1` 自测状态机（仅 `--debug-instance` 启用；默认 None）。
+    tray_selftest: Option<TraySelftest>,
     /// 点「启动」后要复核一次根证书库：缺失/读取失败 ⇒ 必须出提示（不再静默）。
     /// 用户口径 2026-12-13：「点启动的时候，会检测系统证书吗？…手动删除证书也没有任何提示」。
     ca_check_after_start: bool,
@@ -129,16 +210,37 @@ pub struct GuiApp {
 
 impl GuiApp {
     /// eframe 入口用。
+    ///
+    /// `debug_instance`＝命令行 `--debug-instance`（调试实例）。只用于门控托盘自测钩子与日志，
+    /// 不改变正常启动的任何行为（正常实例该参数为 false）。
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         backend: Arc<dyn Backend>,
         rt: tokio::runtime::Handle,
         start_on_launch: bool,
         fonts_ok: bool,
+        debug_instance: bool,
     ) -> Self {
         let mut app = Self::from_parts(&cc.egui_ctx, backend, rt, start_on_launch, fonts_ok);
         // 托盘与 `--quit` 通道只在真实 GUI 进程里创建（离屏测试走 from_parts，不碰通知区）。
         app.attach_platform(cc.egui_ctx.clone());
+        app.debug_instance = debug_instance;
+        let selftest_env = std::env::var("ZEN_DEBUG_TRAY_SELFTEST")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if selftest_env {
+            if debug_instance {
+                // 只在调试实例生效：自动走 最小化→托盘显示、隐藏到托盘→托盘显示 两场景。
+                app.tray_selftest = Some(TraySelftest::new());
+                zen_core::zlog_info!(
+                    "托盘自测：ZEN_DEBUG_TRAY_SELFTEST=1 已启用（仅 --debug-instance；约 2s 后自动执行最小化→显示、隐藏→显示两场景）"
+                );
+            } else {
+                zen_core::zlog_warn!(
+                    "托盘自测：ZEN_DEBUG_TRAY_SELFTEST=1 已设置但未带 --debug-instance，已忽略（自测只在调试实例生效，不碰正式实例窗口）"
+                );
+            }
+        }
         // 证书库实际状态：启动即做一次只读查询（界面以库为准，不看配置标志）。
         app.request_ca_store_refresh(&cc.egui_ctx);
         // 更新策略=启动检查：延迟 10 秒检查一次（同 Go 启动后后台检查、不拦启动）。
@@ -185,6 +287,11 @@ impl GuiApp {
             quit: None,
             wake: None,
             hidden: false,
+            window_hwnd: None,
+            last_winit_state: None,
+            pending_show: None,
+            debug_instance: false,
+            tray_selftest: None,
             ca_check_after_start: false,
             window_state_debug: std::env::var("ZEN_DEBUG_WINDOW_STATE")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -1137,6 +1244,11 @@ impl GuiApp {
             }
         }
 
+        // 1.5) 上一次“显示窗口”的后续帧兜底（延迟重发 Focus + Win32 原生恢复/置前）。
+        //      放在唤醒/托盘/自测之前：这些步骤可能再次调用 show_window，本帧新排队的
+        //      ViewportCommand 必须等 logic 返回后由 eframe 应用，下一逻辑帧才做原生尝试。
+        self.poll_pending_show(ctx);
+
         // 2) 另一个实例的唤醒请求：把窗口显示出来（不打断代理，等价 Go 侧把窗口提到前台）
         if self.wake.as_ref().map(WakeWatch::poll).unwrap_or(false) {
             zen_core::zlog_info!("收到另一个实例的唤醒请求，窗口已显示");
@@ -1147,6 +1259,9 @@ impl GuiApp {
         if let Some(action) = self.tray.as_ref().and_then(Tray::poll) {
             self.handle_tray_action(ctx, action);
         }
+
+        // 3.6) 托盘自测钩子（仅 --debug-instance + ZEN_DEBUG_TRAY_SELFTEST=1 时有状态机）
+        self.tray_selftest_step(ctx);
 
         // 3.5) 应用内空格键启停（对齐 Go `frontend/src/ProxyHotkey.tsx:10-18`：
         //      仅在窗口可见、且焦点不在输入框时生效，避免在规则/URL 输入框里打空格就启停代理）。
@@ -1254,6 +1369,8 @@ impl GuiApp {
 
     /// 把窗口藏进托盘：只藏窗口，进程与代理继续运行。
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        // 隐藏优先于任何尚未完成的“显示”兜底：取消 pending，避免下一帧又把窗口拉回来。
+        self.pending_show = None;
         // 两个命令缺一不可（依据：eframe-0.38.0/src/native/glow_integration.rs:687-701）：
         // - Visible(false)：原生窗口真正藏起来；
         // - Minimized(true)：让 eframe 的 ViewportInfo::visible() 判"不可见"，
@@ -1267,14 +1384,343 @@ impl GuiApp {
         ctx.request_repaint_after(Duration::from_secs(1));
     }
 
-    /// 从托盘唤回窗口。
+    /// 从托盘/唤醒事件唤回窗口（v0.4.1 修复：不再只依赖同帧 `Focus`）。
+    ///
+    /// 本函数只做三件事：①记下显示前的原生状态用于日志/自测；②按原语义发
+    /// `Visible(true) → Minimized(false) → Focus` 并清 `hidden`；③登记 `pending_show`，
+    /// 由 `poll_pending_show` 在**后续逻辑帧**里（eframe 已应用上面的命令之后）重发 Focus
+    /// 并用 Win32 原生 API 兜底恢复/置前，同时保证最终不带 `WS_EX_TOPMOST`。
     fn show_window(&mut self, ctx: &egui::Context) {
+        let hwnd = self.window_hwnd;
+        let pre = hwnd.map(tray_show::probe);
+        let pre_text = pre
+            .map(|s| s.summary())
+            .unwrap_or_else(|| "none".to_string());
+        zen_core::zlog_info!(
+            "托盘显示：请求显示窗口（hidden_before={} window_hwnd={:?} viewport_visible={:?} viewport_minimized={:?} native=[{}] winit_cache={:?}）",
+            self.hidden,
+            hwnd,
+            ctx.input(|i| i.viewport().visible()),
+            ctx.input(|i| i.viewport().minimized),
+            pre_text,
+            self.last_winit_state
+        );
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         self.hidden = false;
         self.dirty = true;
+        // 后续帧兜底。不在此处直接调 ShowWindow：ViewportCommand 要等 logic 返回后由
+        // eframe/egui-winit 应用（glow_integration.rs:742-746 / handle_viewport_output），
+        // 同帧先动原生窗口会打乱 winit 的窗口状态缓存。next_at=now 表示“下一逻辑帧就试”。
+        let now = Instant::now();
+        self.pending_show = Some(PendingShow {
+            hwnd,
+            started: now,
+            next_at: now,
+            attempts: 0,
+            confirmations: 0,
+            last: pre,
+            actions: tray_show::NativeActions::default(),
+        });
         ctx.request_repaint();
+        ctx.request_repaint_after(tray_show::SHOW_RETRY_INTERVAL);
+    }
+
+    /// 托盘/唤醒「显示窗口」的后续帧兜底（延迟 Focus + Win32 原生恢复/置前）。
+    ///
+    /// 时序（每帧由 `tick` 在唤醒/托盘处理之前调用一次）：
+    /// - 第 1 次调用：`show_window` 刚排的 `ViewportCommand` 已由 eframe 应用；探一次原生状态
+    ///   （日志 `before=` 即“仅靠 eframe/winit 基线命令”的结果），不达标才动 Win32；
+    /// - 达标后隔 120ms 再复核一帧（`confirmations≥2`）才收尾并清 `pending_show`；
+    /// - 失败（前台锁极强/窗口被禁用）最多 `SHOW_MAX_ATTEMPTS` 次或 `SHOW_DEADLINE` 后停止，
+    ///   写 WARN 日志 + 闪任务栏按钮，不忙等、不 panic，且 `ensure_shown_and_foreground`
+    ///   已确保不残留 TOPMOST。
+    fn poll_pending_show(&mut self, ctx: &egui::Context) {
+        let Some(mut p) = self.pending_show.take() else {
+            return;
+        };
+        if self.hidden || self.quitting {
+            zen_core::zlog_info!("托盘显示：窗口已再次隐藏/进入退出，取消后续置前重试");
+            return;
+        }
+        let now = Instant::now();
+        let mut next_delay = tray_show::SHOW_RETRY_INTERVAL;
+        let mut finished = false;
+        match p.hwnd {
+            Some(hwnd) => {
+                if !tray_show::window_alive(hwnd) {
+                    zen_core::zlog_warn!(
+                        "托盘显示：窗口句柄已失效（尝试前窗口已销毁），停止原生兜底"
+                    );
+                    return;
+                }
+                if now < p.next_at {
+                    ctx.request_repaint_after(p.next_at.saturating_duration_since(now));
+                    self.pending_show = Some(p);
+                    return;
+                }
+                let before = tray_show::probe(hwnd);
+                let (after, actions) =
+                    tray_show::ensure_shown_and_foreground(hwnd, p.attempts + 1);
+                p.attempts += 1;
+                p.last = Some(after);
+                p.actions = actions;
+                zen_core::zlog_info!(
+                    "托盘显示：原生恢复/置前尝试 attempt={} before=[{}] after=[{}] actions=[{}] winit_cache={:?}",
+                    p.attempts,
+                    before.summary(),
+                    after.summary(),
+                    actions.summary(),
+                    self.last_winit_state
+                );
+                if after.settled() {
+                    p.confirmations += 1;
+                    if p.confirmations >= 2 {
+                        zen_core::zlog_info!(
+                            "托盘显示：窗口已恢复并带到前台（attempts={}，复核 {} 帧，{}）",
+                            p.attempts,
+                            p.confirmations,
+                            after.summary()
+                        );
+                        finished = true;
+                    } else {
+                        next_delay = tray_show::SHOW_CONFIRM_INTERVAL;
+                    }
+                } else if p.attempts >= tray_show::SHOW_MAX_ATTEMPTS
+                    || now.duration_since(p.started) >= tray_show::SHOW_DEADLINE
+                {
+                    zen_core::zlog_warn!(
+                        "托盘显示：未能在 {} 次尝试 / {}ms 内把窗口带到前台（{}）；停止重试并已确保不保留 TOPMOST，请点任务栏按钮或托盘图标再试",
+                        p.attempts,
+                        now.duration_since(p.started).as_millis(),
+                        after.summary()
+                    );
+                    tray_show::flash_taskbar(hwnd);
+                    finished = true;
+                } else if p.attempts <= 2 {
+                    // winit 的 has_focus 缓存由 WM_ACTIVATE/WM_SETFOCUS 异步更新；隔帧再发 Focus。
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+            }
+            None => {
+                // 离屏测试 / 窗口尚未创建：不调 Win32，按逻辑帧补 Focus（不等 16ms 定时）。
+                p.attempts += 1;
+                if p.attempts >= 2 {
+                    zen_core::zlog_info!(
+                        "托盘显示：未取得主窗口 HWND（离屏测试或窗口尚未就绪），跳过原生兜底（已发 {} 次延迟 Focus）",
+                        p.attempts
+                    );
+                    finished = true;
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+            }
+        }
+        if !finished {
+            p.next_at = now + next_delay;
+            ctx.request_repaint_after(next_delay);
+            self.pending_show = Some(p);
+        }
+    }
+
+    /// 自测钩子：把 `TrayAction::Show` 放进**与托盘左键/菜单相同的 pending 队列**，
+    /// 并像托盘线程（`tray.rs:131-134`）那样 `request_repaint()` 唤醒界面。
+    fn inject_tray_show_for_selftest(&mut self, ctx: &egui::Context) -> bool {
+        let injected = self
+            .tray
+            .as_ref()
+            .map(|tray| tray.inject_for_selftest(TrayAction::Show))
+            .unwrap_or(false);
+        if injected {
+            ctx.request_repaint();
+        }
+        injected
+    }
+
+    /// `ZEN_DEBUG_TRAY_SELFTEST=1` 自测状态机（仅 `--debug-instance`）。
+    ///
+    /// 两个场景都走真实路径、不合成鼠标、不碰其它进程窗口：
+    /// 1) **最小化→显示**：`ShowWindow(SW_MINIMIZE)` 原生最小化本进程测试窗口（等价用户点最小化），
+    ///    再把 `TrayAction::Show` 放进托盘事件队列 → `Tray::poll → handle_tray_action → show_window`；
+    /// 2) **隐藏到托盘→显示**：`hide_to_tray`（与 X 关窗/菜单“隐藏窗口”同一函数）→ 同样注入 Show。
+    /// 每阶段用 Win32 原生观测（`tray_show::probe`）并把 `ZEN_TRAY_SELFTEST ...` 行写入日志；
+    /// 最终输出 `ZEN_TRAY_SELFTEST result=PASS|FAIL ...` 并 `log::flush()`。
+    fn tray_selftest_step(&mut self, ctx: &egui::Context) {
+        let Some(mut st) = self.tray_selftest.take() else {
+            return;
+        };
+        if st.phase == SelftestPhase::Done {
+            return;
+        }
+        // 自测期间保持 ~50ms 的 tick 节拍（隐藏时默认心跳 1s 太慢）；Done 后自动停。
+        ctx.request_repaint_after(Duration::from_millis(50));
+        let now = Instant::now();
+        if now < st.next_at {
+            self.tray_selftest = Some(st);
+            return;
+        }
+        let hwnd = self.window_hwnd;
+        let probe = |h: Option<isize>| -> tray_show::ShowState {
+            h.map(tray_show::probe).unwrap_or_default()
+        };
+        match st.phase {
+            SelftestPhase::WaitReady => match hwnd {
+                Some(h) => {
+                    let s = tray_show::probe(h);
+                    zen_core::zlog_info!(
+                        "ZEN_TRAY_SELFTEST stage=ready hwnd={h} hidden={} {} winit_cache={:?} fg_pid={}",
+                        self.hidden,
+                        s.summary(),
+                        self.last_winit_state,
+                        s.foreground_pid
+                    );
+                    tray_show::minimize_for_selftest(h);
+                    st.phase = SelftestPhase::MinimizeObserved;
+                    st.next_at = now + Duration::from_millis(700);
+                }
+                None => {
+                    zen_core::zlog_warn!(
+                        "ZEN_TRAY_SELFTEST result=FAIL reason=no_hwnd（窗口未就绪或非 GUI 模式）"
+                    );
+                    zen_core::log::flush();
+                    st.phase = SelftestPhase::Done;
+                }
+            },
+            SelftestPhase::MinimizeObserved => {
+                let s = probe(hwnd);
+                st.minimize_before = Some(s);
+                zen_core::zlog_info!(
+                    "ZEN_TRAY_SELFTEST stage=minimized {} hidden={}",
+                    s.summary(),
+                    self.hidden
+                );
+                if s.iconic && !s.foreground {
+                    let injected = self.inject_tray_show_for_selftest(ctx);
+                    zen_core::zlog_info!(
+                        "ZEN_TRAY_SELFTEST action=inject_show after=minimize injected={injected}"
+                    );
+                } else {
+                    st.note.push_str(&format!(
+                        "minimize_state_unexpected(iconic={},foreground={}) ",
+                        u8::from(s.iconic),
+                        u8::from(s.foreground)
+                    ));
+                }
+                st.phase = SelftestPhase::AfterMinimizeShown;
+                st.next_at = now + Duration::from_millis(1500);
+            }
+            SelftestPhase::AfterMinimizeShown => {
+                let s = probe(hwnd);
+                st.minimize_after = Some(s);
+                zen_core::zlog_info!(
+                    "ZEN_TRAY_SELFTEST stage=show-after-minimize hidden={} {}",
+                    self.hidden,
+                    s.summary()
+                );
+                st.minimize_ok = s.settled()
+                    && !self.hidden
+                    && st
+                        .minimize_before
+                        .map(|b| b.iconic && !b.foreground)
+                        .unwrap_or(false);
+                if !st.minimize_ok {
+                    st.note.push_str(&format!("minimize_scenario_failed(after=[{}]) ", s.summary()));
+                }
+                self.hide_to_tray(ctx);
+                st.phase = SelftestPhase::HideObserved;
+                st.next_at = now + Duration::from_millis(900);
+            }
+            SelftestPhase::HideObserved => {
+                let s = probe(hwnd);
+                st.hide_before = Some(s);
+                zen_core::zlog_info!(
+                    "ZEN_TRAY_SELFTEST stage=hidden-before-show hidden={} {}",
+                    self.hidden,
+                    s.summary()
+                );
+                if !s.visible && s.iconic && self.hidden {
+                    let injected = self.inject_tray_show_for_selftest(ctx);
+                    zen_core::zlog_info!(
+                        "ZEN_TRAY_SELFTEST action=inject_show after=hide injected={injected}"
+                    );
+                } else {
+                    st.note.push_str(&format!(
+                        "hide_state_unexpected(hidden={},visible={},iconic={}) ",
+                        u8::from(self.hidden),
+                        u8::from(s.visible),
+                        u8::from(s.iconic)
+                    ));
+                }
+                st.phase = SelftestPhase::AfterHideShown;
+                st.next_at = now + Duration::from_millis(1500);
+            }
+            SelftestPhase::AfterHideShown => {
+                let s = probe(hwnd);
+                st.hide_after = Some(s);
+                zen_core::zlog_info!(
+                    "ZEN_TRAY_SELFTEST stage=show-after-hide hidden={} {}",
+                    self.hidden,
+                    s.summary()
+                );
+                st.hide_ok = s.settled()
+                    && !self.hidden
+                    && st
+                        .hide_before
+                        .map(|b| !b.visible && b.iconic && !b.foreground)
+                        .unwrap_or(false);
+                if !st.hide_ok {
+                    st.note.push_str(&format!("hide_scenario_failed(after=[{}]) ", s.summary()));
+                }
+                st.phase = SelftestPhase::FinalWait;
+                st.next_at = now + Duration::from_millis(1500);
+            }
+            SelftestPhase::FinalWait => {
+                let s = probe(hwnd);
+                st.final_state = Some(s);
+                zen_core::zlog_info!(
+                    "ZEN_TRAY_SELFTEST stage=final hidden={} {}",
+                    self.hidden,
+                    s.summary()
+                );
+                st.final_ok = s.settled() && !self.hidden;
+                let pass = st.minimize_ok && st.hide_ok && st.final_ok;
+                let fmt_state = |o: Option<tray_show::ShowState>| {
+                    o.map(|x| x.summary()).unwrap_or_else(|| "none".to_string())
+                };
+                if pass {
+                    zen_core::zlog_info!(
+                        "ZEN_TRAY_SELFTEST result=PASS minimize_before=[{}] minimize_after=[{}] hide_before=[{}] hide_after=[{}] final=[{}] hidden={}",
+                        fmt_state(st.minimize_before),
+                        fmt_state(st.minimize_after),
+                        fmt_state(st.hide_before),
+                        fmt_state(st.hide_after),
+                        fmt_state(st.final_state),
+                        self.hidden
+                    );
+                } else {
+                    zen_core::zlog_warn!(
+                        "ZEN_TRAY_SELFTEST result=FAIL minimize_ok={} hide_ok={} final_ok={} note=[{}] minimize_before=[{}] minimize_after=[{}] hide_before=[{}] hide_after=[{}] final=[{}] hidden={}",
+                        st.minimize_ok,
+                        st.hide_ok,
+                        st.final_ok,
+                        st.note,
+                        fmt_state(st.minimize_before),
+                        fmt_state(st.minimize_after),
+                        fmt_state(st.hide_before),
+                        fmt_state(st.hide_after),
+                        fmt_state(st.final_state),
+                        self.hidden
+                    );
+                }
+                zen_core::log::flush();
+                st.phase = SelftestPhase::Done;
+            }
+            SelftestPhase::Done => {}
+        }
+        if st.phase != SelftestPhase::Done {
+            self.tray_selftest = Some(st);
+        }
     }
 
     /// 导入配置后重启自身：先拉起一个延迟 1.5 秒的替换进程，再走正常退出（还原系统代理、撤托盘）。
@@ -1330,6 +1776,9 @@ impl GuiApp {
         }
         self.quitting = true;
         self.hidden = false;
+        // 进入退出流程后不再需要“把窗口带到前台”的兜底（避免退出途中再抢前台）。
+        self.pending_show = None;
+        self.tray_selftest = None;
 
         // 先撤托盘：通知区图标立刻消失，退出过程中不留"僵尸图标"。
         self.tray = None;
@@ -1420,7 +1869,17 @@ fn op_label(lang: Lang, op: &'static str) -> &'static str {
 }
 
 impl eframe::App for GuiApp {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // 每帧取本进程主窗口 HWND（`eframe::Frame: HasWindowHandle`，见 tray_show.rs 模块文档）；
+        // 同时记录 winit 缓存状态供日志/自测对照。离屏测试不走这里，字段保持 None。
+        self.window_hwnd = tray_show::hwnd_from_frame(frame);
+        self.last_winit_state = frame.winit_window().map(|w| {
+            (
+                w.has_focus(),
+                w.is_visible().unwrap_or(false),
+                w.is_minimized().unwrap_or(false),
+            )
+        });
         self.tick(ctx);
     }
 
@@ -1533,6 +1992,17 @@ mod tests {
         (app, backend, runtime, ctx)
     }
 
+    fn run_logic_frame(ctx: &egui::Context, app: &mut GuiApp) -> egui::LogicOutput {
+        ctx.run_logic(&egui::RawInput::default(), |ctx| app.tick(ctx))
+    }
+
+    fn root_commands(out: &egui::LogicOutput) -> Vec<egui::ViewportCommand> {
+        out.viewport_commands
+            .get(&egui::ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     #[test]
     fn all_four_tabs_render_offscreen_without_panic() {
         let (mut app, backend, _runtime, ctx) = app_with_backend();
@@ -1543,6 +2013,93 @@ mod tests {
             assert!(!output.shapes.is_empty(), "{tab:?} 页面没有任何绘制内容");
         }
         assert!(!backend.stats().is_running(), "未点启动时不得自行启动代理");
+    }
+
+    #[test]
+    fn show_window_emits_restore_commands_then_defers_focus_retry() {
+        let (mut app, _backend, _runtime, ctx) = app_with_backend();
+        // 第 1 帧：无待处理请求。
+        let _ = run_logic_frame(&ctx, &mut app);
+        assert!(app.pending_show.is_none());
+        // 第 2 帧：触发 show_window（托盘左键/菜单“显示窗口”/WakeWatch 最终都走它）。
+        let out1 = ctx.run_logic(&egui::RawInput::default(), |ctx| app.show_window(ctx));
+        let cmds = root_commands(&out1);
+        assert!(
+            cmds.contains(&egui::ViewportCommand::Visible(true)),
+            "应发 Visible(true): {cmds:?}"
+        );
+        assert!(
+            cmds.contains(&egui::ViewportCommand::Minimized(false)),
+            "应发 Minimized(false): {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(c, egui::ViewportCommand::Focus)),
+            "应发 Focus: {cmds:?}"
+        );
+        assert!(!app.hidden, "show_window 应清除 hidden");
+        let p = app.pending_show.as_ref().expect("应登记后续帧兜底");
+        assert_eq!(
+            p.attempts, 0,
+            "同帧不得消费 pending（原生兜底必须等 eframe 应用命令后的下一逻辑帧）"
+        );
+        assert!(p.hwnd.is_none(), "离屏/无窗口时 hwnd=None，不调 Win32");
+        // 第 3 帧：无 HWND → 延迟重发 1 次 Focus；第 4 帧收尾清 pending（不无限重试）。
+        let out2 = run_logic_frame(&ctx, &mut app);
+        assert!(
+            root_commands(&out2)
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::Focus)),
+            "下一逻辑帧应延迟重发 Focus"
+        );
+        let p2 = app.pending_show.as_ref().expect("首帧延迟 Focus 后 pending 仍在");
+        assert_eq!(p2.attempts, 1);
+        let out3 = run_logic_frame(&ctx, &mut app);
+        assert!(app.pending_show.is_none(), "无 HWND 时 2 帧后应清理 pending");
+        assert!(
+            !root_commands(&out3)
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::Focus)),
+            "pending 清理后不应再发 Focus"
+        );
+    }
+
+    #[test]
+    fn show_window_then_hide_cancels_pending_retry_and_keeps_hidden() {
+        let (mut app, _backend, _runtime, ctx) = app_with_backend();
+        let _ = run_logic_frame(&ctx, &mut app);
+        let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| app.show_window(ctx));
+        assert!(app.pending_show.is_some());
+        // 下一帧改为隐藏（与 X 关窗/菜单“隐藏窗口”同一路径）：隐藏优先，pending 取消。
+        let out = ctx.run_logic(&egui::RawInput::default(), |ctx| {
+            app.hide_to_tray(ctx);
+            app.tick(ctx);
+        });
+        let cmds = root_commands(&out);
+        assert!(cmds.contains(&egui::ViewportCommand::Visible(false)));
+        assert!(cmds.contains(&egui::ViewportCommand::Minimized(true)));
+        assert!(app.hidden, "hide_to_tray 应置 hidden");
+        assert!(app.pending_show.is_none(), "隐藏后必须取消未完成的显示兜底");
+        // 再跑一帧：不得冒出 Focus/Visible(true) 把窗口拉回来。
+        let out2 = run_logic_frame(&ctx, &mut app);
+        let cmds2 = root_commands(&out2);
+        assert!(
+            !cmds2.iter().any(|c| matches!(c, egui::ViewportCommand::Focus)),
+            "隐藏后不得再发 Focus: {cmds2:?}"
+        );
+        assert!(
+            !cmds2.contains(&egui::ViewportCommand::Visible(true)),
+            "隐藏后不得再发 Visible(true): {cmds2:?}"
+        );
+        assert!(app.hidden);
+    }
+
+    #[test]
+    fn tray_selftest_and_pending_are_absent_by_default() {
+        let (app, _backend, _runtime, _ctx) = app_with_backend();
+        assert!(app.tray_selftest.is_none(), "离屏/普通构造不得启用自测状态机");
+        assert!(!app.debug_instance);
+        assert!(app.pending_show.is_none());
+        assert!(app.window_hwnd.is_none());
     }
 
     /// 验收脚本 `scripts\theme_shots.ps1` / `tab_funcs.ps1` 已改为**自动定位页签**
