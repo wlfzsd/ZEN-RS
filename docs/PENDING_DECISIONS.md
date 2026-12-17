@@ -1,10 +1,10 @@
-# status=active | date=2026-12-17 | verified_at=2026-12-17 17:20 | depends=README.md#sha256:a0b51bfb0f02535c,CHANGELOG.md#sha256:1b0a506a8942ac94 | supersedes= | scope=未合入候选 / 待用户裁决项台账（v0.4.1 发布后快照；i18n/selfupdate/head-abort 已合入 v0.4.0；托盘+--debug-instance+O2-only 已合入 v0.4.1；不构成“已支持/已发布”声明）
+# status=active | date=2026-12-17 | verified_at=2026-12-17 23:30 | depends=README.md#sha256:18a9ca7ba37aefed,CHANGELOG.md#sha256:b9db4cb035906211 | supersedes= | scope=未合入候选 / 待用户裁决项台账（v0.4.2 发布后快照；i18n/selfupdate/head-abort 已合入 v0.4.0；托盘+--debug-instance+O2-only 已合入 v0.4.1；v0.4.2 无功能改动；不构成“已支持/已发布”声明）
 
 # 未合入候选与待裁决项（PENDING DECISIONS；含 v0.4.0 已合入记录）
 
-> **快照时间**：2026-12-17 15:00–15:16（Asia/Shanghai）为原始未合入审计快照；**2026-12-17 15:40 更新（v0.4.0 发布）**：i18n（`5cd3cb3`）、selfupdate（`7b5ae26`）、m00900 HEAD-abort（`7645bb9`）三个候选已合入 **v0.4.0**（`release/v0.4.0` → `master`，tag `v0.4.0`；证据见 `CHANGELOG.md` 的 v0.4.0 节与 GitHub Release）。基线：`master` = v0.4.0 发布提交（tag `v0.4.0`）。**2026-12-17 17:05 更新（v0.4.1 发布）**：v0.4.1 为补丁发布，仅合入托盘显示修复 + `--debug-instance`（`cand/tray-debug-20261217@edb497f`，`release/v0.4.1` → `master`）。**2026-12-17 17:15 最终合并集更新**：v0.4.1 追加 **O2-only**（`4c04bac`，`apply_badfilters` 并行只读扫描，cherry-pick → `484341a`，default-on、`ZEN_BADFILTER_PARALLEL=0` 回退）；**O1a（`cb7ca87`）与 E1 raw v2/v3 本轮不合入**（E1 v2 的 default-on 需先修 R1+flip+重验）。**仍未合入/待裁决**：E1 raw v2/v3、O1a/其余 load-opt、leaf_off/P1-a、B05、tree-alt/raw-alt 等（见下表）。**本文件其余项仍是“未合入 / 待用户裁决 / 已否决”**，不表示已支持、已发布或已获授权；§1/§2/§8 正文为合入前的 15:00–15:16 审计快照原文（保留作记录），状态以本总表与各节首行更新为准。
+> **快照时间**：2026-12-17 15:00–15:16（Asia/Shanghai）为原始未合入审计快照；**2026-12-17 15:40 更新（v0.4.0 发布）**：i18n（`5cd3cb3`）、selfupdate（`7b5ae26`）、m00900 HEAD-abort（`7645bb9`）三个候选已合入 **v0.4.0**（`release/v0.4.0` → `master`，tag `v0.4.0`；证据见 `CHANGELOG.md` 的 v0.4.0 节与 GitHub Release）。基线：`master` = v0.4.0 发布提交（tag `v0.4.0`）。**2026-12-17 17:05 更新（v0.4.1 发布）**：v0.4.1 为补丁发布，仅合入托盘显示修复 + `--debug-instance`（`cand/tray-debug-20261217@edb497f`，`release/v0.4.1` → `master`）。**2026-12-17 17:15 最终合并集更新**：v0.4.1 追加 **O2-only**（`4c04bac`，`apply_badfilters` 并行只读扫描，cherry-pick → `484341a`，default-on、`ZEN_BADFILTER_PARALLEL=0` 回退）；**O1a（`cb7ca87`）与 E1 raw v2/v3 本轮不合入**（E1 v2 的 default-on 需先修 R1+flip+重验）。**仍未合入/待裁决**：E1 raw v2/v3、O1a/其余 load-opt、leaf_off/P1-a、B05、tree-alt/raw-alt 等（见下表）。**2026-12-17 23:30 更新（v0.4.2 发布）**：v0.4.2 无功能代码改动（README 按 round5 同口径重写、对比文档更名 `COMPARISON_ZENDESKTOP.md`、版本 0.4.2）；未合入/待裁决清单不变。**本文件其余项仍是“未合入 / 待用户裁决 / 已否决”**，不表示已支持、已发布或已获授权；§1/§2/§8 正文为合入前的 15:00–15:16 审计快照原文（保留作记录），状态以本总表与各节首行更新为准。
 >
-> 分支 tip 在审计后仍可能移动；标 **“待 Lead 补”** 的条目以对应 owner 的最终报告为准。证据路径位于交付包 `测试临时\zen-rs-release-20261216\final\`（不随公开仓库发布）；分支/commit 可用 `git show <commit>` 核对。
+> 分支 tip 在审计后仍可能移动；各条目状态以本文件总表与各节首行更新为准（所有原“待补”项已结项，见 §10）。证据路径位于交付包 `测试临时\zen-rs-release-20261216\final\`（不随公开仓库发布）；分支/commit 可用 `git show <commit>` 核对。
 
 ## 0. 一页总表
 
@@ -34,9 +34,9 @@
   - `feat/i18n-20261217@16b00dd`（`genesis base 437cd8b`，ahead 1；`21 files +3760/−78`）：接入官方 v0.31.2 的 12 语种词表 + 部分界面接线；报告 `final\i18n_20261217\I18N_REPORT.md`（01:19），另有 12 语种 JSON、`docs/I18N.md`（仅分支）。旧分支留档，以 `feat/i18n-full-20261217` 为准。
   - `feat/i18n-full-20261217@27eede5`（基于 `b5e8464`，ahead 1；同 `21 files +3760/−78`）：12 语种扩展版；审计时 i18n 子代理仍在 `worktrees\zen-rs-i18n-full` 补完/测试（`final\i18n_20261217\test_full.log` 15:07 仍在更新）。**本审计未触碰该 worktree**。
 - **master 真实状态**：`crates/zen-gui/src/i18n.rs` 仅 `Lang::ZhCn` / `Lang::EnUs`（`:12-16`），`Lang::all()` 返回 2 项（`:50-52`），`t(lang, zh, en)` 只有中/英二元（`:56-61`）；设置页语言下拉遍历 `Lang::all()`（`ui/settings.rs:1404-1416`）。→ **功能确实缺，不是“文档旧了”**。
-- **收益/边界**：12 语种词表与界面扩展可覆盖主要文案；旧报告口径称官方 162 key 未覆盖 44 处回退英文 + 125 条 UI 裸中文（`I18N_REPORT.md` §5，旧分支口径；**最新覆盖率/测试数字待 Lead 补**）。
-- **证据**：`final\i18n_20261217\I18N_REPORT.md`、`final\omission_audit_20261217\GIT_OMISSION_AUDIT.md` §3.2（L71-72）、`final\omission_audit_20261217\USER_DELIVERABLE_OMISSION_AUDIT.md`（U01/U02）。
-- **建议**：等 i18n owner 完成全量测试/覆盖复核与独立 S4，再由用户验收；合入后按“v0.4.0 合并项”更新 README/CHANGELOG 与 Release notes。**未合入前 README 仅保留“当前中文/英文两种”的现状描述**。
+- **收益/边界（最终）**：12 语种词表与全 UI 接线已上线：UI 生产段裸中文 **191 → 0**，词表 12 份各 162 key；官方 162 key 之外的新增文案在 10 语种回退英文、zh-TW 回退简体（有意兜底，非机器猜译）；外围非界面中文残余 160 条（64 条未接线）与无真实 GUI 截图复验为已知限制（见 `CHANGELOG.md` v0.4.0 与 `docs/I18N.md`）。
+- **证据**：`final\i18n_20261217\I18N_REPORT.md`、`final\omission_audit_20261217\GIT_OMISSION_AUDIT.md` §3.2（L71-72）、`final\omission_audit_20261217\USER_DELIVERABLE_OMISSION_AUDIT.md`（U01/U02）、`CHANGELOG.md` v0.4.0。
+- **结论（已关闭）**：i18n 自测 127+6 passed；独立 S4 复审（request-path）**PASS / P0=0**；P1 文档建议（README 行话/规则数方向/链接）已吸收进 v0.4.2 README；已随 v0.4.0 发布，README/CHANGELOG/Release notes 已按 12 语种现状更新，不再有“未接入/仅中英两种”的旧描述。
 
 ## 2. 自更新（selfupdate）
 
@@ -45,9 +45,9 @@
   - `feat/github-selfupdate@a5940f5`（base `437cd8b`，v0.2.0 之前；8 文件 +3278/−166）：默认源 `api.github.com/repos/wlfzsd/ZEN-RS/releases/latest`；`Automatic` 策略自动流式下载 → SHA-256（资产 `digest` 优先，否则 `SHA256SUMS`）校验 → 暂存 `updates\<version>\staged.json`；`Prompt` 只检查；**不自动替换 exe / 不重启**。实施报告自测：core 21 + net 17（mock HTTP）；`zen-net` 全量 314 passed；GUI 测试未运行（仅编译）。详见 `final\selfupdate_20261217\SELFUPDATE_IMPLEMENTATION_REPORT.md`。
   - `cand/selfupdate-v0.4.0-20261217`：基于 `b5e8464` 的重基候选。审计早期为 `86ef7d6`；15:04 推进到 **`7b5ae26`**（`fix(selfupdate): make 0.3.0 test fixtures version-independent and refresh docs`；`b5e8464..7b5ae26` 2 commits，9 文件 +3312/−173）。worktree `worktrees\zen-rs-selfupdate-rebase`（另一 detached `zen-rs-selfupdate-s4`）。`final\omission_audit_20261217\selfupdate_port\`、`s4_selfupdate\` 中其它 agent 的移植/独立复验仍在进行（15:08 仅见日志/raw 证据，未见最终报告）。
 - **master 真实状态**：仅有只读检查侧（`zen-core/src/update.rs:1-12`；`zen-net/src/app.rs:503-507` 明确“不做下载/校验/替换 exe”）；默认 `update.manifestUrl` 为空、无 UI 入口、无手动检查按钮（`config.rs:1813` 无调用者、`ui/mod.rs:77` 无 push 点）；启动 10s 检查仅在策略允许且配置了 manifest 时运行（`app.rs:824-845`）。→ **自动下载/校验/替换确实缺**；“只读检查”只是默认关闭的隐藏能力（README/CHANGELOG 已按此改写）。
-- **待 Lead 补**：`7b5ae26` 的移植后全量测试/独立 S4 结论、默认策略（Automatic/Prompt/Off）建议、是否可进入 v0.4.0。
-- **证据**：`SELFUPDATE_IMPLEMENTATION_REPORT.md`、`GIT_OMISSION_AUDIT.md` §3.2（L69-70）、`USER_DELIVERABLE_OMISSION_AUDIT.md`（U05）。
-- **建议**：等待移植与 S4 终稿后由用户决定是否合入及默认行为；合入前 README/CHANGELOG 只描述“未接入/仅只读检查默认关闭”。
+- **结论（已关闭）**：独立 S4（`SELFUPDATE_S4_INDEPENDENT.md`）**PASS-WITH-RISK / 0 blocker**；产品确认默认 `Prompt` 启动约 10s 后 GET GitHub、只检查/下载/校验/暂存、不自动替换/重启；已以 `7b5ae26` 合入并随 v0.4.0 发布（默认 `Prompt` 联网、不走系统代理、重定向/尺寸上限等限制见 `CHANGELOG.md` v0.4.0 与 `docs/SELFUPDATE.md`）。
+- **证据**：`SELFUPDATE_IMPLEMENTATION_REPORT.md`、`SELFUPDATE_S4_INDEPENDENT.md`、`GIT_OMISSION_AUDIT.md` §3.2（L69-70）、`USER_DELIVERABLE_OMISSION_AUDIT.md`（U05）。
+- **结论（已关闭）**：已合入并随 v0.4.0 发布；README/CHANGELOG 已更新为“检查 + 下载 + SHA-256 校验 + 暂存，不自动替换/重启”，不再有“未接入/仅只读检查”表述。
 
 ## 3. `opt/load-20261217`（load-opt）
 
@@ -122,15 +122,16 @@
 
 （完整 38 个未合入分支分类/差异/cherry 见 `GIT_OMISSION_AUDIT.md` §3.2，L63-108。）
 
-## 10. 待 Lead 补 / 待更新
+## 10. 已结项与仍待跟进（原“待补”项均已关闭）
 
-| 项 | 需要补什么 | 负责方 |
+| 项 | 结论 | 负责方 |
 |---|---|---|
-| ~~`feat/i18n-full-20261217`~~ | **已关闭**：以 `5cd3cb3` 合入 v0.4.0（自测 127+6；合并树验证见 CHANGELOG v0.4.0） | — |
-| ~~`cand/selfupdate-v0.4.0-20261217@7b5ae26`~~ | **已关闭**：独立 S4 PASS-WITH-RISK / 0 blocker；已合入 v0.4.0 | — |
-| ~~`cand/head-abort-20261217@7645bb9`~~ | **已关闭（合入）**：已入 v0.4.0；s4-reqp 独立 S4 结果以 Lead 通报为准（本表不再阻塞发布） | — |
+| ~~`feat/i18n-full-20261217`~~ | **已关闭**：以 `5cd3cb3` 合入 v0.4.0（自测 127+6；独立 S4 复审 PASS / P0=0；P1 文档建议已吸收进 v0.4.2 README） | — |
+| ~~`cand/selfupdate-v0.4.0-20261217@7b5ae26`~~ | **已关闭**：独立 S4 PASS-WITH-RISK / 0 blocker；已合入 v0.4.0 并发布 | — |
+| ~~`cand/head-abort-20261217@7645bb9`~~ | **已关闭（合入）**：已入 v0.4.0；s4-reqp 独立 S4（`HEAD_ABORT_S4_INDEPENDENT.md`）**PASS-WITH-RISK / 0 blocker**，已知取舍见 CHANGELOG v0.4.0 | — |
 | ~~v0.4.0 最终合并清单/版本号/发布说明~~ | **已关闭**：v0.4.0 已定稿并发布（`CHANGELOG.md` v0.4.0 节 + Release notes） | — |
-| E1 v3.1（如继续） | R1 修复 + G2 重测结果 | E1 owner / Lead |
+| ~~v0.4.2 发布（README 同口径重写 / 对比文档更名 / 版本 0.4.2）~~ | **已关闭**：v0.4.2 发布（`CHANGELOG.md` v0.4.2 节 + Release notes）；本版无功能代码改动 | — |
+| E1 v3.1（如继续） | R1 修复 + G2 重测结果（未合入、不默认启用） | E1 owner / Lead |
 
 ## 11. 证据与维护
 

@@ -1,4 +1,4 @@
-# status=active | date=2026-12-17 | verified_at=2026-12-17 23:30 | depends=Cargo.toml#sha256:d64f556b4c4e3440,README.md#sha256:7c0f876de9071977,CHANGELOG.md#sha256:a58e32b1871393ed | supersedes= | scope=ZEN-RS v0.3.0 architecture (b5e8464; crates, proxy pipeline, data flow)；v0.4.0 增补：i18n（zen-gui/src/i18n.rs、locales/）、selfupdate（zen-core/src/update.rs、zen-net/src/selfupdate.rs）、HEAD-abort（zen-net/src/proxy/）；v0.4.1 增补：托盘显示修复（zen-gui/src/tray_show.rs、app.rs/tray.rs）与 --debug-instance（zen-gui/src/main.rs）——总览正文未重写
+# status=active | date=2026-12-17 | verified_at=2026-12-17 23:30 | depends=Cargo.toml#sha256:d64f556b4c4e3440,README.md#sha256:18a9ca7ba37aefed,CHANGELOG.md#sha256:b9db4cb035906211 | supersedes= | scope=ZEN-RS v0.3.0 architecture (b5e8464; crates, proxy pipeline, data flow)；v0.4.0 增补：i18n（zen-gui/src/i18n.rs、locales/）、selfupdate（zen-core/src/update.rs、zen-net/src/selfupdate.rs）、HEAD-abort（zen-net/src/proxy/）；v0.4.1 增补：托盘显示修复（zen-gui/src/tray_show.rs、app.rs/tray.rs）与 --debug-instance（zen-gui/src/main.rs）——总览正文未重写
 
 # ZEN-RS 架构说明
 

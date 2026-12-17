@@ -1,10 +1,8 @@
-# status=active | date=2026-12-17 | verified_at=2026-12-17 23:30 | depends=README.md#sha256:7c0f876de9071977,CHANGELOG.md#sha256:a58e32b1871393ed | supersedes= | scope=ZEN-RS v0.4.2 对比文档：顶部 round5 同口径更正 + §0 为 v0.3.0–v0.4.1 时点历史口径 + §1–§9 为 2026-12-16 T1/F 历史基准与源码审计 + §10 复现与证据
+# status=active | date=2026-12-17 | verified_at=2026-12-17 23:30 | depends=README.md#sha256:18a9ca7ba37aefed,CHANGELOG.md#sha256:b9db4cb035906211 | supersedes= | scope=ZEN-RS v0.4.2 对比文档：顶部 round5 同口径更正 + §0 为 v0.3.0–v0.4.1 时点历史口径 + §1–§9 为 2026-12-16 T1/F 历史基准与源码审计 + §10 复现与证据
 
 # ZEN-RS 与 zen-desktop 对比评测（v0.31.2）
 
 > **口径更正（2026-12-17 round5 同口径实测）**：本文 §0–§10 中“规则数据每规则 Rust 仍高约 16.5%”“zen-desktop 的 `heap_alloc` 202.4 B/条低于 Rust 的 235.72 B/条”“不能简单说谁更省”等表述，是**引擎内部堆口径**（量具不同、规则数 864,775 vs 867,567 不同），**不能当作整进程实际内存结论**。同口径 OS 实测（2026-12-17 22:19–22:23，n=4/侧，无界面引擎）以 README “和 zen-desktop v0.31.2 的同口径实测”小节为准：T4 留存工作集 291.90 vs 427.71 MB（−31.75%）、私有提交 297.37 vs 466.87 MB（−36.31%）；装载后引擎净占用基本持平（工作集 256.93 vs 260.16 MB，−1.24%）；装载+收尾 702.2 vs 1,324.7 ms（zen-desktop 耗时约 53%）；装载期峰值 ZEN-RS 更高（374.65 vs 294.39 MB，+27.27%）。**旧“zen-desktop 内存更省 / 高 16.5%”结论作废**；本文 §0–§10 保留为历史过程与引擎内部口径记录，不得再作对外结论引用。本文历史段落中的旧称（指 [zen-desktop](https://github.com/irbis-sh/zen-desktop)）对外统一写 zen-desktop。
->
-> **§1–§8 为 2026-12-16 T1/F 历史口径；v0.3.0–v0.4.1 时点口径见 §0（历史，当前对外结论以上方 round5 更正与 README 为准）；§10 为复现与证据。**
 
 > **§1–§8 为 2026-12-16 T1/F 历史口径；v0.3.0–v0.4.1 时点口径见 §0（历史）；§10 为复现与证据。** 评测日期：2026-12-16 ｜ 对象：本仓库集成分支 `integration/verified-20261216`（引擎优化线 c1–c4 + 架构 A/C1/C2/B/A-fix + F `opt/arch-f@880eb55` + 对齐/审计修复）vs [`irbis-sh/zen-desktop`](https://github.com/irbis-sh/zen-desktop) v0.31.2（`16cbee0`，2026-12-03）；数值含独立复验干净窗（17:46–17:51，ABBA 交替）、合并后短窗复测（18:25–18:29）与 F 合入后静默 ABBA（20:09–20:11）；并补充 T1 集成分支 `integration/next-20261217`（T1 代码 `cae7606`，文档另行提交；flat-first + `$cookie` 精确名索引，不含 `$cookie` 目标域联动）上的 flat-first / `$cookie` 索引独立复验与独立基准核验（flat-first 与其它基准并发、非严格静默窗；`$cookie` 独立 ABBA rounds=1、load 14–63%，候选分支；T1 组合树独立 delta 复验 PASS-WITH-RISK（21 案对拍通过；独立基准实测 10 形状、37 strict 行、1 quad、单机；35 槽位两臂 n=2、3 形状 base n=1：full_x finalize −10.11%/total −5.17%、latency −11.38%、live_heap −0.25%～−0.26%；≤1,800 ms/≤220 B 仍未达））
 > 补充参照：官方 master `cda33d2`（2026-12-15，比 v0.31.2 多 11 个提交，其中至少 8 个代码修复）；本移植的 Go 基线 fork [`wlfzsd/zen-plus`](https://github.com/wlfzsd/zen-plus) v3.2.3（`873a144`）= 官方 v0.25.1 + 89 提交。
