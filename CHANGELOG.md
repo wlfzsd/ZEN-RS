@@ -1,4 +1,4 @@
-# status=active | date=2026-12-17 | verified_at=2026-12-17 05:20 | depends=Cargo.toml#sha256:817f6721b598b026 | supersedes= | scope=ZEN-RS 版本更新日志（v0.2.0 起；发布流程见 docs/RELEASE_PROCESS.md）
+# status=active | date=2026-12-17 | verified_at=2026-12-17 13:40 | depends=Cargo.toml#sha256:817f6721b598b026 | supersedes= | scope=ZEN-RS 版本更新日志（v0.2.0 起；发布流程见 docs/RELEASE_PROCESS.md）
 
 # 更新日志（CHANGELOG）
 
@@ -6,7 +6,7 @@
 
 ## v0.3.0 — 2026-12-17
 
-相对 v0.2.0（`333b6e5`；master `437cd8b`）的累计更新。本轮只合入各候选独立复验 PASS-WITH-RISK / 0 blocker 的新提交（6 项）；不含改变过滤判定结果的功能变化（B05 未合入）。集成分支 `integration/night-20261217` @ `7b10d57`。
+相对 v0.2.0（`333b6e5`；master `437cd8b`）的累计更新。本轮只合入各候选独立复验 PASS-WITH-RISK / 0 blocker 的新提交：夜间 6 项（集成分支 `integration/night-20261217` @ `7b10d57`，发布提交 `b937747`）＋ 32B Rule 布局压缩（`fc4e1e6` + R1 修复 `6d24403`，只改 `crates/zen-rules/src/{rule.rs,exception.rs}`）；不含改变过滤判定结果的功能变化（B05 未合入）。
 
 ### 性能与资源
 
@@ -17,6 +17,7 @@
 - **TLS / 连接池保真修正**（fidelity `bd53f8a8`）：ALPN 结论缓存按 offered 画像隔离；池复用保留 `Connection` 头大小写（响应字节/判定不变）。
 - **组合实测（6 项集成树）**：33k_full_x 最终化 832.2→391.1 ms（−53.0%）、总耗时 1,747.6→1,280.1 ms（−26.7%）、请求均值 82.60→70.19 µs（−15.0%）；33k_bare 最终化 −51.9% / 总耗时 −25.7% / 请求均值 −13.5%；5k_full_x 最终化 −48.7% / 总耗时 −20.0% / 请求均值 −18.3%；响应四形状均值 none 44.81→22.27 µs（−50.3%）、true_miss −20.0%、miss −18.1%、hit 70.53→49.15 µs（−30.3%）；注入 ASSETS real 104.4→19.8 µs（5.26×）、回退组 863.9→52.3 µs（16.5×，−93.9%）、非回退组不动；live heap 持平（≈210.5 MB、243.4→243.5 B/规则），private WS −0.8%~−4.1%。
 - **口径与限制**：整机 ABBA 为单 quad、n=2/臂（28/28 编译零干扰），单机单窗、绝对值随窗口漂移；ASSETS 为同窗单轮三探针（±10–15%）；未做多轮/长稳/峰值/真实 app 端到端。≤220 B/规则目标仍未达。数据来自 `final\night_integration_20261217\INTEGRATION_REPORT.md`（§4.1/§4.2）。
+- **内存：Rule 40B→32B**（32B Rule，`fc4e1e6` + R1 修复 `6d24403`）：`Rule` 40B→32B（`RawText` 16B + `RuleTail` 8B + `disable_key` 4B + `meta` 4B），`ExceptionRule` 同步缩到 32B；`pattern_end` 并入 `RawText.second` 位域，filter 来源 id 进 `meta` 位域（126=无来源、127=溢出到 `RuleTail::spill_filter`）；`len>65535` 或 `pattern_end>32767` 的规则回退 `Owned`（不丢语义），`Owned` 长度上限 2^31−1 超限显式报错不截断；`RuleTail` 因溢出槽 24B→32B（22,700 条有 tail 的规则各 +8B）。33k 实测：live heap **210.58 → 203.84 MB（−6.74 MB，−3.20%）**、**243.509 → 235.716 B/条（−7.80 B/条）**；与结构预期 −6,736,600 B 差约 0.55–3.3 KB（分配器/统计噪声）；33k 语料 max_raw_len=23,054、max_pattern_end=5,424、来源 id 最大 28/20 → 零回退、零 spill。OS 进程层：稳态 private 均值 −0.20 MiB、idle WS −0.76 MiB（n=3/臂，落在进程间噪声 ±1.5 MiB 内），PeakWS −2.16 MiB、PeakPaged −0.35 MiB（不升高、峰值略低）；**不宣称 app 进程省 2.7/6.4 MiB**。延迟（放宽窗 ABBA，n=4/臂，CPU 34–63%，preliminary）：full_x **+0.32%**（CI 跨 0）、true_miss +1.47%（CI 跨 0）、res_hit +2.02%（CI 跨 0）；hit 首批 +2.27% 但追加 hit-only（n=4/臂、comp=0）**−4.91%**（CI 跨 0，p95 −1.34%、p99 −1.97%，watch 解除）→ 四形状**无一致回退**，不作「更快」宣称。限制：2GiB 规则上限、>125 来源 spill、1MiB 级真实规则回退仅合成单测/静态审阅覆盖，真实大语料频率未评估。
 
 ### 修复
 
@@ -30,18 +31,21 @@
 - 6 项组合（`7b10d57`）：7 形状 parity 全 PASS（请求 3 形状 TSV/verdict/detail 与 base 相同；请求级 APPLIED 行清单 diff=0：33k_full_x 33,303 行/有值 6,459、33k_bare 33,303/5,809、5k 5,000/119；响应 4 形状 8,000/8,000 行 APPLIED diff=0）；注入 ASSETS 6 集 47,418 行五列 diff=0。
 - 测试：`zen-rules` + `zen-filter`（`--features zen-filter/real-rules`）64 个 target 合计 **615 passed / 0 failed / 17 ignored**（EXIT 0）；含 B0/B1 回归（`regex_hints` 14 用例 ok、两项 cookie batch 用例 ok）。6 项 HEAD 重建 3 个对拍探针、注入探针与 64 个测试 target 均 rc=0。
 - 独立审阅：6 项候选各自 PASS-WITH-RISK（0 blocker）——buildfreeze、fidelity、domain-index、fallback、request、response；6 项组合整体独立复验与各候选残余见 `final\night_integration_20261217\INTEGRATION_REPORT.md` §2/§7。
+- **32B Rule（`6d24403`）独立复验（`final\mem_round3_20261217\32B_FINAL_VERIFY.md`）**：内存收益成立；四形状无一致回退（放宽窗 preliminary，见上）；11 形状 parity 逐字节同（full_x TSV sha16 `2e488c4923e5f04b`、bare_x `b5ef7319…`、5k_full_x `a59fa059…`；verdict/detail/计数全同）；`393+121` 测试通过（0 failed）；app 进程层稳态/峰值不升高（n=3/臂，差异在噪声内）。
 - 冒烟：`--version` → `zen-plus-rs 0.3.0`（EXIT 0）；`--help` EXIT 0；未知参数 EXIT 2（记录于 `final\release_v0.3.0\RELEASE_v0.3.0_CANDIDATE.md`）。
 
 ### 未合入 / 未做（如实）
 
 - B05（`$cookie` 目标域联动等，会改变改写结果，需用户明确授权）未合入；E1 并行预取（无收益）、regexp tokenindex（更慢）、P1a 列表并发预加载（收益上限低、峰值高）未合；L 懒编译正则、D1 等未做。
+- **P1-a 树列压缩（step16，`678022e`）未合入**：独立实测内存 −10.32 MB（210.57→200.25 MB），但请求 mean/p50/p95/p99 约 **+11–14%**（可解释为约 11.6k 步/请求的列访问代价）；32B＋P1-a 组合实测 live −17.06 MB / 223.77 B/条（可加性成立）仅作数据点，因继承 P1-a 延迟回退**不推荐默认合入**；32B 单用为首选。
 - 6 项组合的整机多轮 ABBA、峰值/长稳、真实 app/浏览器端到端、33k 全量响应、`ZEN_COOKIE_INDEX=0` clean、全 workspace 全量测试未测；各候选 S4 未覆盖项继承（详见 `INTEGRATION_REPORT.md` §7 与各候选报告）。
 
 ### 已知限制
 
 - 本版本为单台 Windows x64 构建，未做其它平台构建；**自更新仍未接入**（应用内检查/下载/替换更新未实现，升级请手动下载 Releases 资产替换 exe）。
 - v0.2.0 已列限制继续有效：87 万规则量级 + 24h 稳态内存/长稳未测；HTTPS 解密热态内存/延迟未测；真实浏览器整轮长测当前树未复跑；2 小时双臂内存长稳仅 3,144 条规则沙箱为平台；八项验收对象为 12-13 冻结 exe。
-- 组合数字为单 quad / 单轮方向性证据；6 项组合整体独立复验见集成报告/verdict 文件，正式发布前需取得其 PASS/PASS-WITH-RISK 结论。
+- 组合数字为单 quad / 单轮方向性证据；6 项组合整体独立复验见集成报告/verdict 文件，32B 见 `32B_FINAL_VERIFY.md`，均已取得 PASS-WITH-RISK / 0 blocker 结论。
+- 32B 延迟证据为放宽窗 preliminary（CPU 34–63%，非 strict<30，n=4/臂方向级）；2GiB 规则上限、>125 来源 spill、1MiB 级真实规则回退仅单测/静态审阅覆盖（33k 语料零回退零 spill）；app 层内存差在噪声内（不得宣称省 2.7/6.4 MiB）。
 
 ### 升级与回退
 

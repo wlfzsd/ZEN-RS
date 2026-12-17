@@ -23,13 +23,14 @@
 
 ## 下载（GitHub Releases）
 
-最新成品 exe 发布在 [Releases](https://github.com/wlfzsd/ZEN-RS/releases)；每个版本同时上传 `zen-plus-rs-v<版本>-windows-x64.exe` 与 `SHA256SUMS.txt`，更新内容见 Release 说明与 [`CHANGELOG.md`](CHANGELOG.md)（发布流程见 [`docs/RELEASE_PROCESS.md`](docs/RELEASE_PROCESS.md)）。
+最新成品 exe 发布在 [Releases](https://github.com/wlfzsd/ZEN-RS/releases)；每个版本同时上传 `zen-plus-rs-v<版本>-windows-x64.exe` 与 `SHA256SUMS.txt`，更新内容见 Release 说明与 [`CHANGELOG.md`](CHANGELOG.md)（发布流程见 [`docs/RELEASE_PROCESS.md`](docs/RELEASE_PROCESS.md)）。当前最新为 **v0.3.0**（2026-12-17；含 Rule 32B 内存优化与夜间 6 项性能/修复）；v0.2.0 资产保留供回退。
 
 | 版本 | 资产 | 大小 | SHA256 |
 |---|---|---|---|
-| **v0.2.0**（2026-12-17，首个 Release） | `zen-plus-rs-v0.2.0-windows-x64.exe` | 20,359,680 字节（约 19.4 MiB） | `3aa8af1dd415915bb55d6e731fc0886bfb1a00b251fa73f7bbe190096ad8bb97` |
+| **v0.3.0**（2026-12-17，当前） | `zen-plus-rs-v0.3.0-windows-x64.exe` | 20,578,816 字节（约 19.6 MiB） | `d71746c42b128890317b8640b707aeae7b0d659fdf49e83e628b638d1f1b26f7` |
+| v0.2.0（2026-12-17，首个 Release） | `zen-plus-rs-v0.2.0-windows-x64.exe` | 20,359,680 字节（约 19.4 MiB） | `3aa8af1dd415915bb55d6e731fc0886bfb1a00b251fa73f7bbe190096ad8bb97` |
 
-- 校验：下载后把 exe 与 `SHA256SUMS.txt` 放同一目录，`Get-FileHash -Algorithm SHA256 .\zen-plus-rs-v0.2.0-windows-x64.exe` 对照（或 `certutil -hashfile ... SHA256`）。
+- 校验：下载后把 exe 与 `SHA256SUMS.txt` 放同一目录，`Get-FileHash -Algorithm SHA256 .\zen-plus-rs-v0.3.0-windows-x64.exe` 对照（或 `certutil -hashfile ... SHA256`）。
 - 安装 / 升级：**先退出正在运行的 ZEN-RS**，把新 exe 放到你惯用的目录（可保留旧 exe 改名备份，如 `zen-plus-rs-old.exe`），再启动新 exe。程序不写系统级安装项、不自带安装器；配置 / 数据目录沿用 `%AppData%\Zen`、`%LocalAppData%\Zen`（`ZEN_PLUS_CONFIG_DIR` / `ZEN_PLUS_DATA_DIR` 可覆盖）。
 - 回退：退出新实例，重新打开保留的旧 exe 即可；配置与数据目录兼容。
 - 开机自启：`--autostart on|off|status`（写 HKCU Run 的 `Zen` 值）；**自更新未接入**（见"已知限制与未测"）。
@@ -70,12 +71,12 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 build --release
 - 代理端口、PAC 端口、忽略的主机、上游代理保存后需重启代理生效（界面会提示）。
 - `--headless` 不修改系统代理与根证书；`--start` 才会启用系统代理。
 
-## 状态与验证（截至 2026-12-17，v0.2.0 发布）
+## 状态与验证（截至 2026-12-17，v0.3.0 发布）
 
 | 项目 | 最近实测 | 说明 |
 |---|---|---|
-| 全量测试 | **F 基线独立实测：1,293 passed / 0 failed / 21 ignored**（103 次 test result／102 个目标；`publish_seen_semantics` 自复跑 1 次 7+1）；**T1 组合树独立复验实测：1,315 passed / 0 failed / 21 ignored**（106 次 test result／104 个目标；zen-rules 368/0/15） | F：2026-12-16 20:36–20:43 `integration/verified-20261216` 独立 target `cargo test --release --workspace --no-fail-fast`（5 crates）退出码 0；分 crate：zen-core 7 次/167、zen-rules 38/346、zen-filter 21/209、zen-net 35/446、zen-gui 2/125；另 `-p zen-filter --features real-rules` 复跑 209 passed / 0 failed / 2 ignored（22 次运行），退出码 0。T1 集成分支（flat-first + `$cookie` 精确名索引）新增 `flat_first_visibility`（8 主测试 + 1 嵌套 legacy 子进程）、`cookie_index_test`（11）与 `cookie.rs` 单测 2；T1 组合树全量独立复验已通过（PASS-WITH-RISK，delta 范围；包级 zen-filter 209 passed / 0 failed / 2 ignored 取自同一正确 workspace 轮；另在 T1-only 洁净 target 复跑独立 `-p zen-filter --features real-rules`：EXIT 0、22 段、209 passed / 0 failed / 2 ignored（23:51 E0599 系错误 cwd 遗留 target 污染，非产品失败，已关闭）） |
-| Release 构建 | **v0.2.0 实测**：20,359,680 B，sha256 `3aa8af1dd415915bb55d6e731fc0886bfb1a00b251fa73f7bbe190096ad8bb97`（2026-12-17 01:06 隔离 target `E:\zen-target-release-v0.2.0` 构建，`build.ps1 build --release` 退出码 0、148 s；版本 bump 提交在 master `437cd8b` 之上） | `--version` → `zen-plus-rs 0.2.0`（退出码 0）；`--help` 退出码 0、输出 2,226 B 与上一版逐字节相同；未知参数退出码 2（`参数错误：未知参数：…`）；已上传 Release 资产并下载复验（见上"下载"）。仓库不提交二进制；构建/冒烟用新文件名 `zen-plus-rs-v0.2.0.exe`，未覆盖/未结束用户运行中的 `zen-plus-rs-next-20261217.exe`（PID 62968，`3298ecb3…`，保持运行） |
+| 全量测试 | **F 基线独立实测：1,293 passed / 0 failed / 21 ignored**（103 次 test result／102 个目标；`publish_seen_semantics` 自复跑 1 次 7+1）；**T1 组合树独立复验实测：1,315 passed / 0 failed / 21 ignored**（106 次 test result／104 个目标；zen-rules 368/0/15） | F：2026-12-16 20:36–20:43 `integration/verified-20261216` 独立 target `cargo test --release --workspace --no-fail-fast`（5 crates）退出码 0；分 crate：zen-core 7 次/167、zen-rules 38/346、zen-filter 21/209、zen-net 35/446、zen-gui 2/125；另 `-p zen-filter --features real-rules` 复跑 209 passed / 0 failed / 2 ignored（22 次运行），退出码 0。T1 集成分支（flat-first + `$cookie` 精确名索引）新增 `flat_first_visibility`（8 主测试 + 1 嵌套 legacy 子进程）、`cookie_index_test`（11）与 `cookie.rs` 单测 2；T1 组合树全量独立复验已通过（PASS-WITH-RISK，delta 范围；包级 zen-filter 209 passed / 0 failed / 2 ignored 取自同一正确 workspace 轮；另在 T1-only 洁净 target 复跑独立 `-p zen-filter --features real-rules`：EXIT 0、22 段、209 passed / 0 failed / 2 ignored（23:51 E0599 系错误 cwd 遗留 target 污染，非产品失败，已关闭））；**32B Rule（`6d24403`）独立复验：`393+121` 测试通过（0 failed）、11 形状 parity 逐字节同、四形状无一致回退（放宽窗 preliminary）**，见 `final\mem_round3_20261217\32B_FINAL_VERIFY.md` |
+| Release 构建 | **v0.3.0 实测**：20,578,816 B，sha256 `d71746c42b128890317b8640b707aeae7b0d659fdf49e83e628b638d1f1b26f7`（2026-12-17 13:34–13:36 隔离 target `E:\zen-target-release-v0.3.0-final` 构建，`build.ps1 build --release` 退出码 0、122 s；代码 `6d24403` = `b937747` + 32B `fc4e1e6`/`6d24403` + 文档提交） | `--version` → `zen-plus-rs 0.2.0`（退出码 0）；`--help` 退出码 0、输出 2,226 B 与上一版逐字节相同；未知参数退出码 2（`参数错误：未知参数：…`）；已上传 Release 资产并下载复验（见上"下载"）。仓库不提交二进制；构建/冒烟用新文件名 `zen-plus-rs-v0.2.0.exe`，构建前旧实例（PID 12248）已由 Lead 于 13:30:56 停止，旧 exe 备份于 `final\release_v0.3.0\backup\zen-plus-rs-v0.3.0.old.exe`（sha256 `924867fc…20c2`），新 exe 未启动常驻实例 |
 | 真实配置规模 | 63 个订阅列表 / 12 启用，约 **87 万条规则**，稳态内存基线约 **650 MB** | 真实数据目录实测；该量级下短窗内存漂移不可测 |
 | 2 小时双臂内存长稳 | `LEAK=PLATEAU`：A 臂 +0.2261、B 臂（空规则）+0.1478、净 **+0.0783 MB/h**（判据 ≤1） | 120 min × 121 点；`EmptyWorkingSet` 后 WS −98.4%、私有提交不回落（分配器保留）；**A 臂为 3,144 条规则沙箱，不是 87 万量级**；另一次 872,968 合成规则 2h 私有提交 +6.21 MB/h，未达 ≤1 MB/h 平台判据、根因未定位 |
 | 30 分钟轻载长稳 | `SOAK=PASS` | 延迟无漂移；内存结论以上一条为准 |
@@ -88,9 +89,10 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 build --release
 - **87 万规则量级 + 24 h 稳态内存/长稳未测**；872,968 合成规则 2h 私有提交 +6.21 MB/h、未达平台判据且根因未定位；HTTPS 解密热态下的内存与延迟未测（测试子进程读不到 CurrentUser 根证书库，`os error 5`）。
 - **真实浏览器整轮长测**仅 12-13 一轮 `PASS-WITH-RISK`；12-16 构建未复跑真实浏览器整轮。
 - 上游代理：当前为**单跳**代理（http / https / socks5 / socks5h + Basic/RFC1929 鉴权），不支持多跳代理链（Go 基线同样单跳）；真实企业代理（NTLM/Kerberos）未覆盖；QUIC/ECH 未实现。
-- **与官方 v0.31.2 / Go 基线的对齐范围**（2026-12-16 T1 集成分支）：已并入非 UTF-8 响应改写（GBK/Shift_JIS/UTF-16/`<meta>` 嗅探）、拒收 `$~all`、导入配置后重启按需传 `--start`、extendedcss 运行时同步与 IIFE 包装、配置迁移（legacy 至 v0.27.0）与默认订阅 URL、更新基线常量（v0.31.2 / 发布页）、dup H1/H2/L1b/L1c/L2a/L3、引擎 c1–c4 + 架构 A/C1/C2/B/A-fix + F（lazy freeze 剪枝，finalize −20%）、flat-first（扁平装载 + 树延迟一次建 + flat 扫描/coverage 单遍）、`$cookie` 精确名反查索引（ZEN_COOKIE_INDEX，4096 条上限，超限回退）。**未并入**：受信脚本并集（`trusted-*` 保持拒绝，待用户明确裁决）、链式空闲超时保持 30s（不升 180s）、列表下载走上游代理（G6，未并入）、PAC URL `?v=`（G8，仅部分）；iframe 文档注入与 Service Worker 导航暂缓（PO-3/PO-4）；`$jsonprune` AdGuard 方言、`$cookie` 目标域联动、DoH/CNAME、按应用路由、脚本库覆盖、自更新、hwkey 等缺口仍在；E1 未合、1b-B 待评估（flat-first 与 `$cookie` 精确名索引已并入 T1）；H4–H8、L1a 未做。逐项清单见对比报告。
+- **与官方 v0.31.2 / Go 基线的对齐范围**（2026-12-16 T1 集成分支）：已并入非 UTF-8 响应改写（GBK/Shift_JIS/UTF-16/`<meta>` 嗅探）、拒收 `$~all`、导入配置后重启按需传 `--start`、extendedcss 运行时同步与 IIFE 包装、配置迁移（legacy 至 v0.27.0）与默认订阅 URL、更新基线常量（v0.31.2 / 发布页）、dup H1/H2/L1b/L1c/L2a/L3、引擎 c1–c4 + 架构 A/C1/C2/B/A-fix + F（lazy freeze 剪枝，finalize −20%）、flat-first（扁平装载 + 树延迟一次建 + flat 扫描/coverage 单遍）、`$cookie` 精确名反查索引（ZEN_COOKIE_INDEX，4096 条上限，超限回退）、Rule 40B→32B 布局压缩（`fc4e1e6` + R1 `6d24403`；live heap −6.74 MB / −7.80 B/条，见 CHANGELOG v0.3.0）。**未并入**：受信脚本并集（`trusted-*` 保持拒绝，待用户明确裁决）、链式空闲超时保持 30s（不升 180s）、列表下载走上游代理（G6，未并入）、PAC URL `?v=`（G8，仅部分）；iframe 文档注入与 Service Worker 导航暂缓（PO-3/PO-4）；`$jsonprune` AdGuard 方言、`$cookie` 目标域联动、DoH/CNAME、按应用路由、脚本库覆盖、自更新、hwkey 等缺口仍在；E1 未合、1b-B 待评估（flat-first 与 `$cookie` 精确名索引已并入 T1）；P1-a 树列压缩 step16 未合（内存 −10.32 MB 但请求 mean/p50/p95/p99 约 +11–14%，默认不合入；32B＋P1-a 组合 live −17.06 MB 仅数据点）；H4–H8、L1a 未做。逐项清单见对比报告。
 - 按应用路由（路径/进程名单）**代理侧未接入**，界面会如实标注。
 - **自更新未接入**：应用内检查/下载/替换更新尚未实现（更新源 `update.manifestUrl` 无 UI 入口）；升级请手动下载 Releases 资产替换 exe（见上"下载（GitHub Releases）"）。
+- **32B Rule 的边界与延迟证据**：2GiB 规则上限、>125 来源 filter spill、1MiB 级真实规则回退仅合成单测/静态审阅覆盖（33k 语料实测零回退、零 spill）；延迟为放宽窗 preliminary（CPU 34–63%、n=4/臂方向级），无严格安静窗；app 层 OS 内存差在噪声内（不得宣称省 2.7/6.4 MiB）。
 - 界面有已知观感问题；语言下拉仅覆盖现有词表；订阅/规则/界面部分能力与官方 v0.31.2 的差距见对比报告。
 - 验证脚本含会修改系统代理/根证书的真机用例，均内置快照与 `finally` 还原；**请勿在非隔离环境随意运行**。
 
