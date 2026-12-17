@@ -1338,9 +1338,9 @@ mod tests {
             "content_type": "application/octet-stream"
         }));
         json!({
-            "tag_name": "v0.2.0",
+            "tag_name": "v99.0.0",
             "body": "## 更新说明\n- 自更新：检查 + 自动下载 + SHA-256 校验",
-            "html_url": "https://github.com/wlfzsd/ZEN-RS/releases/tag/v0.2.0",
+            "html_url": "https://github.com/wlfzsd/ZEN-RS/releases/tag/v99.0.0",
             "draft": false,
             "prerelease": false,
             "assets": assets
@@ -1359,7 +1359,7 @@ mod tests {
         let bytes = exe_bytes();
         let hex = sha256_hex(&bytes);
         let digest = format!("sha256:{hex}");
-        let exe_name = "zen-plus-rs-v0.2.0-windows-x64.exe";
+        let exe_name = "zen-plus-rs-v99.0.0-windows-x64.exe";
         // 资产 URL 先 302 到另一路径（模拟 GitHub → objects.githubusercontent.com），验证跟随重定向。
         server.route(
             API_PATH,
@@ -1368,14 +1368,14 @@ mod tests {
                 Some(&digest),
                 Some(&format!("{hex}  {exe_name}\n")),
                 exe_name,
-                "/download/zen-0.2.0.exe",
+                "/download/zen-99.0.0.exe",
             )),
         );
         server.route(
-            "/download/zen-0.2.0.exe",
-            MockResponse::redirect(server.url("/blob/zen-0.2.0.exe")),
+            "/download/zen-99.0.0.exe",
+            MockResponse::redirect(server.url("/blob/zen-99.0.0.exe")),
         );
-        server.route("/blob/zen-0.2.0.exe", MockResponse::ok_bytes(bytes.clone()));
+        server.route("/blob/zen-99.0.0.exe", MockResponse::ok_bytes(bytes.clone()));
 
         let config = config_store();
         set_policy(&config, UpdatePolicy::Automatic);
@@ -1391,7 +1391,7 @@ mod tests {
         assert!(check.download_error.is_none(), "下载不应失败: {:?}", check.download_error);
         assert!(check.update_available);
         assert_eq!(check.source, update::SOURCE_GITHUB_RELEASE);
-        assert_eq!(check.latest.as_ref().map(|l| l.version.as_str()), Some("v0.2.0"));
+        assert_eq!(check.latest.as_ref().map(|l| l.version.as_str()), Some("v99.0.0"));
         assert!(check.auto_download);
         let asset = check.asset.as_ref().expect("应带资产信息");
         assert_eq!(asset.name, exe_name);
@@ -1400,19 +1400,19 @@ mod tests {
 
         let staged = check.staged.as_ref().expect("应生成暂存记录");
         assert!(staged.verified);
-        assert_eq!(staged.version, "v0.2.0");
+        assert_eq!(staged.version, "v99.0.0");
         assert_eq!(staged.asset_name, exe_name);
         assert_eq!(staged.sha256, hex);
         assert_eq!(staged.size, bytes.len() as u64);
         assert_eq!(staged.source, update::SOURCE_GITHUB_RELEASE);
         assert_eq!(
             staged.release_url,
-            "https://github.com/wlfzsd/ZEN-RS/releases/tag/v0.2.0"
+            "https://github.com/wlfzsd/ZEN-RS/releases/tag/v99.0.0"
         );
         let staged_path = PathBuf::from(&staged.path);
-        assert_eq!(staged_path, staging_root.join("v0.2.0").join(exe_name));
+        assert_eq!(staged_path, staging_root.join("v99.0.0").join(exe_name));
         assert_eq!(std::fs::read(&staged_path).expect("read staged exe"), bytes);
-        let version_dir = staging_root.join("v0.2.0");
+        let version_dir = staging_root.join("v99.0.0");
         assert!(!version_dir.join(format!("{exe_name}.part")).exists(), "临时文件应已 rename");
         let raw_record =
             std::fs::read_to_string(version_dir.join(update::STAGED_RECORD_FILE)).expect("staged.json");
@@ -1435,10 +1435,10 @@ mod tests {
 
         // 状态文案：能看到“已下载并校验”和路径，并明确未安装。
         let text = check.status_text();
-        assert!(text.contains("发现新版本 v0.2.0"), "{text}");
+        assert!(text.contains("发现新版本 v99.0.0"), "{text}");
         assert!(text.contains("已下载并校验 SHA-256"), "{text}");
         assert!(
-            text.contains(&staging_root.join("v0.2.0").join(exe_name).display().to_string()),
+            text.contains(&staging_root.join("v99.0.0").join(exe_name).display().to_string()),
             "{text}"
         );
         assert!(text.contains("尚未安装"), "{text}");
@@ -1479,7 +1479,7 @@ mod tests {
         let bytes = exe_bytes();
         let hex = sha256_hex(&bytes);
         let digest = format!("sha256:{hex}");
-        let exe_name = "zen-plus-rs-v0.2.0-windows-x64.exe";
+        let exe_name = "zen-plus-rs-v99.0.0-windows-x64.exe";
         server.route(
             API_PATH,
             MockResponse::ok_json(&release_json(&server.base, Some(&digest), None, exe_name, "/download/zen.exe")),
@@ -1499,9 +1499,9 @@ mod tests {
         let asset = check.asset.as_ref().expect("应告知资产与期望摘要");
         assert_eq!(asset.expected_sha256.as_deref(), Some(hex.as_str()));
         assert_eq!(asset.digest_source, update::DIGEST_SOURCE_RELEASE);
-        assert!(!staging_root.join("v0.2.0").exists(), "Prompt 不得创建暂存目录");
+        assert!(!staging_root.join("v99.0.0").exists(), "Prompt 不得创建暂存目录");
         let text = check.status_text();
-        assert!(text.contains("发现新版本 v0.2.0"), "{text}");
+        assert!(text.contains("发现新版本 v99.0.0"), "{text}");
         assert!(text.contains("未自动下载"), "{text}");
         assert!(!text.contains("已下载并校验"), "{text}");
         assert_eq!(server.request_count(), 1, "Prompt 只应请求一次 API");
@@ -1524,7 +1524,7 @@ mod tests {
         assert!(check.staged.is_none());
         assert_eq!(server.request_count(), 0, "Disabled 不得发任何请求");
         assert!(check.status_text().contains("不检查"), "{}", check.status_text());
-        assert!(!staging_root.join("v0.2.0").exists());
+        assert!(!staging_root.join("v99.0.0").exists());
     }
 
     // -------------------- 4. digest 缺失 → 回退 SHA256SUMS.txt --------------------
@@ -1534,7 +1534,7 @@ mod tests {
         let server = MockServer::start();
         let bytes = exe_bytes();
         let hex = sha256_hex(&bytes);
-        let exe_name = "zen-plus-rs-v0.2.0-windows-x64.exe";
+        let exe_name = "zen-plus-rs-v99.0.0-windows-x64.exe";
         let sums = format!("# checksums\n{hex}  {exe_name}\n");
         server.route(
             API_PATH,
@@ -1570,7 +1570,7 @@ mod tests {
         let server = MockServer::start();
         let bytes = exe_bytes();
         let hex = sha256_hex(&bytes);
-        let exe_name = "zen-plus-rs-v0.2.0-windows-x64.exe";
+        let exe_name = "zen-plus-rs-v99.0.0-windows-x64.exe";
         let wrong = "0".repeat(64);
         let sums = format!("{wrong}  {exe_name}\n");
         server.route(
@@ -1609,7 +1609,7 @@ mod tests {
         let server = MockServer::start();
         let bytes = exe_bytes();
         let wrong_hex = "f".repeat(64);
-        let exe_name = "zen-plus-rs-v0.2.0-windows-x64.exe";
+        let exe_name = "zen-plus-rs-v99.0.0-windows-x64.exe";
         server.route(
             API_PATH,
             MockResponse::ok_json(&release_json(
@@ -1639,7 +1639,7 @@ mod tests {
         assert!(text.contains("SHA-256 校验失败"), "{text}");
         assert!(!text.contains("已下载并校验"), "{text}");
 
-        let version_dir = staging_root.join("v0.2.0");
+        let version_dir = staging_root.join("v99.0.0");
         assert!(!version_dir.join(update::STAGED_RECORD_FILE).exists(), "不得写 staged.json");
         assert!(!version_dir.join(exe_name).exists(), "不得落正式文件名");
         assert!(!version_dir.join(format!("{exe_name}.part")).exists(), "不得留 .part");
@@ -1665,7 +1665,7 @@ mod tests {
     async fn missing_digest_and_sums_refuses_download() {
         let server = MockServer::start();
         let bytes = exe_bytes();
-        let exe_name = "zen-plus-rs-v0.2.0-windows-x64.exe";
+        let exe_name = "zen-plus-rs-v99.0.0-windows-x64.exe";
         server.route(
             API_PATH,
             MockResponse::ok_json(&release_json(&server.base, None, None, exe_name, "/download/zen.exe")),
@@ -1687,7 +1687,7 @@ mod tests {
         assert!(asset.expected_sha256.is_none());
         assert_eq!(asset.digest_source, update::DIGEST_SOURCE_NONE);
         assert_eq!(server.request_count(), 1, "无摘要时不得请求 exe 资产");
-        assert!(!staging_root.join("v0.2.0").exists(), "拒绝下载时不应创建暂存目录");
+        assert!(!staging_root.join("v99.0.0").exists(), "拒绝下载时不应创建暂存目录");
         assert!(!check.status_text().contains("已下载并校验"), "{}", check.status_text());
     }
 
@@ -1696,7 +1696,7 @@ mod tests {
     #[tokio::test]
     async fn sha256sums_missing_entry_refuses_download() {
         let server = MockServer::start();
-        let exe_name = "zen-plus-rs-v0.2.0-windows-x64.exe";
+        let exe_name = "zen-plus-rs-v99.0.0-windows-x64.exe";
         let sums = format!("{}  some-other-file.exe\n", "a".repeat(64));
         server.route(
             API_PATH,
@@ -1767,7 +1767,7 @@ mod tests {
     async fn api_timeout_is_reported_not_panicking() {
         let server = MockServer::start();
         let bytes = exe_bytes();
-        let exe_name = "zen-plus-rs-v0.2.0-windows-x64.exe";
+        let exe_name = "zen-plus-rs-v99.0.0-windows-x64.exe";
         server.route(
             API_PATH,
             MockResponse::ok_json(&release_json(
@@ -1822,7 +1822,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_asset_is_refused_by_metadata_and_stream_cap() {
         let bytes = exe_bytes();
-        let exe_name = "zen-plus-rs-v0.2.0-windows-x64.exe";
+        let exe_name = "zen-plus-rs-v99.0.0-windows-x64.exe";
 
         // (a) Release 元数据声明 size=1234 > 上限 100：下载前直接拒绝。
         let server = MockServer::start();
@@ -1856,7 +1856,7 @@ mod tests {
         server_cl.route(
             API_PATH,
             MockResponse::ok_json(&json!({
-                "tag_name": "v0.2.0",
+                "tag_name": "v99.0.0",
                 "body": "x",
                 "assets": [{
                     "name": exe_name,
@@ -1877,15 +1877,15 @@ mod tests {
         let err = check_cl.download_error.clone().expect("Content-Length 超限应报错");
         assert!(err.contains("Content-Length 999999"), "{err}");
         assert!(err.contains("超过下载上限 100 字节"), "{err}");
-        assert!(!staging_cl.join("v0.2.0").join(exe_name).exists());
-        assert!(!staging_cl.join("v0.2.0").join(format!("{exe_name}.part")).exists());
+        assert!(!staging_cl.join("v99.0.0").join(exe_name).exists());
+        assert!(!staging_cl.join("v99.0.0").join(format!("{exe_name}.part")).exists());
 
         // (c) 无 Content-Length（close-delimited 流），正文超过上限：流式读到超限即中止并清理 .part。
         let server_stream = MockServer::start();
         server_stream.route(
             API_PATH,
             MockResponse::ok_json(&json!({
-                "tag_name": "v0.2.0",
+                "tag_name": "v99.0.0",
                 "body": "x",
                 "assets": [{
                     "name": exe_name,
@@ -1904,12 +1904,12 @@ mod tests {
             check_github_update(&config, &endpoints(&server_stream, &staging_stream), &opts).await;
         let err = check_stream.download_error.clone().expect("流式超限应报错");
         assert!(err.contains("超过下载上限 100 字节"), "{err}");
-        assert!(!staging_stream.join("v0.2.0").join(exe_name).exists(), "超限不得落正式文件");
+        assert!(!staging_stream.join("v99.0.0").join(exe_name).exists(), "超限不得落正式文件");
         assert!(
-            !staging_stream.join("v0.2.0").join(format!("{exe_name}.part")).exists(),
+            !staging_stream.join("v99.0.0").join(format!("{exe_name}.part")).exists(),
             "超限后应清理 .part"
         );
-        assert!(!staging_stream.join("v0.2.0").join(update::STAGED_RECORD_FILE).exists());
+        assert!(!staging_stream.join("v99.0.0").join(update::STAGED_RECORD_FILE).exists());
     }
 
     // -------------------- 11. 磁盘失败：暂存根不可创建 → 可见错误 --------------------
@@ -1918,7 +1918,7 @@ mod tests {
     async fn disk_failure_is_reported_and_not_staged() {
         let server = MockServer::start();
         let bytes = exe_bytes();
-        let exe_name = "zen-plus-rs-v0.2.0-windows-x64.exe";
+        let exe_name = "zen-plus-rs-v99.0.0-windows-x64.exe";
         server.route(
             API_PATH,
             MockResponse::ok_json(&release_json(
@@ -1949,7 +1949,7 @@ mod tests {
         assert!(err.contains("创建更新暂存目录失败"), "{err}");
         assert!(check.status_text().contains("自动下载/校验失败"), "{}", check.status_text());
         // 失败时不应留下 staged.json（也不可能写进“文件目录”）。
-        assert!(update::read_staged_record(&file_as_root.join("v0.2.0")).is_none());
+        assert!(update::read_staged_record(&file_as_root.join("v99.0.0")).is_none());
     }
 
     // -------------------- 12. 单飞 + 60s 合并：并发/连续触发只发一轮请求 --------------------
@@ -1959,7 +1959,7 @@ mod tests {
         let server = MockServer::start();
         let bytes = exe_bytes();
         let digest = format!("sha256:{}", sha256_hex(&bytes));
-        let exe_name = "zen-plus-rs-v0.2.0-windows-x64.exe";
+        let exe_name = "zen-plus-rs-v99.0.0-windows-x64.exe";
         server.route(
             API_PATH,
             MockResponse::ok_json(&release_json(&server.base, Some(&digest), None, exe_name, "/download/zen.exe")),
@@ -2067,8 +2067,8 @@ mod tests {
         let data = zen_core::paths::data_dir_path().expect("data dir");
         assert_eq!(updates, data.join("updates"));
         assert!(!updates.to_string_lossy().to_ascii_lowercase().contains("\\temp\\"));
-        let staged = update::version_staging_dir(&updates, "v0.2.0");
-        assert_eq!(staged, updates.join("v0.2.0"));
+        let staged = update::version_staging_dir(&updates, "v99.0.0");
+        assert_eq!(staged, updates.join("v99.0.0"));
         assert_eq!(update::staged_record_path(&staged), staged.join("staged.json"));
     }
 

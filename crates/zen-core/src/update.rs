@@ -1009,8 +1009,12 @@ mod tests {
 
     #[test]
     fn github_tag_v_prefix_compares_like_semver() {
-        let rel = parse_github_release(sample_github_release().as_bytes()).expect("parse");
-        // 当前 constants::VERSION = 0.1.0；v0.2.0 必须判为更新（v 前缀归一）。
+        // 版本号升级后夹具不能写死旧版本号：用远高于当前 VERSION 的 v99.0.0 验证「有更新」。
+        let rel = parse_github_release(
+            sample_github_release().replace("v0.2.0", "v99.0.0").as_bytes(),
+        )
+        .expect("parse");
+        // 当前 constants::VERSION 视为旧版；v99.0.0 必须判为更新（v 前缀归一）。
         assert_eq!(
             compare_versions(crate::constants::VERSION, &rel.tag_name),
             Ok(Ordering::Greater)
@@ -1233,8 +1237,9 @@ mod tests {
 
     #[test]
     fn status_text_covers_staged_prompt_download_failure_and_latest() {
+        // 版本号升级后夹具不能写死旧版本号：用远高于当前 VERSION 的 v99.0.0 验证「发现新版本」文案。
         let release = Release {
-            version: "v0.2.0".into(),
+            version: "v99.0.0".into(),
             description: "## 更新说明\n- 检查 + 自动下载 + 校验\n- 长说明".into(),
             asset_url: "https://example.test/zen.exe".into(),
             sha256: SHA_A.into(),
@@ -1244,7 +1249,7 @@ mod tests {
         let mut prompt = UpdateCheck::evaluate_with_source(release.clone(), SOURCE_GITHUB_RELEASE, 1);
         prompt.auto_download = false;
         let text = prompt.status_text();
-        assert!(text.contains("发现新版本 v0.2.0"), "{text}");
+        assert!(text.contains("发现新版本 v99.0.0"), "{text}");
         assert!(text.contains("未自动下载"), "{text}");
         assert!(text.contains("说明：## 更新说明"), "{text}");
 
@@ -1252,20 +1257,20 @@ mod tests {
         let mut staged = UpdateCheck::evaluate_with_source(release.clone(), SOURCE_GITHUB_RELEASE, 2);
         staged.auto_download = true;
         staged.staged = Some(StagedUpdate {
-            version: "v0.2.0".into(),
-            asset_name: "zen-plus-rs-v0.2.0-windows-x64.exe".into(),
+            version: "v99.0.0".into(),
+            asset_name: "zen-plus-rs-v99.0.0-windows-x64.exe".into(),
             asset_url: "https://example.test/zen.exe".into(),
             sha256: SHA_A.into(),
             size: 20359680,
-            path: r"C:\Users\me\AppData\Local\Zen\updates\v0.2.0\zen-plus-rs-v0.2.0-windows-x64.exe".into(),
-            release_url: "https://github.com/wlfzsd/ZEN-RS/releases/tag/v0.2.0".into(),
+            path: r"C:\Users\me\AppData\Local\Zen\updates\v99.0.0\zen-plus-rs-v99.0.0-windows-x64.exe".into(),
+            release_url: "https://github.com/wlfzsd/ZEN-RS/releases/tag/v99.0.0".into(),
             source: SOURCE_GITHUB_RELEASE.into(),
             verified: true,
             downloaded_at_ms: 3,
         });
         let text = staged.status_text();
         assert!(text.contains("已下载并校验 SHA-256"), "{text}");
-        assert!(text.contains("暂存路径：C:\\Users\\me\\AppData\\Local\\Zen\\updates\\v0.2.0"), "{text}");
+        assert!(text.contains("暂存路径：C:\\Users\\me\\AppData\\Local\\Zen\\updates\\v99.0.0"), "{text}");
         assert!(text.contains("尚未安装"), "{text}");
         assert!(text.contains("不会自动替换正在运行的 exe"), "{text}");
         assert!(!text.contains("已安装"), "不能谎称已安装：{text}");

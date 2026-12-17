@@ -1,4 +1,4 @@
-# status=active | date=2026-12-17 | verified_at=2026-12-17 | depends=crates/zen-core/src/update.rs#sha256:4d4d1f6c541b847a | supersedes= | scope=自更新：GitHub Releases 检查 + Automatic 自动下载 + SHA-256 校验 + 暂存
+# status=active | date=2026-12-17 | verified_at=2026-12-17 | depends=crates/zen-core/src/update.rs#sha256:1835e3c5b8246016 | supersedes= | scope=自更新：GitHub Releases 检查 + Automatic 自动下载 + SHA-256 校验 + 暂存
 
 # 自更新（检查 / 自动下载 / 校验 / 暂存）
 
@@ -43,13 +43,21 @@
 - `crates/zen-net/src/selfupdate.rs` 测试：`cargo test -p zen-net --lib selfupdate`（Automatic 经 digest 下载校验暂存、Prompt 不下载、Disabled 零请求、SHA256SUMS 回退、digest 优先、SHA 不符隔离、无凭据拒绝、404/限流/超时/连接失败、超大资产元数据与流式上限、磁盘失败、单飞+合并、失败不缓存）。
 - 测试临时目录在 `CARGO_TARGET_DIR/test-tmp/` 下（不写仓库/TEMP/用户目录）。
 
-## 与 v0.2.0 Release 的匹配
+## 与 v0.3.0 Release 的匹配（2026-12-17 实测）
 
-已发布 `https://github.com/wlfzsd/ZEN-RS/releases/tag/v0.2.0`（tag `v0.2.0`，非 draft/pre-release）：
-- 资产 `zen-plus-rs-v0.2.0-windows-x64.exe`，20,359,680 字节，`digest=sha256:3aa8af1dd415915bb55d6e731fc0886bfb1a00b251fa73f7bbe190096ad8bb97`；
-- 资产 `SHA256SUMS.txt` 内同摘要 → 命名匹配 `*windows*x64*.exe`，digest 路径可用。
-- 只做了只读 GitHub API 探测；本轮未在真实 GUI 中触发下载/替换。
+当前最新正式版 `https://github.com/wlfzsd/ZEN-RS/releases/tag/v0.3.0`（tag `v0.3.0` → commit `b5e8464c5411663b728218657c7cb1a3c888621c`，非 draft/pre-release）：
+- 资产 `zen-plus-rs-v0.3.0-windows-x64.exe`，20,578,816 字节，`digest=sha256:d71746c42b128890317b8640b707aeae7b0d659fdf49e83e628b638d1f1b26f7`；
+- 资产 `SHA256SUMS.txt`，102 字节，`digest=sha256:2f2f6d315a61025ff0dd9353aaac39ee51fb919206fc5aa486b36955768c0d45`；正文为 `<exe sha256>  zen-plus-rs-v0.3.0-windows-x64.exe\r\n`，与上式一致；
+- 两个资产名均匹配 `*windows*x64*.exe` / `SHA256SUMS.txt` 规则；源 Release JSON 的 `assets[].digest` 已带 `sha256:` 值，digest 优先路径可用；版本 `v0.3.0` 与当前 `VERSION=0.3.0` 相等 → 不判有更新。
+- 只做了只读 GitHub API + `SHA256SUMS.txt` 文本探测；未下载 20MB exe、未在真实 GUI 中触发下载/替换。
+- 旧版 `v0.2.0` 的同名模式（`zen-plus-rs-v0.2.0-windows-x64.exe`）同样匹配。
+
+## 默认策略与启动行为（合入前产品确认）
+
+- `UpdatePolicy` 缺省为 `Prompt`（`crates/zen-core/src/config.rs:51-54`）；GUI 启动检查对 `Prompt` 与 `Automatic` 都启用（`crates/zen-gui/src/app.rs:1258-1264`），启动约 10s 后在后台 GET GitHub Releases API，不拦启动。
+- 行为变化：旧版在 `update.manifestUrl` 为空时不联网；本功能合入后，**默认配置也会联网检查**。离线/被墙/限流时启动检查失败会以错误 toast 呈现（`crates/zen-gui/src/app.rs:706-720`），不是静默。
+- 合入前需产品确认：是否接受默认 `Prompt` 联网与失败 toast；若要 opt-in，应把默认策略改为 `Disabled` 或明确披露/询问；本候选未改默认值。
 
 ## 合并提示
 
-分支 `feat/github-selfupdate`（基于 master `437cd8b`，不 push/不 merge/不改版本）；`git diff --stat` 见实施报告。
+已移植到当前 master：分支 `cand/selfupdate-v0.4.0-20261217`（base master `b5e8464`，版本保持 `0.3.0`，不 push/不 merge）；原候选 `feat/github-selfupdate@a5940f5` 的 8 个文件逐字节移植，另适配 0.3.0 的版本夹具与过期测试注释；`git diff --stat` 见 `SELFUPDATE_MERGE_READINESS.md`。
