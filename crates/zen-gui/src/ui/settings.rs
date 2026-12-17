@@ -653,7 +653,7 @@ impl SettingsPage {
         let proxy = &view.config.proxy;
         // 开机自启的初始状态 = 当前用户注册表里的真实值（只读查询）；读失败不当"关闭"了事，
         // 错误文案留在页面上显示。
-        let (autostart, autostart_error) = autostart_state(read_autostart_state(), view.lang);
+        let (autostart, autostart_error) = autostart_state(read_autostart_state(view.lang), view.lang);
         Self {
             port: PortInput::new(proxy.port),
             pac_port: PortInput::new(proxy.pac_port),
@@ -676,15 +676,15 @@ impl SettingsPage {
 
     /// 重新从注册表读取真实状态（自启动切换失败后调用，把界面拉回真实值）。
     pub fn refresh_autostart(&mut self, lang: Lang) {
-        let (autostart, autostart_error) = autostart_state(read_autostart_state(), lang);
+        let (autostart, autostart_error) = autostart_state(read_autostart_state(lang), lang);
         self.autostart = autostart;
         self.autostart_error = autostart_error;
     }
 }
 
 /// 查询开机自启的当前状态（只读注册表，不修改）。
-fn read_autostart_state() -> Result<bool, String> {
-    sysints::autostart_enabled().map_err(|err| err.to_string())
+fn read_autostart_state(lang: Lang) -> Result<bool, String> {
+    sysints::autostart_enabled(lang).map_err(|err| err.to_string())
 }
 
 /// 自启动开关的初始状态映射：`Ok` 用真实值；`Err` 关闭但保留可读错误（页面显示，不静默）。

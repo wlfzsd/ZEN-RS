@@ -459,7 +459,7 @@ fn acquire_gui_instance(opts: &Options) -> Option<instance::Guard> {
 /// 退出码：0＝成功（status 打印 `enabled=0/1`）；1＝命令失败；2＝读状态失败。
 fn run_autostart_command(mode: &str) -> i32 {
     match mode {
-        "status" => match sysints::autostart_enabled() {
+        "status" => match sysints::autostart_enabled(i18n::Lang::ZhCn) {
             Ok(enabled) => {
                 println!("enabled={}", u8::from(enabled));
                 0
@@ -471,11 +471,11 @@ fn run_autostart_command(mode: &str) -> i32 {
         },
         "on" | "off" => {
             let enable = mode == "on";
-            if let Err(err) = sysints::set_autostart(enable) {
+            if let Err(err) = sysints::set_autostart(enable, i18n::Lang::ZhCn) {
                 eprintln!("[错误] 设置开机自启失败：{err}");
                 return 1;
             }
-            match sysints::autostart_enabled() {
+            match sysints::autostart_enabled(i18n::Lang::ZhCn) {
                 Ok(actual) if actual == enable => {
                     println!("enabled={}", u8::from(actual));
                     0
@@ -608,7 +608,7 @@ fn run(opts: Options) -> i32 {
 
     if opts.ca_status {
         // 只读：安装状态以证书库实际状态为准（缺陷 2 的机读出口；界面同源 `sysints::ca_installed`）。
-        return match sysints::ca_installed() {
+        return match sysints::ca_installed(i18n::Lang::ZhCn) {
             Ok(true) => {
                 println!("CA 已安装：当前 rootCA.pem 的 SHA-1 指纹在用户 Root 证书库中");
                 0
@@ -660,7 +660,7 @@ fn run(opts: Options) -> i32 {
                 return 1;
             }
         };
-        return match sysints::install_ca(&pem) {
+        return match sysints::install_ca(&pem, i18n::Lang::ZhCn) {
             Ok(()) => {
                 println!(
                     "CA 证书已安装到当前用户根证书存储（来源 {}）",

@@ -629,7 +629,7 @@ impl GuiApp {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 if resp.clicked() {
-                    let _ = crate::open_url::open_url("https://opencollective.com/irbis-sh");
+                    let _ = crate::open_url::open_url("https://opencollective.com/irbis-sh", self.view.lang);
                 }
             });
         });
@@ -814,18 +814,18 @@ impl GuiApp {
                 Action::SetSystemProxy(on) => self.spawn_system_proxy(ctx, on),
                 Action::SetAutostart(on) => {
                     self.spawn_blocking_op(ctx, "autostart", move || {
-                        crate::sysints::set_autostart(on).map(|()| UiMsg::Autostart(on))
+                        crate::sysints::set_autostart(on, lang).map(|()| UiMsg::Autostart(on))
                     })
                 }
                 Action::InstallCa => {
                     let backend = self.backend.clone();
                     self.spawn_blocking_op(ctx, "install-ca", move || {
                         let pem = backend.ca_pem()?;
-                        crate::sysints::install_ca(&pem).map(|()| UiMsg::CaInstalled)
+                        crate::sysints::install_ca(&pem, lang).map(|()| UiMsg::CaInstalled)
                     })
                 }
                 Action::UninstallCa => self.spawn_blocking_op(ctx, "uninstall-ca", move || {
-                    crate::sysints::uninstall_ca().map(|()| UiMsg::CaUninstalled)
+                    crate::sysints::uninstall_ca(lang).map(|()| UiMsg::CaUninstalled)
                 }),
                 Action::RefreshCaStore => self.request_ca_store_refresh(ctx),
                 Action::ClearRequestLog => {
@@ -884,7 +884,7 @@ impl GuiApp {
                         self.message = Some(Message::err(crate::trf!(lang, "保存主题设置失败：{}", "Failed to save the theme setting: {}", e)));
                     }
                 },
-                Action::OpenLink(url) => match crate::open_url::open_url(&url) {
+                Action::OpenLink(url) => match crate::open_url::open_url(&url, lang) {
                     Ok(()) => self.toasts.push(
                         ToastKind::Success,
                         crate::trf!(lang, "已在浏览器打开：{}", "Opened in browser: {}", url),
@@ -934,7 +934,7 @@ impl GuiApp {
 
     /// 用系统默认浏览器打开 URL；失败落日志 + 红色 toast（禁止静默）。
     fn open_url(&mut self, url: &'static str) {
-        match crate::open_url::open_url(url) {
+        match crate::open_url::open_url(url, self.view.lang) {
             Ok(()) => self.toasts.push(
                 ToastKind::Success,
                 t(
@@ -1059,8 +1059,9 @@ impl GuiApp {
     fn spawn_ca_store_check(&self, ctx: &egui::Context) {
         let queue = self.queue.clone();
         let ctx = ctx.clone();
+        let lang = self.view.lang;
         self.rt.spawn_blocking(move || {
-            let result = crate::sysints::ca_installed().map_err(|e| format!("{e}"));
+            let result = crate::sysints::ca_installed(lang).map_err(|e| format!("{e}"));
             push_msg(&queue, &ctx, UiMsg::CaStore(result));
         });
     }

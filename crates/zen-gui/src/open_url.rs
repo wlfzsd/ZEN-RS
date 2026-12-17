@@ -7,6 +7,8 @@
 //! （2026-12-09 用户实报"界面和 cmd 黑窗同位置同大小"）；这里在 Windows 上必须带
 //! `CREATE_NO_WINDOW`，否则点"更新日志/发布页"时黑窗会盖住界面。
 
+use crate::i18n::Lang;
+
 /// 本项目的发布页（ZEN-RS GitHub Releases）。
 ///
 /// 仓库为 `wlfzsd/ZEN-RS`；上游 Zen 的发布页（`zen_core::update::CHANGELOG_URL`）另有一套，
@@ -23,10 +25,15 @@ pub fn is_supported_url(raw: &str) -> bool {
 ///
 /// `start` 会把第一个引号参数当窗口标题，所以先传空串占位，再传 URL。
 /// 返回 `(program, args)` 便于单测校验 argv 形状（单测不真的启动浏览器）。
-pub fn start_command(url: &str) -> Result<(&'static str, Vec<String>), String> {
+pub fn start_command(url: &str, lang: Lang) -> Result<(&'static str, Vec<String>), String> {
     let trimmed = url.trim();
     if !is_supported_url(trimmed) {
-        return Err(format!("拒绝打开非 http(s) URL：{trimmed}"));
+        return Err(crate::trf!(
+            lang,
+            "拒绝打开非 http(s) URL：{}",
+            "Refusing to open a non-http(s) URL: {}",
+            trimmed
+        ));
     }
     Ok((
         "cmd",
@@ -40,8 +47,8 @@ pub fn start_command(url: &str) -> Result<(&'static str, Vec<String>), String> {
 }
 
 /// 打开 URL；错误文案直接给调用方落日志与界面提示。
-pub fn open_url(url: &str) -> Result<(), String> {
-    let (program, args) = start_command(url)?;
+pub fn open_url(url: &str, lang: Lang) -> Result<(), String> {
+    let (program, args) = start_command(url, lang)?;
     let mut command = std::process::Command::new(program);
     command.args(&args);
     #[cfg(windows)]
@@ -54,19 +61,31 @@ pub fn open_url(url: &str) -> Result<(), String> {
     }
     let output = command
         .output()
-        .map_err(|e| format!("启动 cmd /c start 失败（{url}）：{e}"))?;
+        .map_err(|e| {
+            crate::trf!(
+                lang,
+                "启动 cmd /c start 失败（{}）：{}",
+                "Failed to launch cmd /c start ({}): {}",
+                url,
+                e
+            )
+        })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
-        return Err(format!(
-            "cmd /c start 退出码 {:?}{}",
-            output.status.code(),
-            if detail.is_empty() {
-                String::new()
-            } else {
-                format!("：{detail}")
-            }
-        ));
+        // trf! 占位符只支持 `{}`（Display），这里先把退出码按旧文案的 Debug 形态转成字符串。
+        let code = format!("{:?}", output.status.code());
+        return Err(if detail.is_empty() {
+            crate::trf!(lang, "cmd /c start 退出码 {}", "cmd /c start exited with code {}", code)
+        } else {
+            crate::trf!(
+                lang,
+                "cmd /c start 退出码 {}：{}",
+                "cmd /c start exited with code {}: {}",
+                code,
+                detail
+            )
+        });
     }
     Ok(())
 }
@@ -85,7 +104,7 @@ mod tests {
             "   ",
         ] {
             assert!(!is_supported_url(bad), "应拒绝 {bad:?}");
-            assert!(start_command(bad).is_err(), "应拒绝 {bad:?}");
+            assert!(start_command(bad, Lang::ZhCn).is_err(), "应拒绝 {bad:?}");
         }
         assert!(is_supported_url("https://github.com/wlfzsd/ZEN-RS/releases"));
         assert!(is_supported_url("HTTP://example.com"));
@@ -93,17 +112,35 @@ mod tests {
 
     #[test]
     fn start_command_uses_cmd_slash_c_start_with_empty_title() {
-        let (program, args) = start_command(CHANGELOG_URL).expect("发布页 URL 合法");
+        let (program, args) = start_command(CHANGELOG_URL, Lang::ZhCn).expect("发布页 URL 合法");
         assert_eq!(program, "cmd");
         assert_eq!(args, vec!["/c", "start", "", CHANGELOG_URL]);
         assert_eq!(CHANGELOG_URL, "https://github.com/wlfzsd/ZEN-RS/releases");
         // 单测只校验 argv，不真的打开浏览器（打开浏览器属于用户可见副作用）。
-        assert_eq!(start_command(&format!(" {CHANGELOG_URL} ")).unwrap().1[3], CHANGELOG_URL);
+        assert_eq!(start_command(&format!(" {CHANGELOG_URL} "), Lang::ZhCn).unwrap().1[3], CHANGELOG_URL);
     }
 
     #[test]
     fn open_url_reports_unsupported_scheme_without_spawning() {
-        let err = open_url("file:///C:/Windows/win.ini").expect_err("非法协议必须报错");
+        let err = open_url("file:///C:/Windows/win.ini", Lang::ZhCn).expect_err("非法协议必须报错");
         assert!(err.contains("拒绝打开非 http(s) URL"), "{err}");
+    }
+
+    #[test]
+    fn open_url_errors_follow_ui_language() {
+        // en-US / 10 语种回退：英文错误原文，不含中文
+        for lang in [Lang::EnUs, Lang::DeDe, Lang::JaJp, Lang::HuHu] {
+            let err = open_url("file:///C:/Windows/win.ini", lang).expect_err("非法协议必须报错");
+            assert!(err.contains("Refusing to open a non-http(s) URL"), "{lang:?}: {err}");
+            assert!(
+                !err.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "{lang:?} 错误含中文：{err}"
+            );
+        }
+        // zh-TW 未命中官方词表 → 回退简体中文；zh-CN 旧行为不变
+        for lang in [Lang::ZhCn, Lang::ZhTw] {
+            let err = start_command("javascript:alert(1)", lang).expect_err("非法协议必须报错");
+            assert!(err.contains("拒绝打开非 http(s) URL"), "{lang:?}: {err}");
+        }
     }
 }

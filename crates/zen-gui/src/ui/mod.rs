@@ -230,7 +230,10 @@ pub fn filter_type_label(lang: Lang, kind: &zen_core::config::FilterListType) ->
         T::Malware => t(lang, "恶意软件", "Malware"),
         T::Regional => t(lang, "地区性", "Regional"),
         T::DigitalWellbeing => t(lang, "数字健康", "Digital Wellbeing"),
-        T::Custom => t(lang, "自定义", "Custom"),
+        // 精确 key：官方 zh-CN 里「自定义」同时存在 dnsSettings.custom 与 filterTypes.custom，
+        // 部分语种译文不同（de: Eigene vs Benutzerdefiniert），必须按 filterTypes.custom 直取。
+        // 防御: 官方缺该 key 时退回既有 t() 规则（zh-CN 中文 / 其余英文 / zh-TW 简体）｜依据: 官方 12 份词表单测断言 162 key 齐备（crates/zen-gui/src/i18n.rs）｜移除: 词表完整性改编译期保证后
+        T::Custom => tr_key(lang, "filterTypes.custom").unwrap_or_else(|| t(lang, "自定义", "Custom")),
     }
 }
 
@@ -688,6 +691,10 @@ mod tests {
         assert_eq!(filter_type_label(Lang::DeDe, &T::Ads), "Anzeigen");
         assert_eq!(filter_type_label(Lang::JaJp, &T::Custom), "カスタム");
         assert_eq!(filter_type_label(Lang::ZhTw, &T::Privacy), "隱私");
+        // 多义中文「自定义」必须取 filterTypes.custom（不是 dnsSettings.custom）
+        assert_eq!(filter_type_label(Lang::DeDe, &T::Custom), "Eigene");
+        assert_eq!(filter_type_label(Lang::RuRu, &T::Custom), "Пользовательские");
+        assert_eq!(filter_type_label(Lang::KkKz, &T::Custom), "Клиент");
     }
 
     #[test]

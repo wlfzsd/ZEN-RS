@@ -4,8 +4,9 @@
 //! `frontend/src/i18n/locales/*.json`（en-US / de-DE / kk-KZ / ru-RU / zh-CN / zh-TW /
 //! ja-JP / it-IT / tr-TR / fr-FR / vi-VN / hu-HU，共 12 份；官方 `frontend/src/i18n/index.ts`
 //! 的 `LOCALE_LABELS` 列出的就是这 12 个 locale）。上游为 MIT 许可（仓库根 README 已注明
-//! 上游归属）；本目录 `locales/*.json` 是官方原文逐字节复制、未改内容，用 `include_str!`
-//! 编进二进制，不依赖运行时文件。
+//! 上游归属）；本目录 `locales/*.json` 与官方 v0.31.2 的**解析值逐项相等**（key/译文/占位符
+//! 零差异；仅 JSON 格式化与字段顺序归一，故 raw sha256 与官方文件不同），未改任何译文，用
+//! `include_str!` 编进二进制，不依赖运行时文件。
 //!
 //! ## 查找层 API（`t` / `ts` / `tr` 同语义）
 //! - [`t`] / [`ts`] / [`tr`]：统一成对给「中文, 英文」——zh-CN 返回中文、en-US 返回英文（旧行为
@@ -167,6 +168,19 @@ impl Lang {
 const ZH_ALIASES: &[(&str, &str)] = &[
     // rules.rs 的禁用提示旧文案「请停止代理以修改规则」对应官方 common.stopProxyToEditRules。
     ("请停止代理以修改规则", "common.stopProxyToEditRules"),
+    // 主题下拉短文案「跟随系统」对应官方 settings.theme.system（官方 zh-CN 为「跟随系统主题」，
+    // 语义一致；en-US 仍直接走 `t` 的英文参数 "System"，其余 10 语种取官方译文）。
+    ("跟随系统", "settings.theme.system"),
+];
+
+/// 官方 zh-CN 词表里存在「多义中文同值」的 key（如「自定义」同时是 `dnsSettings.custom`
+/// 与 `filterTypes.custom`，部分语种译文不同；「规则」同时是页签与请求日志单数/复数）。
+/// `zh_to_key` 默认按 BTreeMap 字典序确定性地取第一个 key，但语境未必对；这里显式指定
+/// 界面语境下的首选 key（覆盖默认），其余重名值仍走确定性字典序。
+const ZH_PREFERRED_KEYS: &[(&str, &str)] = &[
+    ("自定义", "filterTypes.custom"),
+    ("规则", "app.tabs.rules"),
+    ("关闭", "dnsStatusBar.close"),
 ];
 
 /// 扁平化后的单语种词表：点分 key → 译文（BTreeMap 保证遍历顺序确定，重名反查可复现）。
@@ -174,7 +188,8 @@ type Catalog = BTreeMap<String, String>;
 
 struct Tables {
     by_locale: HashMap<&'static str, Catalog>,
-    /// 官方 zh-CN 译文 → key（重名时按 key 字典序取第一個）。
+    /// 官方 zh-CN 译文 → key。构建时来源是 BTreeMap（按 key 字典序遍历，跨进程确定），
+    /// 重名默认取字典序第一个；多义值再由 [`ZH_PREFERRED_KEYS`] 显式覆盖。
     zh_to_key: HashMap<String, String>,
     /// 官方 en-US 译文 → key（给 `t(lang, zh, en)` 的英文参数做第二路反查）。
     en_to_key: HashMap<String, String>,
@@ -248,6 +263,14 @@ fn tables() -> &'static Tables {
         // 别名只在官方中文译文未占用该串时生效（官方原值优先）。
         for (zh_text, key) in ZH_ALIASES {
             zh_to_key.entry((*zh_text).to_string()).or_insert_with(|| (*key).to_string());
+        }
+        // 多义中文的显式首选 key（仅当该 key 的官方 zh-CN 值确实等于中文串时生效）。
+        if let Some(zh_catalog) = by_locale.get("zh-CN") {
+            for (zh_text, key) in ZH_PREFERRED_KEYS {
+                if zh_catalog.get(*key).map(String::as_str) == Some(*zh_text) {
+                    zh_to_key.insert((*zh_text).to_string(), (*key).to_string());
+                }
+            }
         }
         Tables {
             by_locale,
@@ -816,6 +839,45 @@ mod tests {
                     "{} {key} 含中文：{v:?}",
                     lang.locale()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn theme_system_alias_uses_official_translations() {
+        assert_eq!(key_for_zh("跟随系统"), Some("settings.theme.system"));
+        assert_eq!(t(Lang::ZhCn, "跟随系统", "System"), "跟随系统");
+        // en-US 直接取英文参数（旧行为不变）
+        assert_eq!(t(Lang::EnUs, "跟随系统", "System"), "System");
+        // 其余语种经别名命中官方 settings.theme.system
+        for lang in Lang::all().into_iter().filter(|l| !matches!(l, Lang::ZhCn | Lang::EnUs)) {
+            let expected = tr_key(lang, "settings.theme.system").unwrap();
+            assert_eq!(t(lang, "跟随系统", "System"), expected, "{lang:?}");
+        }
+        assert_eq!(t(Lang::DeDe, "跟随系统", "System"), "Systemdesign verwenden");
+    }
+
+    #[test]
+    fn duplicate_zh_values_resolve_deterministically_and_by_context() {
+        // 6 组官方 zh-CN 同值中文：多义值走显式首选 key，其余走 BTreeMap 字典序（确定性）。
+        assert_eq!(key_for_zh("自定义"), Some("filterTypes.custom"));
+        assert_eq!(key_for_zh("规则"), Some("app.tabs.rules"));
+        assert_eq!(key_for_zh("关闭"), Some("dnsStatusBar.close"));
+        assert_eq!(key_for_zh("设置"), Some("app.tabs.settings"));
+        assert_eq!(key_for_zh("过滤列表"), Some("app.tabs.filterLists"));
+        // 多义值在语种间译文不同：显式首选必须落到正确的 key（而不是 dnsSettings.custom）
+        assert_eq!(t(Lang::DeDe, "自定义", "Custom"), "Eigene");
+        assert_eq!(t(Lang::RuRu, "自定义", "Custom"), "Пользовательские");
+        assert_eq!(t(Lang::KkKz, "自定义", "Custom"), "Клиент");
+        assert_eq!(t(Lang::DeDe, "规则", "Rules"), "Regeln");
+        assert_eq!(t(Lang::DeDe, "关闭", "Close"), "Schließen");
+        // 重复查询结果稳定（不依赖 HashMap 迭代顺序；同一进程内 64 次一致）
+        for lang in Lang::all() {
+            for zh in ["自定义", "规则", "关闭", "设置", "过滤列表"] {
+                let first = t(lang, zh, "x");
+                for _ in 0..64 {
+                    assert_eq!(t(lang, zh, "x"), first, "{lang:?} {zh}");
+                }
             }
         }
     }
