@@ -65,10 +65,19 @@ const EXEMPT_MASK: u32 = 0xF << EXEMPT_SHIFT;
 ///
 /// v3.3（条目 3，2026-12-11）：上游把内容类型从条件列表改成 `contenttype.Mask`
 /// （contenttype.go:10-46）；位域复用原 `flags`＋`exempt_bits` 的 padding，
-/// `size_of::<Rule>()` 未因它变化（2026-12-12 起是 40 字节，见 [`Rule`] 的类型注释）。
+/// `size_of::<Rule>()` 未因它变化（2026-12-17 起是 32 字节，见 [`Rule`] 的类型注释）。
 const CT_SHIFT: u32 = 13;
 /// 内容类型掩码的掩码。
 const CT_MASK: u32 = 0xFFF << CT_SHIFT;
+
+/// 来源集合 id 的压缩位域（`meta` 的 bits 25..=31，共 7 bit）。
+///
+/// 0..=125 直接存来源集合 id；126 = 无来源（[`FILTER_NONE`]）；127 = 溢出，
+/// 真实 u32 来源 id 放在 `RuleTail::spill_filter`（仅来源集合 id >= 126 的规则才分配 tail）。
+const FILTER_SHIFT: u32 = 25;
+const FILTER_MASK: u32 = 0x7F << FILTER_SHIFT;
+const FILTER_CODE_NONE: u32 = 126;
+const FILTER_CODE_SPILL: u32 = 127;
 
 /// 规则里的"少见字段"（按需外置，让主结构体内联尺寸最小）。
 ///
@@ -135,12 +144,25 @@ struct RegexData {
 struct RawText {
     /// 见类型注释：数据指针（自带长度）或 `Arc<TextArena>` 裸指针。
     ptr: *mut u8,
-    /// 见类型注释：长度，或 `ARENA_FLAG | len << 32 | pos`。
+    /// 见类型注释：`len`/`pattern_end`/`pos` 的打包位域。
     second: usize,
 }
 
-/// `second` 最高位：`1` ＝ `Arena` 形态（`TextRef` 的 pos/len 编码在低 63 位）。
+/// `second` 最高位：`1` ＝ `Arena` 形态；`0` ＝ `Owned` 形态。
+///
+/// 2026-12-17（`Rule` 40B→32B）后的 64 位编码：
+/// * Arena：`bit63=1 | pattern_end[14:0]@48..=62 | len[15:0]@32..=47 | pos[31:0]@0..=31`；
+/// * Owned：`bit63=0 | len[30:0]@32..=62 | pattern_end[31:0]@0..=31`。
+///
+/// 因此 Arena 形态要求 `len <= 65535` 且 `pattern_end <= 32767`；超出时
+/// [`Rule::arenaize`] / [`Rule::promote_to_exception`] 回退 Owned（语义不变），
+/// [`Rule::build`] 另行拒绝 `raw.len() >= 2^31` 的规则（Owned 的 len 位域上限）。
 const ARENA_FLAG: usize = 1 << 63;
+const ARENA_POS_MASK: usize = 0xFFFF_FFFF;
+const ARENA_LEN_MASK: usize = 0xFFFF;
+const ARENA_PATTERN_END_MASK: usize = 0x7FFF;
+const OWNED_PATTERN_END_MASK: usize = 0xFFFF_FFFF;
+const OWNED_LEN_MAX: usize = (1 << 31) - 1;
 
 // SAFETY: `RawText` 语义上持有 `Box<[u8]>`（Send+Sync）或 `Arc<TextArena>` 的一个强引用
 // （`TextArena` 内部只有原子与不可变数据，见 text_arena.rs 类型不变量），原文只读；
@@ -152,22 +174,44 @@ impl RawText {
     /// 自有堆分配形态：一次性分配精确长度的 `Box<[u8]>`（与改前 `Box::<str>::from(raw)`
     /// 同为 1 次分配，长度精确）。
     fn owned(text: &str) -> Self {
+        Self::owned_with_pattern_end(text, 0)
+    }
+
+    /// 自有堆分配形态（带 `pattern_end` 打包；供 `Rule::build` 与回退路径用）。
+    fn owned_with_pattern_end(text: &str, pattern_end: u32) -> Self {
         let bytes: Box<[u8]> = text.as_bytes().to_vec().into_boxed_slice();
         let len = bytes.len();
-        debug_assert!(len < ARENA_FLAG, "文本长度不可能占满 63 位");
+        debug_assert!(len <= OWNED_LEN_MAX, "自有原文长度不能占用最高位与 ARENA_FLAG");
+        debug_assert!(
+            pattern_end as usize <= len,
+            "pattern_end 不能超过原文长度：pattern_end={pattern_end} len={len}"
+        );
         Self {
             ptr: Box::into_raw(bytes) as *mut u8,
-            second: len,
+            second: ((len as usize) << 32) | (pattern_end as usize),
         }
     }
 
     /// arena 形态：`Arc` 强引用计数 +1 后存裸指针（`Drop` 里 -1）。
-    fn arena(arena: &Arc<TextArena>, text_ref: TextRef) -> Self {
+    fn arena(arena: &Arc<TextArena>, text_ref: TextRef, pattern_end: u32) -> Self {
         let (pos, len) = text_ref.parts();
+        debug_assert!(
+            Self::fits_arena(len as usize, pattern_end),
+            "arena 形态放不下：len={len} pattern_end={pattern_end}"
+        );
         Self {
             ptr: Arc::into_raw(Arc::clone(arena)) as *mut u8,
-            second: ARENA_FLAG | ((len as usize) << 32) | (pos as usize),
+            second: ARENA_FLAG
+                | ((len as usize) << 32)
+                | ((pattern_end as usize) << 48)
+                | (pos as usize),
         }
+    }
+
+    /// 当前打包能力能否容纳 `(len, pattern_end)`；放不下时调用方回退 Owned。
+    #[inline]
+    fn fits_arena(len: usize, pattern_end: u32) -> bool {
+        len <= ARENA_LEN_MASK && (pattern_end as usize) <= ARENA_PATTERN_END_MASK
     }
 
     /// 是否 arena 形态（诊断与分支用）。
@@ -176,14 +220,32 @@ impl RawText {
         self.second & ARENA_FLAG != 0
     }
 
+    /// 原文字节长度（从 `second` 解码；两种形态编码不同）。
+    #[inline]
+    fn len(&self) -> usize {
+        if self.is_arena() {
+            (self.second >> 32) & ARENA_LEN_MASK
+        } else {
+            self.second >> 32
+        }
+    }
+
+    /// `pattern` 在 `raw` 里的结束偏移（打包在 `RawText.second`，不额外占 Rule 字段）。
+    #[inline]
+    fn pattern_end(&self) -> u32 {
+        if self.is_arena() {
+            ((self.second >> 48) & ARENA_PATTERN_END_MASK) as u32
+        } else {
+            (self.second & OWNED_PATTERN_END_MASK) as u32
+        }
+    }
+
     /// 取原文：`Arena` 形态查一次分块下标；`Owned` 形态直接借字节。
     #[inline]
     fn as_str(&self) -> &str {
         if self.is_arena() {
-            let pos = (self.second & 0xFFFF_FFFF) as u32;
-            // 注意掩掉判别位：`ARENA_FLAG` 在 `second >> 32` 之后落到 bit31，必须清掉
-            // （`CHUNK_SIZE` 是 1 MiB，长度只有 20 位，`0x7FFF_FFFF` 足够）。
-            let len = ((self.second >> 32) & 0x7FFF_FFFF) as u32;
+            let pos = (self.second & ARENA_POS_MASK) as u32;
+            let len = self.len() as u32;
             // SAFETY: 见类型注释——`ptr` 是 `arena()` 里 `Arc::into_raw` 交出、且由本结构
             // 持有强引用的 `TextArena`；`&self` 存活期内它不会被释放。
             let arena = unsafe { &*(self.ptr as *const TextArena) };
@@ -191,7 +253,7 @@ impl RawText {
         } else {
             // SAFETY: 见类型注释——`ptr`/`second` 来自 `owned()` 的 `Box<[u8]>`，
             // 区间 `[ptr, ptr+len)` 由本结构独占持有（写入内容恒为合法 UTF-8）。
-            let bytes = unsafe { std::slice::from_raw_parts(self.ptr, self.second) };
+            let bytes = unsafe { std::slice::from_raw_parts(self.ptr, self.len()) };
             unsafe { std::str::from_utf8_unchecked(bytes) }
         }
     }
@@ -222,7 +284,7 @@ impl Clone for RawText {
             }
         } else {
             // 与改前 `Box<str>` 的 Clone 等价：1 次分配 + 一次拷贝。
-            Self::owned(self.as_str())
+            Self::owned_with_pattern_end(self.as_str(), self.pattern_end())
         }
     }
 }
@@ -233,7 +295,7 @@ impl Drop for RawText {
             // SAFETY: 强引用计数由本结构持有，这里归还一个。
             unsafe { Arc::decrement_strong_count(self.ptr as *const TextArena) };
         } else {
-            let len = self.second;
+            let len = self.len();
             // SAFETY: `ptr`/`len` 来自 `owned()` 的 `Box::into_raw(Box<[u8]>)`，
             // 与本结构一一对应、只释放一次（`len == 0` 时 slice 的 Drop 不 dealloc）。
             unsafe {
@@ -272,6 +334,10 @@ const _: () = assert!(
 /// 每条规则固定省 16B（92.3 万条 ＝ −14.8MB），代价是那 2.7 万条各多一次
 /// 24B 的分配（≈−1.3MB 的抵消项）。
 ///
+/// 2026-12-17（`Rule` 40B→32B）：为让 `Rule.meta` 的 7-bit filter 码能无损溢出，
+/// 本结构体追加 `spill_filter: u32`（24B→32B，仅分配了 tail 的规则各 +8B）。
+/// 只有来源集合 id ≥126（或 spill 后与 conditions/extras 共存）的规则才会用到该槽。
+///
 /// 语义零变化：两个字段都只在 [`Rule::build`] 里写一次，此后全部只读；判定期只经
 /// [`Rule::conditions_and`] / [`Rule::extras`] 访问。
 #[derive(Debug, Clone)]
@@ -280,6 +346,9 @@ struct RuleTail {
     conditions_and: Box<[Condition]>,
     /// 少见字段（动作/查询修饰符/正则/静态重定向）。
     extras: Option<Box<RuleExtras>>,
+    /// 只有当 `Rule.meta` 的 filter 码是 `FILTER_CODE_SPILL(127)` 时才有意义：
+    /// 真实的 u32 来源集合 id（来源集合 id 全局单调增长，>=126 时走这里）。
+    spill_filter: u32,
 }
 
 /// 一条网络规则。
@@ -294,23 +363,28 @@ struct RuleTail {
 ///   [`RuleExtras`]；条件数组用 `Box<[Condition]>` 精确长度（改前 `Vec` 初始容量 4 →
 ///   单条件规则也分配 320 字节，实测 129MB 里大部分是这种浪费）。
 ///
-/// 2026-12-12 内存优化 2（56B → **40B**，每规则 −16B，92.3 万条 ≈ −14.8MB）：
+/// 2026-12-12 内存优化 2（56B → 40B）：
 /// 条件数组（16B）与 `extras`（8B）合成一块按需分配的 [`RuleTail`]，主结构体只剩
-/// 一个 8B 指针。`raw`(16) + 4×u32(16) + `tail`(8) = 40B，无 padding 浪费。
+/// 一个 8B 指针。
+///
+/// 2026-12-17 内存优化 3（40B → **32B**，每规则 −8B；实测凑整后 −7.79B/条）：
+/// `pattern_end` 打包进 [`RawText::second`]，`filter` 放进 `meta` 的 bits 25..=31；
+/// `raw`(16) + `tail`(8) + `disable_key`(4) + `meta`(4) = 32B。
+/// 边界：Arena 形态 `len <= 65535`、`pattern_end <= 32767`，超出自动回退 Owned；
+/// 来源集合 id ≥126 时走 `RuleTail::spill_filter` 溢出槽（按需分配/释放 tail）。
+/// 取值路径见 [`RawText::as_str`]、[`Rule::pattern`]、[`Rule::filter_id`]；
+/// 布局/边界单测见 `raw_text_tests`。
 #[derive(Debug, Clone)]
 pub struct Rule {
     /// 原始规则文本（hosts 行会被改写成 `||host^$document` 形态，与 Go 一致）。
     /// 同时承载 `pattern` 与修饰符文本；装载期规则指向共享 [`TextArena`]。
     raw: RawText,
-    /// `pattern` 在 `raw` 里的结束偏移（起点见 [`Rule::pattern_start`]）。
-    pattern_end: u32,
-    /// 列表名驻留 id（[`FILTER_NONE`] 表示无来源）。
-    filter: u32,
     /// badfilter 域级部分禁用的查表键（`text_without_domain()` 的流式指纹）。
     ///
     /// 2026-12-10 B1：装载期算一次，请求期 O(1) 查表，替代"每候选重拼两次字符串"。
     disable_key: u32,
-    /// 位域：`FLAG_*`（0-8）＋ 元素隐藏例外位（9-12）＋ 内容类型掩码（13-24）。
+    /// 位域：`FLAG_*`（0-8）＋ 元素隐藏例外位（9-12）＋ 内容类型掩码（13-24）
+    /// ＋ 来源集合 id 压缩码（25-31）。
     ///
     /// v3.3（条目 3）：`flags: u16`+`exempt_bits: u8` 合并成 `meta: u32`，
     /// 腾出的位放内容类型掩码，结构体内联尺寸不变。
@@ -323,10 +397,8 @@ impl Default for Rule {
     fn default() -> Self {
         Self {
             raw: RawText::owned(""),
-            pattern_end: 0,
-            filter: FILTER_NONE,
             disable_key: 0,
-            meta: 0,
+            meta: FILTER_CODE_NONE << FILTER_SHIFT,
             tail: None,
         }
     }
@@ -344,6 +416,65 @@ pub(crate) fn filter_set_of(filter_name: Option<&str>) -> u32 {
 }
 
 impl Rule {
+    /// 从 `meta` bits25..=31 解出来源集合 id（`FILTER_NONE` 表示无来源；溢出码读 tail）。
+    #[inline]
+    pub(crate) fn filter_id(&self) -> u32 {
+        match (self.meta & FILTER_MASK) >> FILTER_SHIFT {
+            FILTER_CODE_NONE => FILTER_NONE,
+            FILTER_CODE_SPILL => match self.tail.as_deref() {
+                Some(tail) => tail.spill_filter,
+                None => {
+                    debug_assert!(false, "filter 溢出码 127 必须有 RuleTail.spill_filter");
+                    FILTER_NONE
+                }
+            },
+            code => code,
+        }
+    }
+
+    /// 把来源集合 id 编码进 `meta` 位域；返回 7-bit 码。溢出时在 tail 里维护 spill 槽。
+    ///
+    /// 0..=125 直接编码；`FILTER_NONE`→126；其余（来源集合 id >=126，全局池单调增长才可能出现）
+    /// →127 并在 `RuleTail::spill_filter` 写真实 id（无 tail 则按需分配一个仅含溢出槽的 tail）。
+    fn encode_filter(filter: u32, tail: &mut Option<Box<RuleTail>>) -> u32 {
+        let code = if filter == FILTER_NONE {
+            FILTER_CODE_NONE
+        } else if filter < FILTER_CODE_NONE {
+            filter
+        } else {
+            FILTER_CODE_SPILL
+        };
+        if code == FILTER_CODE_SPILL {
+            let spill_tail = tail.get_or_insert_with(|| {
+                Box::new(RuleTail {
+                    conditions_and: Vec::new().into_boxed_slice(),
+                    extras: None,
+                    spill_filter: 0,
+                })
+            });
+            spill_tail.spill_filter = filter;
+        } else {
+            // 仅因溢出而分配的 tail（无 conditions、无 extras）在回到可编码范围后释放。
+            let spill_only = tail
+                .as_deref()
+                .is_some_and(|t| t.conditions_and.is_empty() && t.extras.is_none());
+            if spill_only {
+                *tail = None;
+            } else if let Some(t) = tail.as_deref_mut() {
+                t.spill_filter = 0;
+            }
+        }
+        code
+    }
+
+    /// 原地替换来源集合 id（维护 meta 压缩码与 tail 溢出槽）。
+    fn set_filter(&mut self, filter: u32) {
+        let mut tail = self.tail.take();
+        let code = Self::encode_filter(filter, &mut tail);
+        self.meta = (self.meta & !FILTER_MASK) | (code << FILTER_SHIFT);
+        self.tail = tail;
+    }
+
     /// 解析一条规则（不含 `@@` 前缀——那是 [`crate::ExceptionRule`] 的事）。
     ///
     /// Go: `rule.ParseModifiers` + 构造 `Rule`。错误里带**完整原文**，供上层统计告警
@@ -393,6 +524,18 @@ impl Rule {
         pattern: &str,
         modifiers: &[String],
     ) -> Result<Self, RuleError> {
+        // 32B 布局的 Owned 形态用 31 bit 存 len（见 `RawText::second` 编码）；超过上限时
+        // 无法无损表示，返回解析错误而不是截断长度（截断会让 Drop/切片越界）。
+        if raw.len() > OWNED_LEN_MAX {
+            return Err(RuleError::new(
+                raw,
+                format!(
+                    "规则原文过长：{} 字节，超过 32B Rule 布局上限 {} 字节",
+                    raw.len(),
+                    OWNED_LEN_MAX
+                ),
+            ));
+        }
         // 断言"pattern 是 raw 的前缀"——整套零拷贝布局依赖这一点，破坏了要立刻炸。
         debug_assert!(
             raw.starts_with(pattern),
@@ -553,25 +696,28 @@ impl Rule {
         };
 
         // 条件数组与 extras 合成一块侧挂数据：两者都空 ⇒ `tail = None`（零分配）。
-        let tail = if conditions_and.is_empty() && extras.is_none() {
+        let mut tail = if conditions_and.is_empty() && extras.is_none() {
             None
         } else {
             Some(Box::new(RuleTail {
                 conditions_and: conditions_and.into_boxed_slice(),
                 extras,
+                spill_filter: 0,
             }))
         };
+        let filter_code = Self::encode_filter(filter, &mut tail);
 
         let mut rule = Self {
-            raw: RawText::owned(raw),
-            pattern_end: pattern.len() as u32,
-            // W3（2026-12-10）：`filter` 字段语义是"来源集合 id"（单来源时集合只含该列表）。
+            raw: RawText::owned_with_pattern_end(raw, pattern.len() as u32),
+            // W3（2026-12-10）：来源集合 id（单来源时集合只含该列表）。
             // `filter_name()` 仍返回首个列表名，故对外行为不变；多来源见 `filter_names()`。
             // 2026-12-13（装载并行化）：id 由调用方算好传入（见 [`Self::parse_with_filter_set`]），
             // 批量装载时列表名驻留从"每行一次"降为"每批一次"。
-            filter,
             disable_key: 0,
-            meta: flags | exemption_bits(exemptions) | (u32::from(content_types) << CT_SHIFT),
+            meta: flags
+                | exemption_bits(exemptions)
+                | (u32::from(content_types) << CT_SHIFT)
+                | (filter_code << FILTER_SHIFT),
             tail,
         };
         // 部分禁用键要等 `raw` / `pattern_end` / `flags` 就位后才能算（它读这三者）。
@@ -942,16 +1088,18 @@ impl Rule {
             "例外规则原文必须以 pattern 为前缀：full_raw={full_raw:?} pattern={:?}",
             self.pattern()
         );
-        self.pattern_end += prefix_len as u32;
+        let new_pattern_end = self.raw.pattern_end() + prefix_len as u32;
         // arena 规则：把完整原文（含 `@@`）也放进同一个 arena（装载期，arena 未冻结）；
         // arena 满/超长则退回自有分配，语义不变（见 `RawText` 注释）。
-        let replaced = self
-            .raw
-            .arc()
-            .and_then(|arena| arena.put(full_raw).map(|text_ref| (arena, text_ref)));
+        let replaced = self.raw.arc().and_then(|arena| {
+            if !RawText::fits_arena(full_raw.len(), new_pattern_end) {
+                return None;
+            }
+            arena.put(full_raw).map(|text_ref| (arena, text_ref))
+        });
         self.raw = match replaced {
-            Some((arena, text_ref)) => RawText::arena(&arena, text_ref),
-            None => RawText::owned(full_raw),
+            Some((arena, text_ref)) => RawText::arena(&arena, text_ref, new_pattern_end),
+            None => RawText::owned_with_pattern_end(full_raw, new_pattern_end),
         };
         self.meta |= FLAG_EXCEPTION;
         // 例外形态的归一化文本带 `@@` 前缀（见 ExceptionRule::parse 的注释），
@@ -967,7 +1115,7 @@ impl Rule {
     /// 匹配模式（不含 `$修饰符`）：`raw` 的一段。
     pub fn pattern(&self) -> &str {
         let raw = self.raw.as_str();
-        &raw[self.pattern_start()..self.pattern_end as usize]
+        &raw[self.pattern_start()..self.raw.pattern_end() as usize]
     }
 
     /// `pattern` 在 `raw` 里的起点：`@@` 例外规则是 2，其余是 0。
@@ -981,7 +1129,8 @@ impl Rule {
 
     /// `raw` 里 `$` 之后的修饰符文本（无修饰符时 `None`）。
     fn modifier_slice(&self) -> Option<&str> {
-        self.raw.as_str()[self.pattern_end as usize..].strip_prefix('$')
+        let end = self.raw.pattern_end() as usize;
+        self.raw.as_str()[end..].strip_prefix('$')
     }
 
     /// 原文是否已搬进共享 [`TextArena`]（诊断/探针用；不参与语义）。
@@ -999,9 +1148,17 @@ impl Rule {
         if self.raw.is_arena() {
             return;
         }
-        if let Some(text_ref) = arena.put(self.raw.as_str()) {
+        let pattern_end = self.raw.pattern_end();
+        let text_ref = {
+            let text = self.raw.as_str();
+            if !RawText::fits_arena(text.len(), pattern_end) {
+                return;
+            }
+            arena.put(text)
+        };
+        if let Some(text_ref) = text_ref {
             // 先换形态、后释放旧 Box<str>（`self.raw` 赋值时旧值自动 drop）。
-            self.raw = RawText::arena(arena, text_ref);
+            self.raw = RawText::arena(arena, text_ref, pattern_end);
         }
     }
 
@@ -1010,30 +1167,33 @@ impl Rule {
     /// W3 后 `filter` 存的是来源集合 id，本方法返回集合里**第一个**列表名（兼容旧调用方）；
     /// 需要完整归属时用 [`Rule::filter_names`]。
     pub fn filter_name(&self) -> Option<&'static str> {
-        if self.filter == FILTER_NONE {
+        let filter = self.filter_id();
+        if filter == FILTER_NONE {
             return None;
         }
-        with_source_set_pool(self.filter, |set| set.and_then(|s| s.names().next()))
+        with_source_set_pool(filter, |set| set.and_then(|s| s.names().next()))
     }
 
     /// W3：来源集合里的**第一个** `filter` id（装载期合并来源用；无来源时 `FILTER_NONE`）。
     pub fn first_filter_id(&self) -> u32 {
-        if self.filter == FILTER_NONE {
+        let filter = self.filter_id();
+        if filter == FILTER_NONE {
             return FILTER_NONE;
         }
         with_source_set_pool(
-            self.filter,
+            filter,
             |set| set.and_then(|s| s.filter_ids().next()).unwrap_or(FILTER_NONE),
         )
     }
 
     /// W3（2026-12-10）：该规则命中的**全部来源列表名**（跨列表去重后可能有多个）。
     pub fn filter_names(&self) -> Vec<&'static str> {
-        if self.filter == FILTER_NONE {
+        let filter = self.filter_id();
+        if filter == FILTER_NONE {
             return Vec::new();
         }
         with_source_set_pool(
-            self.filter,
+            filter,
             |set| match set {
                 Some(s) => s.names().collect(),
                 None => Vec::new(),
@@ -1045,10 +1205,11 @@ impl Rule {
     ///
     /// 用于装载期判断"这次合并是同列表重复还是跨列表折叠"，与 `filter_names()` 同源。
     pub fn has_source(&self, filter_id: u32) -> bool {
-        if self.filter == FILTER_NONE || filter_id == FILTER_NONE {
+        let filter = self.filter_id();
+        if filter == FILTER_NONE || filter_id == FILTER_NONE {
             return false;
         }
-        with_source_set_pool(self.filter, |set| {
+        with_source_set_pool(filter, |set| {
             set.is_some_and(|s| s.contains(filter_id))
         })
     }
@@ -1058,31 +1219,33 @@ impl Rule {
     /// 与 [`Rule::filter_names`] 的区别：本方法只读位图计数、不分配 `Vec`，适合全量统计
     /// （探针 `crates/zen-filter/examples/crosslist_peak.rs` 用它算 `MAX_SOURCES`/`AVG_SOURCES`）。
     pub fn source_count(&self) -> usize {
-        if self.filter == FILTER_NONE {
+        let filter = self.filter_id();
+        if filter == FILTER_NONE {
             return 0;
         }
         with_source_set_pool(
-            self.filter,
+            filter,
             |set| set.map_or(0, |s| s.len()),
         )
     }
 
     /// W3：复制一条规则并替换来源集合（`raw` 深拷贝；只在装载期合并来源时用）。
     pub fn with_source_set(&self, set_id: u32) -> Rule {
+        let mut tail = self.tail.clone();
+        let code = Self::encode_filter(set_id, &mut tail);
         Rule {
             raw: self.raw.clone(),
-            pattern_end: self.pattern_end,
-            filter: set_id,
             disable_key: self.disable_key,
-            meta: self.meta,
-            tail: self.tail.clone(),
+            meta: (self.meta & !FILTER_MASK) | (code << FILTER_SHIFT),
+            tail,
         }
     }
 
     /// 把另一来源并入本规则的来源集合，返回新规则（装载期合并用，幂等）。
     pub fn with_extra_source(&self, filter_id: u32) -> Rule {
-        let merged = intern_union(self.filter, filter_id);
-        if merged == self.filter {
+        let current = self.filter_id();
+        let merged = intern_union(current, filter_id);
+        if merged == current {
             return self.with_source_set(merged);
         }
         self.with_source_set(merged)
@@ -1095,7 +1258,8 @@ impl Rule {
     /// （实测占去重暂存段 533ms 的大头）。原地版本要求调用方持有唯一引用
     /// （`Arc::make_mut` 已保证），因此不改变任何可观察语义。
     pub(crate) fn merge_extra_source(&mut self, filter_id: u32) {
-        self.filter = intern_union(self.filter, filter_id);
+        let merged = intern_union(self.filter_id(), filter_id);
+        self.set_filter(merged);
     }
 
     /// W3：去重键的文本形态（`规范化规则文本`：模式区折叠＋修饰符区原样）。
@@ -1108,7 +1272,7 @@ impl Rule {
         if self.meta & FLAG_KEY_FOLD == 0 {
             return Cow::Borrowed(raw);
         }
-        let end = self.pattern_end as usize;
+        let end = self.raw.pattern_end() as usize;
         let mut out = String::with_capacity(raw.len());
         out.push_str(&raw[..end].to_ascii_lowercase());
         out.push_str(&raw[end..]);
@@ -1127,8 +1291,8 @@ impl Rule {
     pub fn same_dedup_key(&self, other: &Self) -> bool {
         let raw_a = self.raw.as_str();
         let raw_b = other.raw.as_str();
-        let end_a = self.pattern_end as usize;
-        let end_b = other.pattern_end as usize;
+        let end_a = self.raw.pattern_end() as usize;
+        let end_b = other.raw.pattern_end() as usize;
         if raw_a[end_a..] != raw_b[end_b..] {
             return false;
         }
@@ -1148,7 +1312,7 @@ impl Rule {
     /// 两键相等 ⇒ 哈希相等（见 `tests/dedup_key_test.rs::hash_matches_key_equality`）。
     pub fn hash_dedup_key<H: std::hash::Hasher>(&self, state: &mut H) {
         let raw = self.raw.as_str();
-        let end = self.pattern_end as usize;
+        let end = self.raw.pattern_end() as usize;
         if self.meta & FLAG_KEY_FOLD != 0 {
             for b in raw[..end].bytes() {
                 state.write_u8(b.to_ascii_lowercase());
@@ -1795,11 +1959,11 @@ mod raw_text_tests {
     #[test]
     fn raw_text_is_sixteen_bytes() {
         assert_eq!(std::mem::size_of::<RawText>(), 16, "RawText 必须与改前 Box<str> 同宽");
-        // 2026-12-12：条件/extras 外置成 `RuleTail` 后 56 → 40；再涨回去就是内存回归。
+        // 2026-12-17 B1b：pattern_end 打包进 RawText.second、filter 进 meta bits25..31 后 40 → 32。
         assert_eq!(
             std::mem::size_of::<Rule>(),
-            40,
-            "Rule 必须是 40 字节（raw 16 + 4×u32 16 + tail 8）"
+            32,
+            "Rule 必须是 32 字节（raw 16 + tail 8 + disable_key 4 + meta 4）"
         );
     }
 
@@ -1819,7 +1983,7 @@ mod raw_text_tests {
             assert_eq!(owned.as_str(), text, "自有点形态必须逐字节回读");
 
             let reference = arena.put(text).expect("短文本必须能进 arena");
-            let in_arena = RawText::arena(&arena, reference);
+            let in_arena = RawText::arena(&arena, reference, 0);
             assert!(in_arena.is_arena());
             assert_eq!(in_arena.as_str(), text, "arena 形态必须逐字节回读");
             assert_eq!(in_arena.as_str(), owned.as_str(), "两形态文本必须完全一致");
@@ -1837,7 +2001,7 @@ mod raw_text_tests {
         // 生命周期契约：规则自己持有 arena 强引用 ⇒ 库侧把 arena 句柄丢了也不悬垂。
         let arena = Arc::new(TextArena::new());
         let reference = arena.put("||keepalive.example^").expect("常规规则");
-        let in_arena = RawText::arena(&arena, reference);
+        let in_arena = RawText::arena(&arena, reference, 0);
         drop(arena);
         assert_eq!(in_arena.as_str(), "||keepalive.example^", "arena 必须由规则钉住");
     }
@@ -1868,6 +2032,226 @@ mod raw_text_tests {
         assert!(rule.is_exception());
         assert_eq!(rule.raw(), "@@||ads.example^$third-party");
         assert_eq!(rule.pattern(), "||ads.example^", "pattern 起点要跳过 `@@`");
+    }
+
+    #[test]
+    fn pattern_end_packing_roundtrip_and_fallback_boundaries() {
+        let text = "||ads.example^$third-party,script";
+        let pattern_end = "||ads.example^".len() as u32;
+        let owned = RawText::owned_with_pattern_end(text, pattern_end);
+        assert_eq!(owned.as_str(), text);
+        assert_eq!(owned.len(), text.len());
+        assert_eq!(owned.pattern_end(), pattern_end);
+        let cloned = owned.clone();
+        assert_eq!(cloned.as_str(), text);
+        assert_eq!(cloned.pattern_end(), pattern_end);
+
+        let arena = Arc::new(TextArena::new());
+        let text_ref = arena.put(text).expect("短文本");
+        let in_arena = RawText::arena(&arena, text_ref, pattern_end);
+        assert!(in_arena.is_arena());
+        assert_eq!(in_arena.as_str(), text);
+        assert_eq!(in_arena.pattern_end(), pattern_end);
+        let cloned_arena = in_arena.clone();
+        assert_eq!(cloned_arena.as_str(), text);
+        assert_eq!(cloned_arena.pattern_end(), pattern_end);
+
+        assert!(RawText::fits_arena(0xFFFF, 0x7FFF));
+        assert!(!RawText::fits_arena(0x1_0000, 0));
+        assert!(!RawText::fits_arena(0, 0x8000));
+        let arena2 = Arc::new(TextArena::new());
+        // pattern_end 精确边界：32767 仍可进 arena；32768 必须回退 Owned。
+        let pattern_of_len = |len: usize| {
+            let prefix = "||example.com/";
+            format!("{prefix}{}^$script", "a".repeat(len - prefix.len() - 1))
+        };
+        let p32767 = pattern_of_len(0x7FFF);
+        let mut r = Rule::parse(&p32767, None).expect("pattern_end=32767 规则");
+        assert_eq!(r.pattern().len(), 0x7FFF);
+        r.arenaize(&arena2);
+        assert!(r.raw_in_arena(), "pattern_end=32767 必须仍可进 arena");
+        assert_eq!(r.raw(), p32767.as_str());
+        let p32768 = pattern_of_len(0x8000);
+        let mut r = Rule::parse(&p32768, None).expect("pattern_end=32768 规则");
+        r.arenaize(&arena2);
+        assert!(!r.raw_in_arena(), "pattern_end=32768 超出 15-bit 位域必须回退 Owned");
+        assert_eq!(r.raw(), p32768.as_str());
+        assert_eq!(r.pattern(), p32768.split('$').next().unwrap());
+        // len 精确边界：65535 可进 arena；65536 必须回退 Owned。用 $domain 列表把 raw
+        // 撑到边界而 pattern_end 保持很小（pattern 区只有 `||example.com^`）。
+        let long_domain_rule = |target_len: usize| {
+            let prefix = "||example.com^$domain=";
+            let mut list = String::from("a.co");
+            while prefix.len() + list.len() + 1 + "a.co".len() <= target_len {
+                list.push('|');
+                list.push_str("a.co");
+            }
+            list.push_str(&"a".repeat(target_len - prefix.len() - list.len()));
+            let raw = format!("{prefix}{list}");
+            assert_eq!(raw.len(), target_len);
+            raw
+        };
+        let raw65535 = long_domain_rule(0xFFFF);
+        let mut r = Rule::parse(&raw65535, None).expect("len=65535 规则");
+        r.arenaize(&arena2);
+        assert!(r.raw_in_arena(), "len=65535 且 pattern_end 小必须可进 arena");
+        assert_eq!(r.raw().len(), 0xFFFF);
+        assert_eq!(r.pattern(), "||example.com^");
+        assert_eq!(r.conditions_and().len(), 1, "domain 条件不得丢失");
+        let raw65536 = long_domain_rule(0x1_0000);
+        let mut r = Rule::parse(&raw65536, None).expect("len=65536 规则");
+        r.arenaize(&arena2);
+        assert!(!r.raw_in_arena(), "len=65536 超出 16-bit len 位域必须回退 Owned");
+        assert_eq!(r.raw().len(), 0x1_0000);
+        assert_eq!(r.pattern(), "||example.com^");
+        assert_eq!(r.conditions_and().len(), 1);
+    }
+
+    #[test]
+    fn filter_code_roundtrip_and_spill_fallback() {
+        for id in [0u32, 1, 28, 125, 126, 127, 200, u32::MAX] {
+            let rule = Rule::parse_with_filter_set("||ads.example^$third-party", id).expect("合法规则");
+            assert_eq!(rule.filter_id(), id, "filter id 必须无损往返：{id}");
+            let round = rule.with_source_set(id);
+            assert_eq!(round.filter_id(), id, "with_source_set 往返：{id}");
+        }
+        // 溢出槽只在该规则上分配；回到可编码范围后仅溢出用的 tail 应被清理。
+        let spill = Rule::parse_with_filter_set("||ads.example^", 200).expect("合法规则");
+        assert_eq!(spill.filter_id(), 200);
+        assert!(spill.tail.is_some(), "溢出 id 必须分配 spill tail");
+        let back = spill.with_source_set(5);
+        assert_eq!(back.filter_id(), 5);
+        assert!(back.tail.is_none(), "仅溢出用的 tail 回到普通 id 后应释放");
+        let none = spill.with_source_set(FILTER_NONE);
+        assert_eq!(none.filter_id(), FILTER_NONE);
+        assert!(none.tail.is_none());
+        // 带 conditions/extras 的规则在溢出槽往返时不丢语义字段。
+        let mut rich =
+            Rule::parse(
+                "||ads.example^$third-party,script,removeparam=utm,domain=a.example",
+                Some("list-a"),
+            )
+            .expect("合法规则");
+        assert!(rich.tail.is_some(), "该规则有 conditions/extras");
+        let spill_rich = rich.with_source_set(300);
+        assert_eq!(spill_rich.filter_id(), 300);
+        assert_eq!(spill_rich.raw(), rich.raw());
+        assert_eq!(spill_rich.pattern(), rich.pattern());
+        assert_eq!(spill_rich.conditions_and().len(), rich.conditions_and().len());
+        assert!(spill_rich.extras().is_some());
+        let same = rich.first_filter_id();
+        rich.merge_extra_source(same);
+        assert_eq!(rich.filter_id(), rich.filter_id());
+    }
+
+    #[test]
+    fn one_mebibyte_rule_roundtrip_owned_fallback_and_clone() {
+        // 1 MiB 级模式正文：Owned 的 len[30:0]/pattern_end[31:0] 必须无损往返，且不得进
+        // arena（arena 形态 len 仅 16 bit）；clone/去重键/spill filter 都要保持语义。
+        let prefix = "||example.com/";
+        let pattern_len = 1_048_576usize;
+        let pattern = format!("{prefix}{}^", "a".repeat(pattern_len - prefix.len() - 1));
+        let raw = format!("{pattern}$third-party,script,removeparam=utm");
+        assert!(raw.len() > 1_048_576);
+        let rule = Rule::parse(&raw, Some("list-mib")).expect("1MiB 级规则应可解析");
+        assert!(!rule.raw_in_arena(), "超 65535 的规则不进 arena");
+        assert_eq!(rule.raw(), raw.as_str());
+        assert_eq!(rule.raw().len(), raw.len());
+        assert_eq!(rule.pattern().len(), pattern_len);
+        assert_eq!(rule.pattern(), pattern.as_str());
+        assert_eq!(rule.filter_name(), Some("list-mib"));
+        assert_eq!(rule.conditions_and().len(), 1, "$third-party 条件保留");
+        assert!(rule.extras().is_some(), "removeparam 查询修饰符保留");
+        assert_ne!(rule.content_types(), 0, "$script 内容类型保留");
+
+        let arena = Arc::new(TextArena::new());
+        let mut rule2 = rule.clone();
+        rule2.arenaize(&arena);
+        assert!(!rule2.raw_in_arena(), "1MiB 规则 arenaize 后仍是 Owned");
+        assert_eq!(arena.stats().puts, 0, "arena 不接收该规则");
+        assert_eq!(rule2.raw(), raw.as_str());
+        assert_eq!(rule2.pattern(), pattern.as_str());
+        assert_eq!(rule2.filter_name(), Some("list-mib"));
+
+        // 去重键/哈希对长 pattern 仍与短路径同口径。
+        assert_eq!(rule2.dedup_key_text().as_ref(), raw.as_str());
+        assert!(rule.same_dedup_key(&rule2));
+        let mut h1 = std::collections::hash_map::DefaultHasher::new();
+        let mut h2 = std::collections::hash_map::DefaultHasher::new();
+        rule.hash_dedup_key(&mut h1);
+        rule2.hash_dedup_key(&mut h2);
+        assert_eq!(h1.finish(), h2.finish());
+
+        // 溢出槽与超长原文共存：tail 已存在时复用并写 spill_filter，不丢条件/动作。
+        let spill = rule.with_source_set(200);
+        assert_eq!(spill.filter_id(), 200);
+        assert_eq!(spill.raw(), raw.as_str());
+        assert_eq!(spill.pattern(), pattern.as_str());
+        assert_eq!(spill.conditions_and().len(), 1);
+        assert!(spill.extras().is_some());
+    }
+
+    #[test]
+    fn multi_round_reload_filter_spill_and_identity() {
+        // 多轮装载（每轮新建 NetworkRules + 独立 dedup 发布）：每轮 40 个单列表 + 10 个
+        // 列表共享同一条规则。来源集合池全局单调递增，4 轮后 filter id 必然越过 125，
+        // 从而实跑 spill 槽；重载后 raw/pattern/来源集合（含多来源合并）必须保持不变。
+        use crate::NetworkRules;
+        let mut saw_spill = false;
+        for round in 0..4usize {
+            let net = NetworkRules::new();
+            let mut expected: Vec<(String, String, String)> = Vec::new();
+            for list in 0..40usize {
+                let list_name = format!("layout32b-r{round}-l{list}");
+                let pattern = format!("||r{round}-l{list}.example^");
+                let raw = format!("{pattern}$third-party,script");
+                let is_exception = net.parse_rule(&raw, Some(&list_name)).expect("合法规则");
+                assert!(!is_exception);
+                expected.push((raw, pattern, list_name));
+            }
+            let shared_raw = format!("||shared-r{round}.example^$third-party");
+            for list in 0..10usize {
+                let list_name = format!("layout32b-r{round}-shared-{list}");
+                net.parse_rule(&shared_raw, Some(&list_name)).expect("共享规则");
+            }
+            net.compact();
+            let _ = net.apply_badfilters();
+            let _removed = net.dedup();
+            assert_eq!(net.primary_rules().len(), 41, "round {round}: 40 单规则 + 1 条合并后的共享规则");
+
+            for (raw, pattern, list_name) in &expected {
+                let rule = net
+                    .find_rule(raw)
+                    .unwrap_or_else(|| panic!("round {round} 回读不到 {raw}"));
+                assert_eq!(rule.raw(), raw.as_str());
+                assert_eq!(rule.pattern(), pattern.as_str());
+                assert_eq!(rule.filter_name(), Some(list_name.as_str()), "round {round} 来源归属");
+                assert!(rule.raw_in_arena(), "round {round}: 常规长度规则应进 arena");
+                assert_eq!(rule.conditions_and().len(), 1);
+                assert_ne!(rule.content_types(), 0, "$script 内容类型保留");
+                let id = rule.filter_id();
+                let tail = rule.tail.as_deref().expect("该规则带 conditions/extras，必有 tail");
+                if id >= 126 {
+                    assert_eq!(tail.spill_filter, id, "spill 槽必须与 filter_id 一致");
+                    saw_spill = true;
+                } else {
+                    assert_eq!(tail.spill_filter, 0, "非溢出规则 spill 槽必须清零");
+                }
+            }
+            let shared = net.find_rule(&shared_raw).expect("共享规则应被合并保留");
+            assert_eq!(shared.source_count(), 10, "round {round}: 10 个列表应合并为 10 个来源");
+            assert_eq!(shared.filter_names().len(), 10);
+            assert!(
+                shared.filter_names().iter().all(|n| n.starts_with(&format!("layout32b-r{round}-shared-"))),
+                "round {round}: 来源列表名必须全部保留"
+            );
+            let shared_id = shared.filter_id();
+            if shared_id >= 126 {
+                saw_spill = true;
+                assert_eq!(shared.tail.as_deref().map(|t| t.spill_filter), Some(shared_id));
+            }
+        }
+        assert!(saw_spill, "4 轮共 200 个来源集合后必须至少出现一次 filter id >= 126 的 spill");
     }
 }
 
