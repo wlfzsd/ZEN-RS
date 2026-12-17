@@ -5,12 +5,14 @@
 //! - "网络失败、JSON 解析失败、版本无法比较都必须落原文日志且不 panic"
 //! - "加单测：版本比较（大于/等于/小于/非法串）、JSON 解析失败路径"
 //!
-//! 这里只测纯逻辑（不联网）：配置空值 → 不检查；版本大于/等于/小于/非法；JSON 失败保留原文。
+//! 这里只测纯逻辑（不联网）：默认空 manifest → 走内置 GitHub Releases 默认源（不再等于“不检查”）；
+//! 显式配置 → 走该 manifest；版本大于/等于/小于/非法；JSON 失败保留原文。
 
 use std::cmp::Ordering;
 
 use zen_core::update::{
-    compare_versions, manifest_setting, parse_manifest, SettingSource, UpdateCheck,
+    compare_versions, manifest_setting, parse_manifest, update_source, SettingSource, UpdateCheck,
+    UpdateSource,
 };
 
 /// 版本比较：清单版本相对 `constants::VERSION` 的大/等/小都要能判定。
@@ -51,14 +53,20 @@ fn version_compare_invalid_strings_keep_raw_text() {
     assert!(compare_versions("0.1.0", "1.2.3.4").is_err());
 }
 
-/// 配置门：默认空 → 不检查（None）；显式配置 → 生效并标记来源 config。
+/// 配置门：默认空 manifest → `manifest_setting` 仍为空，但生效来源是内置 GitHub Releases；
+/// 显式配置 → 该来源生效并标记来源 config。
 #[test]
-fn manifest_setting_default_empty_means_disabled() {
+fn manifest_setting_default_empty_uses_github_source() {
     let mut config = zen_core::config::Config::default();
 
     let setting = manifest_setting(&config);
-    assert_eq!(setting.manifest_url, None, "默认留空必须完全不联网");
+    assert_eq!(setting.manifest_url, None, "默认没有显式 manifest 覆盖");
     assert_eq!(setting.source, SettingSource::Default);
+    assert_eq!(
+        update_source(&config),
+        UpdateSource::GitHubRelease,
+        "默认（update.manifestUrl 为空）走内置 GitHub Releases 来源"
+    );
     assert_eq!(
         setting.compare_with,
         zen_core::constants::VERSION,
@@ -73,10 +81,16 @@ fn manifest_setting_default_empty_means_disabled() {
         "配置值应去首尾空白后生效"
     );
     assert_eq!(setting.source, SettingSource::Config);
+    assert_eq!(
+        update_source(&config),
+        UpdateSource::Manifest("https://example.test/manifest.json".into()),
+        "显式 manifest 覆盖默认 GitHub 来源"
+    );
 
-    // 仅空白也按“空”处理，不联网。
+    // 仅空白也按“空”处理 → 回落到内置 GitHub 默认源。
     config.update.manifest_url = "   ".into();
     assert_eq!(manifest_setting(&config).manifest_url, None);
+    assert_eq!(update_source(&config), UpdateSource::GitHubRelease);
 }
 
 /// JSON 解析失败：错误信息保留解析器原文（含位置），不 panic。
@@ -133,7 +147,7 @@ fn evaluate_against_constants_version() {
     );
 }
 
-/// 未配置 URL 的结果必须明确“不检查”，且不是失败态（避免错误弹窗）。
+/// Disabled 策略的结果必须明确“不检查”，且不是失败态（避免错误弹窗）。
 #[test]
 fn disabled_result_is_not_an_error() {
     let check = UpdateCheck::disabled();

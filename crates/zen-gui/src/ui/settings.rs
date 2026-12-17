@@ -1532,18 +1532,34 @@ pub fn show(
                                 match config.set_update_policy(target) {
                                     Ok(()) => {
                                         page.message = Some(Message::ok(if on {
-                                            t(lang, "已启用自动检查更新", "Auto update checks enabled")
+                                            t(
+                                                lang,
+                                                "已启用自动下载更新：将自动检查、下载并校验新版本到暂存目录（不会自动安装）",
+                                                "Auto-download enabled: new versions will be checked, downloaded and SHA-256 verified into a staging folder (not installed automatically)",
+                                            )
                                         } else {
-                                            t(lang, "已关闭自动检查更新", "Auto update checks disabled")
+                                            t(
+                                                lang,
+                                                "已关闭自动检查与自动下载更新",
+                                                "Auto update checks and auto-download disabled",
+                                            )
                                         }));
-                                        ops.push(Action::Refresh);
+                                        if on {
+                                            // 开启后让后台调度器立即在跑，并马上查一次（下载+校验+暂存）。
+                                            backend.on_update_policy_changed();
+                                            ops.push(Action::Refresh);
+                                            ops.push(Action::CheckUpdate);
+                                        } else {
+                                            ops.push(Action::Refresh);
+                                        }
                                     }
                                     Err(e) => {
                                         page.message = Some(Message::err(crate::trf!(lang, "保存更新策略失败：{}", "Failed to save update policy: {}", e)))
                                     }
                                 }
                             }
-                            // 最近一次检查结果：原版没有这块文字，放进开关悬停提示（不占版面）。
+                            // 最近一次检查结果：开关悬停提示 + 下方常驻状态文字
+                            // （已下载并校验/暂存路径/失败原因/已是最新版本都必须看得见，不能只藏在悬停里）。
                             let cached = backend.update_status();
                             let check = page.update_result.as_ref().or(cached.as_ref());
                             if let Some(check) = check {
@@ -1555,6 +1571,34 @@ pub fn show(
                                 ui,
                                 t(lang, HELPER_AUTOUPDATE, "When enabled, Zen will automatically check for updates."),
                             );
+                            // 真实边界：自动下载 ≠ 自动安装（不替换运行中的 exe、不重启、不建计划任务）。
+                            helper(
+                                ui,
+                                t(
+                                    lang,
+                                    "自动下载仅把已校验的新版本暂存到应用数据目录（%LOCALAPPDATA%\\Zen\\updates\\）；不会自动安装或替换正在运行的 exe（自动替换/重启未实现）。",
+                                    "Auto-download only stages and verifies the new version under the app data directory; it never installs or replaces the running exe (auto-install/restart is not implemented).",
+                                ),
+                            );
+                            if let Some(check) = check {
+                                let pal = palette_of(ui);
+                                let color = if check.has_failure() {
+                                    pal.danger
+                                } else if check.is_staged() {
+                                    pal.success
+                                } else {
+                                    pal.muted
+                                };
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(crate::ui::update_status_text(lang, check))
+                                            .color(color)
+                                            .size(12.0),
+                                    )
+                                    .wrap(),
+                                );
+                            }
                             ui.add_space(role::FORM_GROUP_GAP);
                         }
 

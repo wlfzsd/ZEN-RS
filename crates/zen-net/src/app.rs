@@ -244,8 +244,12 @@ pub struct App {
     /// 为什么是 `parking_lot::Mutex`：GUI/eframe 线程要同步读（不能 await），
     /// 后台 async 任务只持锁做一次拷贝，临界区只有字段赋值，不跨 await。
     update: Arc<parking_lot::Mutex<Option<zen_core::update::UpdateCheck>>>,
+    /// 更新检查单飞锁 + 60s 短窗合并戳：GUI 启动检查与定时检查共享同一个实例，
+    /// 避免同时到点时重复请求/重复下载（2026-12-17，见 [`crate::selfupdate::coalesce_check`]）。
+    update_runner: Arc<crate::selfupdate::UpdateCheckRunner>,
     /// 自动检查是否已排期（`start()` 可被重复调用，避免叠加定时任务）。
-    update_scheduled: AtomicBool,
+    /// 用 `Arc` 是因为后台任务在策略离开 automatic 退出时要把它复位，允许再次开启时重新排期。
+    update_scheduled: Arc<AtomicBool>,
     /// 按应用分流表（`proxy.routing.apps`）；`None`＝未配置，代理侧不查进程（零开销）。
     ///
     /// 在 [`App::new`] 时按配置构建一次。运行期修改 `routing.apps` 需重启代理才生效
@@ -500,65 +504,89 @@ pub fn build_app_routing_from_config(config: &ConfigStore) -> Option<Arc<AppRout
     Some(AppRouting::with_default(router, default_decision))
 }
 
-/// 只读检查更新（Go `checkForUpdates`+`downloadAndVerifyFile` 的**检查侧**，
-/// `selfupdate.go:175-203/270-304`）。刻意不做下载/校验/替换 exe：那是破坏性操作，
-/// 需用户显式授权后才进自更新波次；本函数只 GET manifest 并比较版本。
+/// 更新检查入口（2026-12-17 起，见 `docs/SELFUPDATE.md`）。
 ///
-/// 配置门（lead 2026-12-09 裁决）：`update.manifestUrl` 为空＝**完全不发请求**，
-/// 直接返回 [`UpdateCheck::disabled`]（非错误态）；非空才启动 GET。
+/// - `update.manifestUrl` 非空 → 沿用 Go 式 manifest 只读检查（兼容已有配置/测试；不下载）。
+/// - `update.manifestUrl` 为空（默认）→ 查 `wlfzsd/ZEN-RS` GitHub Releases 最新正式版；
+///   `Automatic` 策略下有新版且 SHA-256 凭据可得时，在 [`crate::selfupdate::check_github_update`]
+///   内完成「下载 → 校验 → 暂存到应用数据目录 `updates\<version>\`」；`Prompt` 只报告；`Disabled` 不联网。
+/// - **不替换运行中的 exe、不重启**：暂存仅代表“已下载并校验”。
 async fn check_update_impl(
     config: &ConfigStore,
 ) -> zen_core::Result<zen_core::update::UpdateCheck> {
     use zen_core::update::{
-        manifest_setting_of, parse_manifest, UpdateCheck, HTTP_TIMEOUT_SECS, MAX_MANIFEST_BYTES,
+        manifest_setting_of, parse_manifest, update_source_of, UpdateCheck, UpdateSource,
+        HTTP_TIMEOUT_SECS, MAX_MANIFEST_BYTES,
     };
 
-    // 硬门：默认留空 = 不检查、不联网（不是“查到空再判”）。
-    let setting = manifest_setting_of(&config.update_config());
-    let Some(url) = setting.manifest_url.clone() else {
-        zlog_info!(
-            "更新检查已跳过：update.manifestUrl 为空（来源={}，默认不检查更新、不联网）",
-            setting.source.as_str()
-        );
+    let policy = config.update_policy();
+    let update_config = config.update_config();
+    // 策略门：Disabled = 不检查、不联网（不是“查到空再判”）。
+    if matches!(policy, zen_core::config::UpdatePolicy::Disabled) {
+        zlog_info!("更新检查已跳过：更新策略=disabled（不检查、不联网）");
         return Ok(UpdateCheck::disabled());
-    };
-    zlog_info!(
-        "开始检查更新：{url}（来源={}，判定基准={}）",
-        setting.source.as_str(),
-        setting.compare_with
-    );
-
-    let fetcher = HyperFetcher::new()?;
-    let body = tokio::time::timeout(
-        Duration::from_secs(HTTP_TIMEOUT_SECS),
-        fetcher.fetch_update_manifest(&url),
-    )
-    .await
-    .map_err(|_| {
-        ZenError::new(
-            ErrorKind::Network,
-            format!("检查更新超时（{HTTP_TIMEOUT_SECS}s）：{url}"),
-        )
-    })??;
-    if body.len() > MAX_MANIFEST_BYTES {
-        return Err(ZenError::new(
-            ErrorKind::Invalid,
-            format!(
-                "更新 manifest 过大：{} 字节（上限 {MAX_MANIFEST_BYTES}）",
-                body.len()
-            ),
-        ));
     }
-    // JSON 解析失败：错误串带 serde 原文（含行/列）与正文片段，由调用方落日志，不吞。
-    let release = parse_manifest(&body)?;
-    let check = UpdateCheck::evaluate(release, zen_core::update::now_ms());
-    if let Some(error) = &check.error {
-        // 版本无法比较：保留原文（含当前/清单两段版本串），判失败但不 panic。
-        zlog_warn!("更新检查结果异常（原文）：{error}");
-    } else {
-        zlog_info!("更新检查完成：{}", check.status_text());
+    let setting = manifest_setting_of(&update_config);
+    match update_source_of(&update_config) {
+        UpdateSource::GitHubRelease => {
+            zlog_info!(
+                "开始检查更新：来源=github-release（update.manifestUrl 未配置，使用默认源 {}；策略={}，判定基准={}）",
+                zen_core::update::GITHUB_REPO,
+                match policy {
+                    zen_core::config::UpdatePolicy::Automatic => "automatic",
+                    zen_core::config::UpdatePolicy::Prompt => "prompt",
+                    zen_core::config::UpdatePolicy::Disabled => "disabled",
+                },
+                setting.compare_with
+            );
+            let endpoints = crate::selfupdate::UpdateEndpoints::default();
+            let opts = crate::selfupdate::UpdateHttpOptions::default();
+            Ok(crate::selfupdate::check_github_update(config, &endpoints, &opts).await)
+        }
+        UpdateSource::Manifest(url) => {
+            zlog_info!(
+                "开始检查更新：{url}（来源={}，策略={}，判定基准={}；manifest 路径只读检查，不自动下载）",
+                setting.source.as_str(),
+                match policy {
+                    zen_core::config::UpdatePolicy::Automatic => "automatic",
+                    zen_core::config::UpdatePolicy::Prompt => "prompt",
+                    zen_core::config::UpdatePolicy::Disabled => "disabled",
+                },
+                setting.compare_with
+            );
+            let fetcher = HyperFetcher::new()?;
+            let body = tokio::time::timeout(
+                Duration::from_secs(HTTP_TIMEOUT_SECS),
+                fetcher.fetch_update_manifest(&url),
+            )
+            .await
+            .map_err(|_| {
+                ZenError::new(
+                    ErrorKind::Network,
+                    format!("检查更新超时（{HTTP_TIMEOUT_SECS}s）：{url}"),
+                )
+            })??;
+            if body.len() > MAX_MANIFEST_BYTES {
+                return Err(ZenError::new(
+                    ErrorKind::Invalid,
+                    format!(
+                        "更新 manifest 过大：{} 字节（上限 {MAX_MANIFEST_BYTES}）",
+                        body.len()
+                    ),
+                ));
+            }
+            // JSON 解析失败：错误串带 serde 原文（含行/列）与正文片段，由调用方落日志，不吞。
+            let release = parse_manifest(&body)?;
+            let check = UpdateCheck::evaluate(release, zen_core::update::now_ms());
+            if let Some(error) = &check.error {
+                // 版本无法比较：保留原文（含当前/清单两段版本串），判失败但不 panic。
+                zlog_warn!("更新检查结果异常（原文）：{error}");
+            } else {
+                zlog_info!("更新检查完成：{}", check.status_text());
+            }
+            Ok(check)
+        }
     }
-    Ok(check)
 }
 
 impl PacServer {
@@ -694,7 +722,8 @@ impl App {
             pac: Mutex::new(None),
             runtime: tokio::runtime::Handle::try_current().ok(),
             update: Arc::new(parking_lot::Mutex::new(None)),
-            update_scheduled: AtomicBool::new(false),
+            update_runner: Arc::new(crate::selfupdate::UpdateCheckRunner::new()),
+            update_scheduled: Arc::new(AtomicBool::new(false)),
             app_routing,
             whitelist_port,
             whitelist: Mutex::new(None),
@@ -1362,24 +1391,21 @@ impl App {
         self.update.lock().clone()
     }
 
-    /// 手动触发一次只读检查更新。成功/失败/未配置都会更新 `update_status()`
-    /// （未配置 URL 存 `disabled` 结果；请求或解析失败存错误原文）。
+    /// 手动/启动触发一次更新检查。成功/失败/关闭都会更新 `update_status()`
+    /// （策略关闭存 `disabled` 结果；请求/解析/下载/校验失败存错误原文）。
+    ///
+    /// `Automatic`：有新版且 SHA-256 凭据可得时在返回前完成下载+校验+暂存（`staged.json`）；
+    /// `Prompt`：只报告有新版；`Disabled`：不联网。单飞锁 + 60s 短窗合并见
+    /// [`crate::selfupdate::coalesce_check`]：与定时检查并发触发时只发一轮请求、只下载一次。
     pub async fn check_for_update(&self) -> zen_core::Result<zen_core::update::UpdateCheck> {
-        let result = check_update_impl(&self.config).await;
-        match &result {
-            Ok(check) => {
-                zlog_info!("{}", check.status_text());
-                *self.update.lock() = Some(check.clone());
-            }
-            Err(e) => {
-                zlog_warn!("检查更新失败（原文）：{e}");
-                *self.update.lock() = Some(zen_core::update::UpdateCheck::failed(
-                    e.to_string(),
-                    zen_core::update::now_ms(),
-                ));
-            }
-        }
-        result
+        let auto_download = zen_core::update::should_auto_download(self.config.update_policy());
+        crate::selfupdate::coalesce_check(
+            &self.update,
+            &self.update_runner,
+            auto_download,
+            || check_update_impl(&self.config),
+        )
+        .await
     }
 
     /// 对应 Go `App.IsNoSelfUpdate`（`app.go:463-465`，构建期开关）。
@@ -1387,68 +1413,67 @@ impl App {
         zen_core::update::no_self_update()
     }
 
-    /// 按更新策略排期后台只读检查（Go `RunScheduledUpdateChecks`，`selfupdate.go:98-128`）。
+    /// 按更新策略排期后台检查（Go `RunScheduledUpdateChecks`，`selfupdate.go:98-128`）。
     ///
-    /// - 仅 `updatePolicy=automatic`、未编译禁用自更新、且 `update.manifestUrl` 非空时排期；
-    ///   URL 为空＝默认不联网（lead 2026-12-09 裁决），连延迟任务都不创建。
-    /// - 其它策略不排（手动检查按钮不受限，但手动检查同样受上面的空 URL 门约束）。
+    /// - 仅 `updatePolicy=automatic` 且未编译禁用自更新时排期（`Prompt` 由 GUI 启动检查负责只读
+    ///   报告；`Disabled` 不检查）；**不再要求 `update.manifestUrl` 非空**——默认源为 GitHub Releases。
     /// - 启动后延迟 [`zen_core::update::AUTO_CHECK_INITIAL_DELAY_SECS`] 再查，之后每 6h 一次；
-    ///   每轮都重新读配置，用户改成 prompt/disabled 或清空 URL 后立即停止。
+    ///   每轮都重新读配置，策略离开 automatic 后停止并把 `update_scheduled` 复位（允许再次开启时重排）。
+    /// - 与 GUI 启动检查共用 `update_runner`（单飞 + 60s 短窗合并）：同时到点也只发一轮请求、只下载一次。
     fn schedule_update_checks(&self) {
-        if self.update_scheduled.swap(true, Ordering::SeqCst) {
+        if self.update_scheduled.load(Ordering::SeqCst) {
             return;
         }
         if !zen_core::update::should_auto_check(self.config.update_policy()) {
-            zlog_debug!("更新策略不是 automatic，未排期自动检查更新");
-            return;
-        }
-        if zen_core::update::manifest_setting_of(&self.config.update_config())
-            .manifest_url
-            .is_none()
-        {
-            zlog_info!(
-                "自动检查更新未排期：update.manifestUrl 为空（默认不检查、不联网）"
+            zlog_debug!(
+                "更新策略不是 automatic，未排期自动检查更新（Prompt 由启动检查只读报告；Disabled 不检查）"
             );
             return;
         }
+        if self.update_scheduled.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let update = self.update.clone();
+        let runner = self.update_runner.clone();
         let config = self.config.clone();
+        let scheduled = self.update_scheduled.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(
                 zen_core::update::AUTO_CHECK_INITIAL_DELAY_SECS,
             ))
             .await;
             loop {
-                // 每轮重读配置：用户清空 URL 后立即停止，不再发任何请求。
-                if zen_core::update::manifest_setting_of(&config.update_config())
-                    .manifest_url
-                    .is_none()
-                {
-                    zlog_info!("update.manifestUrl 已清空，自动检查更新停止");
+                // 每轮重读配置：策略离开 automatic 后立即停止，不再发任何请求。
+                if !zen_core::update::should_auto_check(config.update_policy()) {
+                    zlog_info!("更新策略已离开 automatic，自动检查更新停止");
+                    scheduled.store(false, Ordering::SeqCst);
                     return;
                 }
-                match check_update_impl(&config).await {
-                    Ok(check) => {
-                        zlog_info!("{}", check.status_text());
-                        *update.lock() = Some(check);
-                    }
-                    Err(e) => {
-                        zlog_warn!("自动检查更新失败（原文，继续运行，稍后重试）：{e}");
-                        *update.lock() =
-                            Some(zen_core::update::UpdateCheck::failed(
-                                e.to_string(),
-                                zen_core::update::now_ms(),
-                            ));
-                    }
+                let auto_download = zen_core::update::should_auto_download(config.update_policy());
+                let cfg_for_check = config.clone();
+                let result = crate::selfupdate::coalesce_check(
+                    &update,
+                    &runner,
+                    auto_download,
+                    move || async move { check_update_impl(&cfg_for_check).await },
+                )
+                .await;
+                match result {
+                    Ok(check) => zlog_debug!("自动检查更新完成：{}", check.status_text()),
+                    Err(e) => zlog_warn!("自动检查更新失败（原文，继续运行，稍后重试）：{e}"),
                 }
                 tokio::time::sleep(Duration::from_secs(zen_core::update::CHECK_INTERVAL_SECS))
                     .await;
-                if !zen_core::update::should_auto_check(config.update_policy()) {
-                    zlog_info!("更新策略已离开 automatic，自动检查更新停止");
-                    return;
-                }
             }
         });
+    }
+
+    /// 确保自动更新调度器已启动（GUI 设置页开启「自动下载更新」时调用）。
+    ///
+    /// 仅在策略为 `Automatic` 且尚未排期时创建后台任务；已排期/其它策略为空操作。
+    /// 与 `start_with_engine` 里的调用共用 [`Self::schedule_update_checks`] 的 `update_scheduled` 护栏。
+    pub fn ensure_update_scheduler(&self) {
+        self.schedule_update_checks();
     }
 
     /// 开/关 Windows 系统代理（按 Go 语义：**PAC 模式**）。

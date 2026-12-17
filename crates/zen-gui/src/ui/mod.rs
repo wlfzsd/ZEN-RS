@@ -157,12 +157,32 @@ pub fn update_status_text(lang: Lang, check: &zen_core::update::UpdateCheck) -> 
         return format!("Update check failed: {err}");
     }
     match &check.latest {
-        Some(release) if check.update_available => format!(
-            "New version {} available (current {}; notes: {})",
-            release.version,
-            check.current_version,
-            if release.description.is_empty() { "no notes" } else { &release.description }
-        ),
+        Some(release) if check.update_available => {
+            let mut text = format!(
+                "New version {} available (current {}; notes: {})",
+                release.version,
+                check.current_version,
+                if release.description.is_empty() { "no notes" } else { &release.description }
+            );
+            // selfupdate：把暂存/下载失败状态并入非中文语种文案（与 core::status_text 的中文信息对齐）。
+            if let Some(staged) = &check.staged {
+                if staged.verified {
+                    text.push_str(&format!(
+                        "; downloaded and SHA-256 verified, staged at: {}; not installed (this build does not auto-replace the running exe or restart)",
+                        staged.path
+                    ));
+                } else {
+                    text.push_str("; staged record failed verification and will not be run");
+                }
+            } else if let Some(err) = &check.download_error {
+                text.push_str(&format!("; auto-download/verification failed: {err}"));
+            } else if check.auto_download {
+                text.push_str("; auto-download is enabled, but no staged file was produced this time");
+            } else {
+                text.push_str("; not downloaded automatically (auto-download is off)");
+            }
+            text
+        }
         Some(release) => format!(
             "Up to date (manifest {}, current {})",
             release.version, check.current_version
