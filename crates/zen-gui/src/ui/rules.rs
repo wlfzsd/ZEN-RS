@@ -126,7 +126,7 @@ pub fn show(
         .show(ui, |ui| {
             // 顶部左「? 帮助」（go-ref `Rules/index.tsx:42-47`；实测按钮高≈30、左边 x≈21）
             ui.horizontal(|ui| {
-                if icon_button(ui, Icon::Help, tr(view.lang, "帮助"), 0.0).clicked() {
+                if icon_button(ui, Icon::Help, tr(view.lang, "帮助", "Help"), 0.0).clicked() {
                     ops.push(Action::OpenLink(RULES_SYNTAX_URL.to_string()));
                 }
             });
@@ -146,7 +146,11 @@ pub fn show(
             let rules_running = view.running();
             if rules_running {
                 ui.label(
-                    egui::RichText::new(tr(view.lang, "请停止代理以修改规则"))
+                    egui::RichText::new(tr(
+                        view.lang,
+                        "请停止代理以修改规则",
+                        "Stop the proxy to edit rules",
+                    ))
                         .small()
                         .color(crate::theme::palette_of(ui).muted),
                 );
@@ -176,7 +180,11 @@ pub fn show(
                                 ui.available_width(),
                                 (editor_h - 2.0).max(MIN_EDITOR_H),
                             ))
-                            .hint_text(tr(view.lang, "在此添加您的自定义规则...")),
+                            .hint_text(tr(
+                                view.lang,
+                                "在此添加您的自定义规则...",
+                                "Add your custom rules here...",
+                            )),
                     );
                     editor_resp = Some(resp);
                 });
@@ -233,15 +241,19 @@ pub fn show(
                     match autosave(page, view.running(), ops, backend) {
                         Ok(count) => {
                             let tail = if view.running() {
-                                "，正在重载…"
+                                tr(view.lang, "，正在重载…", ", reloading…")
                             } else {
-                                "（代理未运行，下次启动生效）"
+                                tr(
+                                    view.lang,
+                                    "（代理未运行，下次启动生效）",
+                                    " (proxy not running; takes effect on next start)",
+                                )
                             };
-                            page.message = Some(Message::ok(format!("已保存 {count} 条规则{tail}")));
+                            page.message = Some(Message::ok(crate::trf!(view.lang, "已保存 {} 条规则{}", "Saved {} rules{}", count, tail)));
                             page.message_at = Some(now);
                         }
                         Err(e) => {
-                            page.message = Some(Message::err(format!("保存规则失败：{e}")));
+                            page.message = Some(Message::err(crate::trf!(view.lang, "保存规则失败：{}", "Failed to save rules: {}", e)));
                             page.message_at = Some(now);
                         }
                     }

@@ -7,15 +7,14 @@
 //! 上游归属）；本目录 `locales/*.json` 是官方原文逐字节复制、未改内容，用 `include_str!`
 //! 编进二进制，不依赖运行时文件。
 //!
-//! ## 三层 API（旧调用不用改签名）
-//! - [`t`]：兼容旧调用 `t(lang, 中文, English)`。zh-CN 恒返回中文、en-US 恒返回英文（旧行为
-//!   不变，既有断言不动）；其余 10 个语种先用中文串在官方 zh-CN 词表反查 key、再用英文串在
-//!   官方 en-US 词表反查 key，命中就返回该语种官方译文；都没命中则回退英文并计入
-//!   [`fallback_misses`]。
-//! - [`ts`]：同 `t`（新代码按「中文、英文」成对写时用；未命中的最终兜底是英文）。
-//! - [`tr`]：只给中文串（给仍硬编码中文的界面用）。按官方 zh-CN 词表反查 key 后取目标语种
-//!   官方译文；找不到时**保留中文原串**（不返回空串/乱码）并计入 [`fallback_misses`]。
-//! - [`tr_key`]：已知官方 key 时直接取译文（例如过滤列表类型）；缺失返回 `None`。
+//! ## 查找层 API（`t` / `ts` / `tr` 同语义）
+//! - [`t`] / [`ts`] / [`tr`]：统一成对给「中文, 英文」——zh-CN 返回中文、en-US 返回英文（旧行为
+//!   不变）；zh-TW 先按中文串（官方 zh-CN 值 + 别名）再按英文串（官方 en-US 值）反查官方 key，
+//!   命中取官方 zh-TW 译文，未命中回退简体中文；其余 10 语种同样反查，命中取官方译文，未命中
+//!   回退**英文**（绝不回退中文/空串）。未命中计入 [`fallback_misses`] 仅供观测。
+//! - [`trf!`]：动态模板宏 `trf!(lang, "中文 {} 模板", "English {} template", args...)`：
+//!   先按 [`tr`] 取模板，再顺序把 `{}` 替换为实参（`format!` 首参必须是字面量，故需要本宏）。
+//! - [`tr_key`]：已知官方 key 时直接取译文；缺失返回 `None`。
 //! - [`key_for_zh`]：中文串 → 官方 key（测试/报告审计用）。
 //!
 //! 官方词典是嵌套对象，这里 flatten 成点分 key（如 `settings.language.label`）。
@@ -25,7 +24,8 @@
 //! ## 覆盖边界（如实声明）
 //! 官方 v0.31.2 词表共 162 个 key，只覆盖上游原有界面；Rust 移植新增的界面（上游代理、
 //! 证书安装/状态、Go 配置导入、规则页禁用提示、过滤列表增删、toast/运行日志带参文案等）
-//! 在官方词表里没有 key：`t` 回退英文、`tr` 保留中文。全量残余清单见 `docs/I18N.md`。
+//! 在官方词表里没有 key：10 语种统一回退英文、zh-TW 回退简体中文，不做机器猜译。
+//! UI 生产段裸中文已清零；残余（日志锚点/外围 CLI/托盘/系统集成错误串等）见 `docs/I18N.md`。
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -287,50 +287,78 @@ fn translate_en(lang: Lang, en: &str) -> Option<&'static str> {
     tr_key(lang, key)
 }
 
+/// 官方词表反查：先按中文原串（官方 zh-CN 值 + 别名表），再按英文原串（官方 en-US 值）。
+fn lookup_official(lang: Lang, zh: &str, en: &str) -> Option<&'static str> {
+    if let Some(text) = translate_zh(lang, zh) {
+        return Some(text);
+    }
+    translate_en(lang, en)
+}
+
 static FALLBACK_MISSES: AtomicUsize = AtomicUsize::new(0);
 
-/// 非 zh-CN/en-US 目标语言查不到官方译文、回退英文（`t`/`ts`）或中文（`tr`）的累计次数。
+/// 非 zh-CN/en-US 目标语言查不到官方译文、发生回退（10 语种回退英文；zh-TW 回退简体中文）的累计次数。
 /// 进程级只增计数，仅供测试与观测，不参与业务判断。
 pub fn fallback_misses() -> usize {
     FALLBACK_MISSES.load(Ordering::Relaxed)
 }
 
-/// 取一条文案：按当前语言在中/英字符串之间选择（旧接口；12 语种下扩展为官方译文查找）。
+/// 统一文案选择（`t`/`ts`/`tr` 同语义，三者为同一实现的别名）：
+/// - `zh-CN` → 中文原串 `zh`（旧行为不变）；
+/// - `en-US` → 英文原串 `en`（旧行为不变）；
+/// - `zh-TW` → 官方 zh-TW 反查（zh 再 en），未命中回退简体中文 `zh`；
+/// - 其余 10 语种 → 官方目标语种反查（zh 再 en），未命中回退英文 `en`（不出现中文/空串）。
+/// 官方词表未覆盖的移植新增文案不做机器猜译，统一由英文兜底。
 pub fn t(lang: Lang, zh: &'static str, en: &'static str) -> &'static str {
+    tr(lang, zh, en)
+}
+
+/// 同 [`t`]/[`tr`]：按「中文、英文」成对给文案；保留旧函数名供调用方按需选择。
+pub fn ts(lang: Lang, zh: &'static str, en: &'static str) -> &'static str {
+    tr(lang, zh, en)
+}
+
+/// 动态模板宏：按 [`tr`] 语义取当前语言模板，再按顺序用实参替换 `{}` 占位。
+///
+/// Rust 的 `format!` 要求首参是字面量，无法直接接 `tr(lang, zh, en)`，故提供等价宏：
+/// `crate::trf!(lang, "已保存 {} 条", "Saved {} items", n)`。
+/// 模板里的 `{}` 数量与实参一致时与 `format!` 等价；多余实参忽略（不 panic）。
+#[macro_export]
+macro_rules! trf {
+    ($lang:expr, $zh:expr, $en:expr $(, $arg:expr)* $(,)?) => {{
+        let mut __s = $crate::i18n::tr($lang, $zh, $en).to_string();
+        $(
+            if let Some(__i) = __s.find("{}") {
+                __s.replace_range(__i..__i + 2, &format!("{}", $arg));
+            }
+        )*
+        __s
+    }};
+}
+
+/// 统一文案选择（见 [`t`] 的语义说明）。`tr` 要求同时给出中文与英文兜底：
+/// 官方词表命中时取官方目标语种译文；未命中时 zh-TW 保留简体中文，其余非中文语种回退英文。
+pub fn tr(lang: Lang, zh: &'static str, en: &'static str) -> &'static str {
     match lang {
         Lang::ZhCn => zh,
         Lang::EnUs => en,
+        Lang::ZhTw => {
+            if let Some(text) = lookup_official(lang, zh, en) {
+                return text;
+            }
+            // 防御: zh-TW 未命中官方词表时回退简体中文（同文种可读），禁止空串｜依据: 官方 v0.31.2 仅 162 key 覆盖不到移植新增界面（crates/zen-gui/src/i18n.rs 单测逐 key 断言）｜移除: 官方/自建 zh-TW 词表补齐后
+            FALLBACK_MISSES.fetch_add(1, Ordering::Relaxed);
+            zh
+        }
         _ => {
-            if let Some(text) = translate_zh(lang, zh) {
+            if let Some(text) = lookup_official(lang, zh, en) {
                 return text;
             }
-            if let Some(text) = translate_en(lang, en) {
-                return text;
-            }
-            // 防御: 官方词表未收录时回退英文参数，避免新语种出现空串｜依据: 官方 v0.31.2 仅 162 key 覆盖不到移植新增界面（crates/zen-gui/src/i18n.rs）｜移除: 官方词表补齐该文案后
+            // 防御: 其余 10 语种未命中官方词表时回退英文参数，避免出现中文或空串｜依据: 官方 v0.31.2 仅 162 key 覆盖不到移植新增界面（crates/zen-gui/src/i18n.rs 单测逐 key 断言）｜移除: 官方/自建多语词表补齐后
             FALLBACK_MISSES.fetch_add(1, Ordering::Relaxed);
             en
         }
     }
-}
-
-/// 同 [`t`]：按「中文、英文」成对给文案；新语种未命中时回退英文。
-pub fn ts(lang: Lang, zh: &'static str, en: &'static str) -> &'static str {
-    t(lang, zh, en)
-}
-
-/// 只给中文串取译文：按官方 zh-CN 词表反查 key，再取目标语种官方译文；
-/// 找不到时**保留中文原串**（不返回空串/乱码）并计入 [`fallback_misses`]。
-pub fn tr(lang: Lang, zh: &'static str) -> &'static str {
-    if lang == Lang::ZhCn {
-        return zh;
-    }
-    if let Some(text) = translate_zh(lang, zh) {
-        return text;
-    }
-    // 防御: 官方词表未收录时保留中文原串，禁止空串/乱码｜依据: 官方 v0.31.2 仅 162 key 且覆盖不到移植新增界面（crates/zen-gui/src/i18n.rs）｜移除: 官方词表或自建词表补齐后
-    FALLBACK_MISSES.fetch_add(1, Ordering::Relaxed);
-    zh
 }
 
 #[cfg(test)]
@@ -517,7 +545,11 @@ mod tests {
             }
             for (zh_value, keys) in &by_zh {
                 let zh_static: &'static str = Box::leak(zh_value.to_string().into_boxed_str());
-                let got = tr(lang, zh_static);
+                // 反查验证：给英文兜底用该中文值首个 key 的官方 en-US 译文（en-US 时 tr 直接返回 en 参）
+                let en_static: &'static str = Box::leak(
+                    tr_key(Lang::EnUs, keys[0]).unwrap().to_string().into_boxed_str(),
+                );
+                let got = tr(lang, zh_static, en_static);
                 assert!(!got.is_empty(), "{} zh={zh_value:?} 空译文", lang.locale());
                 let expected: Vec<&str> = keys.iter().map(|k| tr_key(lang, k).unwrap()).collect();
                 assert!(
@@ -636,31 +668,64 @@ mod tests {
     }
 
     #[test]
-    fn tr_translates_hardcoded_chinese_and_keeps_chinese_on_miss() {
+    fn tr_translates_hardcoded_chinese_and_falls_back_by_locale() {
         // 命中的硬编码中文（过滤列表页/规则页/日志页/设置页）
-        assert_eq!(tr(Lang::EnUs, "这是什么"), "What is this");
-        assert_eq!(tr(Lang::DeDe, "这是什么"), tr_key(Lang::DeDe, "filterLists.whatIsThis").unwrap());
-        assert_eq!(tr(Lang::JaJp, "受信任"), "信頼済み");
-        assert_eq!(tr(Lang::JaJp, "帮助"), tr_key(Lang::JaJp, "rules.help").unwrap());
-        assert_eq!(tr(Lang::ZhTw, "复制链接"), tr_key(Lang::ZhTw, "filterLists.copy").unwrap());
-        assert_eq!(tr(Lang::HuHu, "导出"), tr_key(Lang::HuHu, "exportFilterList.export").unwrap());
+        assert_eq!(tr(Lang::EnUs, "这是什么", "What is this"), "What is this");
+        assert_eq!(
+            tr(Lang::DeDe, "这是什么", "What is this"),
+            tr_key(Lang::DeDe, "filterLists.whatIsThis").unwrap()
+        );
+        assert_eq!(tr(Lang::JaJp, "受信任", "Trusted"), "信頼済み");
+        assert_eq!(
+            tr(Lang::JaJp, "帮助", "Help"),
+            tr_key(Lang::JaJp, "rules.help").unwrap()
+        );
+        assert_eq!(
+            tr(Lang::ZhTw, "复制链接", "Copy link"),
+            tr_key(Lang::ZhTw, "filterLists.copy").unwrap()
+        );
+        assert_eq!(
+            tr(Lang::HuHu, "导出", "Export"),
+            tr_key(Lang::HuHu, "exportFilterList.export").unwrap()
+        );
+        // 英文原串反查（zh 未命中时按官方 en-US 值找 key）
+        assert_eq!(
+            tr(Lang::DeDe, "官方中文里没有的别名X", "Help"),
+            tr_key(Lang::DeDe, "rules.help").unwrap()
+        );
         // zh-CN 原样返回（不查表、不计 miss）
         let before = fallback_misses();
-        assert_eq!(tr(Lang::ZhCn, "这是什么"), "这是什么");
+        assert_eq!(tr(Lang::ZhCn, "这是什么", "What is this"), "这是什么");
+        assert_eq!(tr(Lang::ZhCn, "官方词表绝无此文案", "Never in catalog"), "官方词表绝无此文案");
+        assert_eq!(t(Lang::ZhCn, "这是什么", "What is this"), "这是什么");
         assert_eq!(fallback_misses(), before);
         // 别名：官方中文原串不同但语义一致（rules.rs 禁用提示）
-        let alias = tr(Lang::DeDe, "请停止代理以修改规则");
+        let alias = tr(Lang::DeDe, "请停止代理以修改规则", "Stop the proxy to edit rules");
         assert_eq!(alias, tr_key(Lang::DeDe, "common.stopProxyToEditRules").unwrap());
         assert_ne!(alias, "请停止代理以修改规则");
-        // 未命中：保留中文原串（禁止空串），并计数
+        // 未命中：其余 10 语种回退英文（禁止中文/空串），并计数
         let before = fallback_misses();
-        let miss = tr(Lang::JaJp, "官方词表绝无此文案");
-        assert_eq!(miss, "官方词表绝无此文案");
+        let miss = tr(Lang::JaJp, "官方词表绝无此文案", "Never in official catalog");
+        assert_eq!(miss, "Never in official catalog");
         assert!(!miss.is_empty());
         assert!(fallback_misses() > before, "tr 未命中应计数");
+        for lang in Lang::all().into_iter().filter(|l| !matches!(l, Lang::ZhCn | Lang::ZhTw)) {
+            assert_eq!(
+                tr(lang, "官方词表绝无此文案", "Never in official catalog"),
+                "Never in official catalog",
+                "{lang:?} 未命中应回退英文"
+            );
+        }
+        // zh-TW 未命中：回退简体中文（可读、不空）
+        let before = fallback_misses();
+        assert_eq!(
+            tr(Lang::ZhTw, "官方词表绝无此文案", "Never in official catalog"),
+            "官方词表绝无此文案"
+        );
+        assert!(fallback_misses() > before, "zh-TW 回退应计数");
         // 所有语种下 tr 都不返回空串
         for lang in Lang::all() {
-            assert!(!tr(lang, "官方词表绝无此文案").is_empty());
+            assert!(!tr(lang, "官方词表绝无此文案", "Never in official catalog").is_empty());
         }
         // key 反查
         assert_eq!(key_for_zh("语言"), Some("settings.language.label"));
@@ -677,6 +742,21 @@ mod tests {
         let before = fallback_misses();
         assert_eq!(ts(Lang::DeDe, "官方词表绝无此文案S", "Fallback S"), "Fallback S");
         assert!(fallback_misses() > before, "ts 未命中应计数");
+        // t/ts/tr 语义统一：同参数下三者结果一致
+        for lang in Lang::all() {
+            let (zh, en) = ("官方词表绝无此文案T", "Fallback T");
+            assert_eq!(t(lang, zh, en), ts(lang, zh, en), "{lang:?}");
+            assert_eq!(t(lang, zh, en), tr(lang, zh, en), "{lang:?}");
+        }
+        // zh-TW：官方命中取官方；未命中回退简体中文
+        assert_eq!(t(Lang::ZhTw, "设置", "Settings"), tr_key(Lang::ZhTw, "app.tabs.settings").unwrap());
+        assert_eq!(t(Lang::ZhTw, "官方词表绝无此文案T", "Fallback T"), "官方词表绝无此文案T");
+        // 10 语种：未命中回退英文（绝不含中文）
+        for lang in Lang::all().into_iter().filter(|l| !matches!(l, Lang::ZhCn | Lang::EnUs | Lang::ZhTw)) {
+            let got = t(lang, "官方词表绝无此文案T", "Fallback T");
+            assert_eq!(got, "Fallback T", "{lang:?}");
+            assert!(!got.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "{lang:?} {got}");
+        }
         // ts 命中官方词表时与 t 一致
         assert_eq!(ts(Lang::DeDe, "语言", "Language"), "Sprache");
         // 未命中时绝不空串（入参本身非空；空入参是调用方错误，不在此断言）
@@ -684,6 +764,59 @@ mod tests {
             let (zh, en) = ("官方词表绝无此文案T", "Fallback T");
             assert!(!t(lang, zh, en).is_empty(), "{lang:?}");
             assert!(!ts(lang, zh, en).is_empty(), "{lang:?}");
+        }
+    }
+
+    #[test]
+    fn trf_macro_interpolates_and_falls_back_by_locale() {
+        assert_eq!(crate::trf!(Lang::ZhCn, "已更新 {} 条", "Updated {} items", 7), "已更新 7 条");
+        assert_eq!(crate::trf!(Lang::EnUs, "已更新 {} 条", "Updated {} items", 7), "Updated 7 items");
+        // 官方词表命中：纯官方中文「语言」= settings.language.label，de/ja/zh-TW 出官方译文
+        assert_eq!(crate::trf!(Lang::DeDe, "语言", "Language"), "Sprache");
+        assert_eq!(crate::trf!(Lang::JaJp, "语言", "Language"), "言語");
+        assert_eq!(crate::trf!(Lang::ZhTw, "语言", "Language"), "語言");
+        // 带 {} 的拼接模板无法逐字命中官方词表（官方占位是 {{var}} 语法）⇒ 按回退规则：
+        // 10 语种回退英文、zh-TW 回退简体中文、zh-CN 用中文模板、en-US 用英文模板。
+        assert_eq!(crate::trf!(Lang::DeDe, "语言：{}", "Language: {}", "Deutsch"), "Language: Deutsch");
+        assert_eq!(crate::trf!(Lang::ZhTw, "语言：{}", "Language: {}", "繁體"), "语言：繁體");
+        // 官方未命中：10 语种回退英文（不含中文）；zh-TW 回退简体中文
+        for lang in Lang::all().into_iter().filter(|l| !matches!(l, Lang::ZhCn | Lang::EnUs | Lang::ZhTw)) {
+            let s = crate::trf!(lang, "子项 {} / {}", "Item {} / {}", 1, 2);
+            assert_eq!(s, "Item 1 / 2", "{lang:?}");
+            assert!(!s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "{lang:?} {s}");
+        }
+        assert_eq!(crate::trf!(Lang::ZhTw, "子项 {}", "Item {}", 3), "子项 3");
+        assert_eq!(crate::trf!(Lang::DeDe, "子项 {}", "Item {}", 3), "Item 3");
+        // 无占位模板原样返回；多余实参不 panic
+        assert_eq!(crate::trf!(Lang::EnUs, "无占位", "No placeholder", 99), "No placeholder");
+    }
+
+    #[test]
+    fn non_chinese_locales_have_no_chinese_on_official_keys() {
+        let keys = [
+            "app.tabs.home",
+            "app.tabs.filterLists",
+            "app.tabs.rules",
+            "app.tabs.settings",
+            "startStopButton.start",
+            "startStopButton.stop",
+            "settings.language.label",
+            "settings.theme.light",
+            "filterTypes.ads",
+            "filterTypes.custom",
+        ];
+        // 说明：ja-JP 的官方译文本身含汉字（如 設定），不能按 CJK 码位判定「中文残留」；
+        // 日语是否误用简体由 every_official_key... 的「与 zh-CN 同形白名单」断言约束（仅 2 个专名同形）。
+        for lang in Lang::all().into_iter().filter(|l| !matches!(l, Lang::ZhCn | Lang::ZhTw | Lang::JaJp)) {
+            for key in keys {
+                let v = tr_key(lang, key).unwrap_or_else(|| panic!("{} 缺 {key}", lang.locale()));
+                assert!(!v.is_empty(), "{} {key} 为空", lang.locale());
+                assert!(
+                    !v.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                    "{} {key} 含中文：{v:?}",
+                    lang.locale()
+                );
+            }
         }
     }
 }

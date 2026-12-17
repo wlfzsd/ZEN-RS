@@ -4,7 +4,7 @@
 //! 写自己的 `Page` 状态，把需要 tokio 运行时/阻塞调用的操作 push 进 `ops: &mut Vec<Action>`；
 //! 由 `crate::app::GuiApp` 统一执行。这样页面可以脱离窗口做离屏渲染测试。
 
-use crate::i18n::{tr_key, Lang};
+use crate::i18n::{t, tr, tr_key, Lang};
 
 pub mod filters;
 pub mod logs;
@@ -104,18 +104,18 @@ pub fn format_uptime(secs: u64) -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
-/// 毫秒时间戳 → "N 秒前/N 分钟前"；时间戳为 0（未提供）时返回 "—"。
-pub fn format_age_ms(ts_ms: u64, now_ms: u64) -> String {
+/// 毫秒时间戳 → "N 秒前/N 分钟前"（按当前语言）；时间戳为 0（未提供）时返回 "—"。
+pub fn format_age_ms(ts_ms: u64, now_ms: u64, lang: Lang) -> String {
     if ts_ms == 0 {
         return "—".to_string();
     }
     let delta = now_ms.saturating_sub(ts_ms) / 1000;
     if delta < 60 {
-        format!("{delta} 秒前")
+        crate::trf!(lang, "{} 秒前", "{}s ago", delta)
     } else if delta < 3600 {
-        format!("{} 分钟前", delta / 60)
+        crate::trf!(lang, "{} 分钟前", "{}m ago", delta / 60)
     } else {
-        format!("{} 小时前", delta / 3600)
+        crate::trf!(lang, "{} 小时前", "{}h ago", delta / 3600)
     }
 }
 
@@ -135,15 +135,39 @@ pub fn short_text(text: &str, max_chars: usize) -> String {
 
 /// 底部通栏启动/停止按钮文案（Go `StartStopButton` 的 `t('start')/t('stop')`）。
 pub fn start_stop_label(lang: Lang, running: bool) -> &'static str {
-    let (zh, key) = if running {
-        ("停止", "startStopButton.stop")
+    if running {
+        t(lang, "停止", "Stop")
     } else {
-        ("启动", "startStopButton.start")
-    };
-    if lang == Lang::ZhCn {
-        zh
-    } else {
-        tr_key(lang, key).unwrap_or(zh)
+        t(lang, "启动", "Start")
+    }
+}
+
+/// 更新检查结果 → 当前语言文案。
+///
+/// zen-core 的 `UpdateCheck::status_text` 只有中文（GUI/日志共用）；zh-CN 保留原样，
+/// zh-TW 按规则回退简体中文；其余 10 语种用英文（官方 zh-CN 词表无更新状态句式）。
+pub fn update_status_text(lang: Lang, check: &zen_core::update::UpdateCheck) -> String {
+    if lang == Lang::ZhCn || lang == Lang::ZhTw {
+        return check.status_text();
+    }
+    if check.disabled {
+        return "Update manifest URL (update.manifestUrl) is not configured (updates are not checked; no network request is made)".to_string();
+    }
+    if let Some(err) = &check.error {
+        return format!("Update check failed: {err}");
+    }
+    match &check.latest {
+        Some(release) if check.update_available => format!(
+            "New version {} available (current {}; notes: {})",
+            release.version,
+            check.current_version,
+            if release.description.is_empty() { "no notes" } else { &release.description }
+        ),
+        Some(release) => format!(
+            "Up to date (manifest {}, current {})",
+            release.version, check.current_version
+        ),
+        None => "Not checked yet".to_string(),
     }
 }
 
@@ -179,19 +203,14 @@ pub fn start_button_label(lang: Lang, state: StartButton) -> &'static str {
 /// 过滤列表类型 → 当前语言名（官方 `filterTypes.*` 词条；zh-CN 用界面原中文）。
 pub fn filter_type_label(lang: Lang, kind: &zen_core::config::FilterListType) -> &'static str {
     use zen_core::config::FilterListType as T;
-    let (zh, key) = match kind {
-        T::General => ("通用", "filterTypes.general"),
-        T::Ads => ("广告", "filterTypes.ads"),
-        T::Privacy => ("隐私", "filterTypes.privacy"),
-        T::Malware => ("恶意软件", "filterTypes.malware"),
-        T::Regional => ("地区性", "filterTypes.regional"),
-        T::DigitalWellbeing => ("数字健康", "filterTypes.digitalWellbeing"),
-        T::Custom => ("自定义", "filterTypes.custom"),
-    };
-    if lang == Lang::ZhCn {
-        zh
-    } else {
-        tr_key(lang, key).unwrap_or(zh)
+    match kind {
+        T::General => t(lang, "通用", "General"),
+        T::Ads => t(lang, "广告", "Ads"),
+        T::Privacy => t(lang, "隐私", "Privacy"),
+        T::Malware => t(lang, "恶意软件", "Malware"),
+        T::Regional => t(lang, "地区性", "Regional"),
+        T::DigitalWellbeing => t(lang, "数字健康", "Digital Wellbeing"),
+        T::Custom => t(lang, "自定义", "Custom"),
     }
 }
 
@@ -599,12 +618,24 @@ mod tests {
     #[test]
     fn age_format_and_zero() {
         let now = 1_700_000_000_000u64;
-        assert_eq!(format_age_ms(0, now), "—");
-        assert_eq!(format_age_ms(now - 5_000, now), "5 秒前");
-        assert_eq!(format_age_ms(now - 120_000, now), "2 分钟前");
-        assert_eq!(format_age_ms(now - 7_200_000, now), "2 小时前");
+        assert_eq!(format_age_ms(0, now, Lang::ZhCn), "—");
+        assert_eq!(format_age_ms(now - 5_000, now, Lang::ZhCn), "5 秒前");
+        assert_eq!(format_age_ms(now - 120_000, now, Lang::ZhCn), "2 分钟前");
+        assert_eq!(format_age_ms(now - 7_200_000, now, Lang::ZhCn), "2 小时前");
         // 时间戳比"现在"还新（时钟回拨）时不得 panic / 出现巨大负数
-        assert_eq!(format_age_ms(now + 60_000, now), "0 秒前");
+        assert_eq!(format_age_ms(now + 60_000, now, Lang::ZhCn), "0 秒前");
+        // 非中文语种：英文兜底（官方词表无相对时间句式）；zh-TW 回退简体中文
+        assert_eq!(format_age_ms(now - 5_000, now, Lang::EnUs), "5s ago");
+        assert_eq!(format_age_ms(now - 120_000, now, Lang::EnUs), "2m ago");
+        assert_eq!(format_age_ms(now - 7_200_000, now, Lang::EnUs), "2h ago");
+        for lang in Lang::all() {
+            assert!(!format_age_ms(now - 5_000, now, lang).is_empty(), "{lang:?}");
+        }
+        for lang in [Lang::DeDe, Lang::JaJp, Lang::RuRu, Lang::FrFr, Lang::HuHu] {
+            let text = format_age_ms(now - 5_000, now, lang);
+            assert!(!text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "{lang:?} {text}");
+        }
+        assert_eq!(format_age_ms(now - 5_000, now, Lang::ZhTw), "5 秒前");
     }
 
     #[test]
@@ -634,18 +665,9 @@ mod tests {
         assert_eq!(filter_type_label(Lang::ZhCn, &T::Ads), "广告");
         assert_eq!(filter_type_label(Lang::ZhCn, &T::Custom), "自定义");
         assert_eq!(filter_type_label(Lang::EnUs, &T::Ads), "Ads");
-        assert_eq!(
-            filter_type_label(Lang::DeDe, &T::Ads),
-            tr_key(Lang::DeDe, "filterTypes.ads").unwrap()
-        );
-        assert_eq!(
-            filter_type_label(Lang::JaJp, &T::Custom),
-            tr_key(Lang::JaJp, "filterTypes.custom").unwrap()
-        );
-        assert_eq!(
-            filter_type_label(Lang::ZhTw, &T::Privacy),
-            tr_key(Lang::ZhTw, "filterTypes.privacy").unwrap()
-        );
+        assert_eq!(filter_type_label(Lang::DeDe, &T::Ads), "Anzeigen");
+        assert_eq!(filter_type_label(Lang::JaJp, &T::Custom), "カスタム");
+        assert_eq!(filter_type_label(Lang::ZhTw, &T::Privacy), "隱私");
     }
 
     #[test]

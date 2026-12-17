@@ -5,6 +5,7 @@
 //! 非关键消息（托盘动作、语言切换、开机自启失败等）。
 
 use eframe::egui::{self, Align2, Color32, Context, Id, Rect, RichText, Vec2};
+use crate::i18n::{t, Lang};
 use crate::theme::Palette;
 use std::time::{Duration, Instant};
 
@@ -154,7 +155,7 @@ impl ToastQueue {
 
     /// 渲染一帧：清理过期条 → 从右下角向上堆叠 → 处理关闭点击。
     /// 返回本帧移除的条数（过期 + 手动关闭）。
-    pub fn show(&mut self, ctx: &Context, pal: &Palette) -> usize {
+    pub fn show(&mut self, ctx: &Context, pal: &Palette, lang: Lang) -> usize {
         let now = Instant::now();
         let mut removed = self.prune(now);
         self.last_rects.clear();
@@ -206,7 +207,7 @@ impl ToastQueue {
                                         )
                                         .frame(false),
                                     )
-                                    .on_hover_text("关闭提示")
+                                    .on_hover_text(t(lang, "关闭提示", "Close notification"))
                                     .clicked()
                                 {
                                     close_index = Some(i);
@@ -338,7 +339,7 @@ mod tests {
             // | 依据: epaint-0.38.0/src/textures.rs 的 TexturesDelta Drop 校验
             // | 移除: 测试改为接真实 glow 渲染器时
             let mut out = ctx.run_pass(input.clone(), |ctx| {
-                q.show(ctx, &Palette::dark());
+                q.show(ctx, &Palette::dark(), Lang::ZhCn);
             });
             out.textures_delta.clear();
         }

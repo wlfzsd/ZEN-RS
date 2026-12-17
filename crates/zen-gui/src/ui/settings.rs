@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use super::{note, Action, AppView, Message};
 use crate::backend::Backend;
-use crate::i18n::{t, Lang};
+use crate::i18n::{t, tr, Lang};
 use crate::sysints;
 use crate::theme::{palette_of, role, RADIUS};
 use zen_core::config::{RoutingConfig, RoutingMode, UiTheme};
@@ -81,6 +81,8 @@ pub const ROUTING_BLOCKLIST: &str = "代理除选中项以外的所有应用";
 pub const ROUTING_ALLOWLIST: &str = "仅代理选中的应用";
 /// 应用路由多行框的占位（用户 2026-12-13 给定原文；内容为空时以灰字显示，输入后消失）。
 pub const ROUTING_HINT: &str = "支持路径匹配和进程名匹配\nE:\\zen-target\\release\nE:\\zen-target\\release\\zen-plus-rs.exe\nzen-plus-rs.exe";
+/// 应用路由多行框占位（英文；官方词表无此 key，10 语种回退英文、zh-TW 回退简体）。
+pub const ROUTING_HINT_EN: &str = "Supports path matching and process-name matching\nE:\\zen-target\\release\nE:\\zen-target\\release\\zen-plus-rs.exe\nzen-plus-rs.exe";
 
 /// 一行输入 → 路由选择器（`routing.apps[].process` 的归一形态）。
 ///
@@ -172,16 +174,19 @@ impl PortInput {
     }
 
     /// 解析成端口；错误信息可直接展示给用户。
-    pub fn parse(&self) -> Result<i32, String> {
+    pub fn parse(&self, lang: Lang) -> Result<i32, String> {
         let raw = self.text.trim();
         if raw.is_empty() {
-            return Err("端口不能为空（0 表示自动分配）".to_string());
+            return Err(
+                tr(lang, "端口不能为空（0 表示自动分配）", "Port cannot be empty (0 = auto-assign)")
+                    .to_string(),
+            );
         }
-        let value: i32 = raw
-            .parse()
-            .map_err(|_| format!("端口必须是 0-65535 的整数，收到：{raw}"))?;
+        let value: i32 = raw.parse().map_err(|_| {
+            crate::trf!(lang, "端口必须是 0-65535 的整数，收到：{}", "Port must be an integer from 0 to 65535, got: {}", raw)
+        })?;
         if !(0..=65535).contains(&value) {
-            return Err(format!("端口超出范围（0-65535）：{value}"));
+            return Err(crate::trf!(lang, "端口超出范围（0-65535）：{}", "Port out of range (0-65535): {}", value));
         }
         Ok(value)
     }
@@ -221,14 +226,16 @@ impl UpstreamForm {
     }
 
     /// 表单 → 配置结构。端口非法直接返回中文错误（不做静默 clamp）。
-    pub fn to_config(&self) -> Result<zen_core::config::UpstreamProxyConfig, String> {
+    pub fn to_config(&self, lang: Lang) -> Result<zen_core::config::UpstreamProxyConfig, String> {
         let port = if self.port.trim().is_empty() {
             0u16
         } else {
             self.port
                 .trim()
                 .parse::<u16>()
-                .map_err(|_| format!("上游代理端口必须是 1-65535 的整数，收到：{}", self.port))?
+                .map_err(|_| {
+                    crate::trf!(lang, "上游代理端口必须是 1-65535 的整数，收到：{}", "Upstream proxy port must be an integer from 1 to 65535, got: {}", self.port)
+                })?
         };
         Ok(zen_core::config::UpstreamProxyConfig {
             enabled: self.enabled,
@@ -299,22 +306,29 @@ const UPSTREAM_RESPONSE_TICK: Duration = Duration::from_millis(200);
 /// - 连上就立刻上报「连接 N ms」，不等应用层响应（旧实现要等满 6 秒才出结果）；
 /// - 之后最多再等 30 秒应用层响应，期间一有响应立刻更新；
 /// - 30 秒内没有任何响应 ⇒ 红字「已连接，但 30 秒内无应用层响应」。
-pub fn probe_upstream_tcp(host: &str, port: u16) -> UpstreamProbeResult {
+pub fn probe_upstream_tcp(host: &str, port: u16, lang: Lang) -> UpstreamProbeResult {
     let mut last = None;
-    probe_upstream_stream(host, port, |r| last = Some(r));
-    last.unwrap_or_else(|| probe_failed(Instant::now(), "探测没有产生结果"))
+    probe_upstream_stream(host, port, lang, |r| last = Some(r));
+    last.unwrap_or_else(|| {
+        probe_failed(
+            lang,
+            Instant::now(),
+            tr(lang, "探测没有产生结果", "Probe produced no result"),
+        )
+    })
 }
 
 /// 分阶段探测，每个阶段都通过 `emit` 立刻回传（界面据此即时刷新）。
 fn probe_upstream_stream(
     host: &str,
     port: u16,
+    lang: Lang,
     mut emit: impl FnMut(UpstreamProbeResult),
 ) -> UpstreamProbeResult {
     let started = Instant::now();
     let host = host.trim();
     if host.is_empty() {
-        let r = probe_failed(started, "主机为空");
+        let r = probe_failed(lang, started, tr(lang, "主机为空", "Host is empty"));
         emit(r.clone());
         return r;
     }
@@ -322,17 +336,25 @@ fn probe_upstream_stream(
     let addrs: Vec<SocketAddr> = match (host, port).to_socket_addrs() {
         Ok(iter) => iter.collect(),
         Err(err) => {
-            let r = probe_failed(started, format!("解析主机失败：{err}"));
+            let r = probe_failed(
+                lang,
+                started,
+                crate::trf!(lang, "解析主机失败：{}", "Failed to resolve host: {}", err),
+            );
             emit(r.clone());
             return r;
         }
     };
     if addrs.is_empty() {
-        let r = probe_failed(started, format!("解析主机失败：{host} 没有可用地址"));
+        let r = probe_failed(
+            lang,
+            started,
+            crate::trf!(lang, "解析主机失败：{} 没有可用地址", "Failed to resolve host: {} has no available address", host),
+        );
         emit(r.clone());
         return r;
     }
-    let mut last_error = String::from("没有可用地址");
+    let mut last_error = tr(lang, "没有可用地址", "No available address").to_string();
     for addr in addrs {
         let left = UPSTREAM_CONNECT_TIMEOUT.saturating_sub(started.elapsed());
         let left = if left.is_zero() { Duration::from_millis(1) } else { left };
@@ -374,7 +396,7 @@ fn probe_upstream_stream(
                         Err(err) => {
                             let r = UpstreamProbeResult {
                                 ok: false,
-                                error: Some(format!("已连接，但等待响应失败：{err}")),
+                                error: Some(crate::trf!(lang, "已连接，但等待响应失败：{}", "Connected, but waiting for a response failed: {}", err)),
                                 connect_ms,
                                 elapsed_ms: started.elapsed().as_millis(),
                                 phase: UpstreamProbePhase::NoResponse,
@@ -386,7 +408,14 @@ fn probe_upstream_stream(
                 }
                 let r = UpstreamProbeResult {
                     ok: false,
-                    error: Some("已连接，但 30 秒内无应用层响应".to_string()),
+                    error: Some(
+                        tr(
+                            lang,
+                            "已连接，但 30 秒内无应用层响应",
+                            "Connected, but no application-layer response within 30 seconds",
+                        )
+                        .to_string(),
+                    ),
                     connect_ms,
                     elapsed_ms: started.elapsed().as_millis(),
                     phase: UpstreamProbePhase::NoResponse,
@@ -402,9 +431,9 @@ fn probe_upstream_stream(
     let r = UpstreamProbeResult {
         ok: false,
         error: Some(if timed_out {
-            format!("测试上游超时：10 秒内未连上（最后错误：{last_error}）")
+            crate::trf!(lang, "测试上游超时：10 秒内未连上（最后错误：{}）", "Upstream test timed out: could not connect within 10 seconds (last error: {})", last_error)
         } else {
-            format!("连接失败：{last_error}")
+            crate::trf!(lang, "连接失败：{}", "Connection failed: {}", last_error)
         }),
         connect_ms: elapsed_ms,
         elapsed_ms,
@@ -415,11 +444,11 @@ fn probe_upstream_stream(
 }
 
 /// 失败结果（统一 `连接失败：<原因>` 前缀，界面原样显示，不静默空白）。
-fn probe_failed(started: Instant, reason: impl std::fmt::Display) -> UpstreamProbeResult {
+fn probe_failed(lang: Lang, started: Instant, reason: impl std::fmt::Display) -> UpstreamProbeResult {
     let elapsed_ms = started.elapsed().as_millis();
     UpstreamProbeResult {
         ok: false,
-        error: Some(format!("连接失败：{reason}")),
+        error: Some(crate::trf!(lang, "连接失败：{}", "Connection failed: {}", reason)),
         connect_ms: elapsed_ms,
         elapsed_ms,
         phase: UpstreamProbePhase::Failed,
@@ -427,28 +456,25 @@ fn probe_failed(started: Instant, reason: impl std::fmt::Display) -> UpstreamPro
 }
 
 /// 结果行文案：连接成功=`… · 连接 <n> ms`；收到响应再加 `· 响应 <m> ms`；失败/超时用原文。
-pub fn upstream_probe_text(host: &str, port: u16, result: &UpstreamProbeResult) -> String {
+pub fn upstream_probe_text(host: &str, port: u16, lang: Lang, result: &UpstreamProbeResult) -> String {
     match result.phase {
-        UpstreamProbePhase::Connected => {
-            format!("测试上游：{host}:{port} · 连接 {} ms", result.elapsed_ms)
-        }
-        UpstreamProbePhase::Responded => format!(
-            "测试上游：{host}:{port} · 连接 {} ms · 响应 {} ms",
-            result.connect_ms, result.elapsed_ms
-        ),
+        UpstreamProbePhase::Connected => crate::trf!(lang, "测试上游：{}:{} · 连接 {} ms", "Test upstream: {}:{} · connected in {} ms", host, port, result.elapsed_ms),
+        UpstreamProbePhase::Responded => crate::trf!(lang, "测试上游：{}:{} · 连接 {} ms · 响应 {} ms", "Test upstream: {}:{} · connected in {} ms · responded in {} ms", host, port, result.connect_ms, result.elapsed_ms),
         UpstreamProbePhase::NoResponse | UpstreamProbePhase::Failed => result
             .error
             .clone()
-            .unwrap_or_else(|| "连接失败：未知错误".to_string()),
+            .unwrap_or_else(|| {
+                tr(lang, "连接失败：未知错误", "Connection failed: unknown error").to_string()
+            }),
     }
 }
 
 /// 起后台线程探测（返回结果通道；界面每帧 try_recv，不 join、不阻塞）。
-fn spawn_upstream_probe(host: String, port: u16) -> mpsc::Receiver<UpstreamProbeResult> {
+fn spawn_upstream_probe(host: String, port: u16, lang: Lang) -> mpsc::Receiver<UpstreamProbeResult> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let host_for_emit = host.clone();
-        probe_upstream_stream(&host, port, move |result| {
+        probe_upstream_stream(&host, port, lang, move |result| {
             // 日志锚点（验收用）：`测试上游 host=<> port=<> phase=? elapsed_ms=<> connect_ms=<> ok=<>`。
             zen_core::zlog_info!(
                 "测试上游 host={} port={} phase={:?} elapsed_ms={} connect_ms={} ok={}",
@@ -466,34 +492,43 @@ fn spawn_upstream_probe(host: String, port: u16) -> mpsc::Receiver<UpstreamProbe
 }
 
 /// 点「测试上游」：校验表单里的主机/端口 → 起后台线程（校验失败不静默，按失败文案显示）。
-fn start_upstream_probe(page: &mut SettingsPage) {
+fn start_upstream_probe(page: &mut SettingsPage, lang: Lang) {
     let host = page.upstream.host.trim().to_string();
     let parsed = if host.is_empty() {
-        Err("主机为空".to_string())
+        Err(tr(lang, "主机为空", "Host is empty").to_string())
     } else {
         match page.upstream.port.trim() {
-            "" => Err("端口为空（0 表示自动分配），无法探测".to_string()),
+            "" => Err(
+                tr(lang, "端口为空（0 表示自动分配），无法探测", "Port is empty (0 = auto-assign); cannot probe")
+                    .to_string(),
+            ),
             raw => match raw.parse::<u16>() {
-                Ok(0) => Err("端口 0 表示自动分配，无法探测".to_string()),
+                Ok(0) => Err(
+                    tr(lang, "端口 0 表示自动分配，无法探测", "Port 0 means auto-assign; cannot probe")
+                        .to_string(),
+                ),
                 Ok(port) => Ok(port),
-                Err(_) => Err(format!("端口必须是 1-65535 的整数，收到：{raw}")),
+                Err(_) => Err(crate::trf!(lang, "端口必须是 1-65535 的整数，收到：{}", "Port must be an integer from 1 to 65535, got: {}", raw)),
             },
         }
     };
     match parsed {
         Ok(port) => {
             page.upstream_probe = UpstreamProbeState::Running { host: host.clone(), port };
-            page.upstream_probe_rx = Some(spawn_upstream_probe(host, port));
+            page.upstream_probe_rx = Some(spawn_upstream_probe(host, port, lang));
         }
         Err(reason) => {
-            page.upstream_probe =
-                UpstreamProbeState::Done { host, port: 0, result: probe_failed(Instant::now(), reason) };
+            page.upstream_probe = UpstreamProbeState::Done {
+                host,
+                port: 0,
+                result: probe_failed(lang, Instant::now(), reason),
+            };
         }
     }
 }
 
 /// 每帧轮询探测结果（Empty 时请求 16ms 后重绘：有结果立刻落进界面，不傻等）。
-fn poll_upstream_probe(ctx: &egui::Context, page: &mut SettingsPage) {
+fn poll_upstream_probe(ctx: &egui::Context, page: &mut SettingsPage, lang: Lang) {
     let Some(rx) = page.upstream_probe_rx.as_ref() else { return };
     // 一次取空队列：连接帧先到、响应帧后到，多帧都要立刻更新界面。
     loop {
@@ -525,7 +560,14 @@ fn poll_upstream_probe(ctx: &egui::Context, page: &mut SettingsPage) {
             port,
             result: UpstreamProbeResult {
                 ok: false,
-                error: Some("连接失败：探测线程异常退出".to_string()),
+                error: Some(
+                    tr(
+                        lang,
+                        "连接失败：探测线程异常退出",
+                        "Connection failed: probe thread exited unexpectedly",
+                    )
+                    .to_string(),
+                ),
                 connect_ms: 0,
                 elapsed_ms: 0,
                 phase: UpstreamProbePhase::Failed,
@@ -553,15 +595,27 @@ pub enum CaStoreState {
 }
 
 /// 证书库实际状态 → 文案（判据是读库结果，不是配置标志）。原版没有这块文字，只放在按钮悬停里。
-pub fn cert_store_state_label(state: &CaStoreState) -> String {
+pub fn cert_store_state_label(state: &CaStoreState, lang: Lang) -> String {
     match state {
-        CaStoreState::Unknown => "尚未查询".to_string(),
-        CaStoreState::Checking => "正在读取证书库…".to_string(),
-        CaStoreState::Installed => "已安装（当前 CA 指纹在库中）".to_string(),
+        CaStoreState::Unknown => tr(lang, "尚未查询", "Not checked yet").to_string(),
+        CaStoreState::Checking => tr(lang, "正在读取证书库…", "Reading certificate store…").to_string(),
+        CaStoreState::Installed => tr(
+            lang,
+            "已安装（当前 CA 指纹在库中）",
+            "Installed (current CA fingerprint is in the store)",
+        )
+        .to_string(),
         CaStoreState::NotInstalled => {
-            "未安装（当前 CA 指纹不在库中；同名旧证书不算）".to_string()
+            tr(
+                lang,
+                "未安装（当前 CA 指纹不在库中；同名旧证书不算）",
+                "Not installed (current CA fingerprint is not in the store; an older certificate with the same name does not count)",
+            )
+            .to_string()
         }
-        CaStoreState::Error(err) => format!("读取失败：{err}"),
+        CaStoreState::Error(err) => {
+            crate::trf!(lang, "读取失败：{}", "Read failed: {}", err)
+        }
     }
 }
 
@@ -599,7 +653,7 @@ impl SettingsPage {
         let proxy = &view.config.proxy;
         // 开机自启的初始状态 = 当前用户注册表里的真实值（只读查询）；读失败不当"关闭"了事，
         // 错误文案留在页面上显示。
-        let (autostart, autostart_error) = autostart_state(read_autostart_state());
+        let (autostart, autostart_error) = autostart_state(read_autostart_state(), view.lang);
         Self {
             port: PortInput::new(proxy.port),
             pac_port: PortInput::new(proxy.pac_port),
@@ -621,8 +675,8 @@ impl SettingsPage {
     }
 
     /// 重新从注册表读取真实状态（自启动切换失败后调用，把界面拉回真实值）。
-    pub fn refresh_autostart(&mut self) {
-        let (autostart, autostart_error) = autostart_state(read_autostart_state());
+    pub fn refresh_autostart(&mut self, lang: Lang) {
+        let (autostart, autostart_error) = autostart_state(read_autostart_state(), lang);
         self.autostart = autostart;
         self.autostart_error = autostart_error;
     }
@@ -634,10 +688,13 @@ fn read_autostart_state() -> Result<bool, String> {
 }
 
 /// 自启动开关的初始状态映射：`Ok` 用真实值；`Err` 关闭但保留可读错误（页面显示，不静默）。
-pub fn autostart_state(real: Result<bool, String>) -> (bool, Option<String>) {
+pub fn autostart_state(real: Result<bool, String>, lang: Lang) -> (bool, Option<String>) {
     match real {
         Ok(enabled) => (enabled, None),
-        Err(err) => (false, Some(format!("读取开机自启状态失败：{err}"))),
+        Err(err) => (
+            false,
+            Some(crate::trf!(lang, "读取开机自启状态失败：{}", "Failed to read autostart state: {}", err)),
+        ),
     }
 }
 
@@ -685,8 +742,8 @@ pub fn app_display_name(path: &str) -> String {
 }
 
 /// 需要重启代理才生效的保存成功提示（四处：代理端口 / PAC 端口 / 忽略的主机 / 上游代理）。
-fn saved_restart_required(detail: impl std::fmt::Display) -> Message {
-    Message::ok(format!("{detail}；重启代理后生效"))
+fn saved_restart_required(lang: Lang, detail: impl std::fmt::Display) -> Message {
+    Message::ok(crate::trf!(lang, "{}；重启代理后生效", "{}; takes effect after the proxy restarts", detail))
 }
 
 /// 「自动下载更新」开关 ↔ 配置枚举的映射。
@@ -1196,22 +1253,29 @@ fn apply_port(
     config: &Arc<zen_core::config::ConfigStore>,
     ops: &mut Vec<Action>,
     pac: bool,
+    lang: Lang,
 ) {
-    let parsed = if pac { page.pac_port.parse() } else { page.port.parse() };
+    let parsed = if pac {
+        page.pac_port.parse(lang)
+    } else {
+        page.port.parse(lang)
+    };
     match parsed {
         Ok(port) => {
             let saved = if pac { config.set_pac_port(port) } else { config.set_port(port) };
             match saved {
                 Ok(()) => {
                     let detail = if pac {
-                        format!("PAC 端口已保存：{port}")
+                        crate::trf!(lang, "PAC 端口已保存：{}", "PAC port saved: {}", port)
                     } else {
-                        format!("代理端口已保存：{port}（0 表示自动分配）")
+                        crate::trf!(lang, "代理端口已保存：{}（0 表示自动分配）", "Proxy port saved: {} (0 = auto-assign)", port)
                     };
-                    page.message = Some(saved_restart_required(detail));
+                    page.message = Some(saved_restart_required(lang, detail));
                     ops.push(Action::Refresh);
                 }
-                Err(e) => page.message = Some(Message::err(format!("保存端口失败：{e}"))),
+                Err(e) => {
+                    page.message = Some(Message::err(crate::trf!(lang, "保存端口失败：{}", "Failed to save port: {}", e)))
+                }
             }
         }
         Err(e) => {
@@ -1231,14 +1295,20 @@ fn apply_ignored_hosts(
     page: &mut SettingsPage,
     config: &Arc<zen_core::config::ConfigStore>,
     ops: &mut Vec<Action>,
+    lang: Lang,
 ) {
     let hosts = parse_hosts(&page.ignored_hosts);
     match config.set_ignored_hosts(hosts.clone()) {
         Ok(()) => {
-            page.message = Some(saved_restart_required(format!("已保存 {} 条忽略主机", hosts.len())));
+            page.message = Some(saved_restart_required(
+                lang,
+                crate::trf!(lang, "已保存 {} 条忽略主机", "Saved {} ignored hosts", hosts.len()),
+            ));
             ops.push(Action::Refresh);
         }
-        Err(e) => page.message = Some(Message::err(format!("保存忽略主机失败：{e}"))),
+        Err(e) => {
+            page.message = Some(Message::err(crate::trf!(lang, "保存忽略主机失败：{}", "Failed to save ignored hosts: {}", e)))
+        }
     }
 }
 
@@ -1246,14 +1316,20 @@ fn apply_upstream(
     page: &mut SettingsPage,
     config: &Arc<zen_core::config::ConfigStore>,
     ops: &mut Vec<Action>,
+    lang: Lang,
 ) {
-    match page.upstream.to_config() {
+    match page.upstream.to_config(lang) {
         Ok(upstream) => match config.set_upstream(upstream) {
             Ok(()) => {
-                page.message = Some(saved_restart_required("上游代理设置已保存"));
+                page.message = Some(saved_restart_required(
+                    lang,
+                    tr(lang, "上游代理设置已保存", "Upstream proxy settings saved"),
+                ));
                 ops.push(Action::Refresh);
             }
-            Err(e) => page.message = Some(Message::err(format!("保存上游代理失败：{e}"))),
+            Err(e) => {
+                page.message = Some(Message::err(crate::trf!(lang, "保存上游代理失败：{}", "Failed to save upstream proxy: {}", e)))
+            }
         },
         Err(e) => page.message = Some(Message::err(e)),
     }
@@ -1264,24 +1340,24 @@ fn apply_routing(
     config: &Arc<zen_core::config::ConfigStore>,
     ops: &mut Vec<Action>,
     routing: RoutingConfig,
+    lang: Lang,
 ) {
     let mode_label = match routing.mode {
-        RoutingMode::Blocklist => ROUTING_BLOCKLIST,
-        RoutingMode::Allowlist => ROUTING_ALLOWLIST,
+        RoutingMode::Blocklist => t(lang, ROUTING_BLOCKLIST, "Proxy all apps except selected"),
+        RoutingMode::Allowlist => t(lang, ROUTING_ALLOWLIST, "Proxy only selected apps"),
+    };
+    let default_label = match routing.mode {
+        RoutingMode::Blocklist => t(lang, "走代理", "proxy"),
+        RoutingMode::Allowlist => t(lang, "直连", "direct"),
     };
     match config.set_routing(routing.clone()) {
         Ok(()) => {
-            page.message = Some(Message::ok(format!(
-                "应用路由已保存：{} 条（{mode_label}）；未列出者默认{}",
-                routing.app_paths.len(),
-                match routing.mode {
-                    RoutingMode::Blocklist => "走代理",
-                    RoutingMode::Allowlist => "直连",
-                }
-            )));
+            page.message = Some(Message::ok(crate::trf!(lang, "应用路由已保存：{} 条（{}）；未列出者默认{}", "App routing saved: {} entries ({}); unlisted apps default to {}", routing.app_paths.len(), mode_label, default_label)));
             ops.push(Action::Refresh);
         }
-        Err(e) => page.message = Some(Message::err(format!("保存应用路由失败：{e}"))),
+        Err(e) => {
+            page.message = Some(Message::err(crate::trf!(lang, "保存应用路由失败：{}", "Failed to save app routing: {}", e)))
+        }
     }
 }
 
@@ -1290,6 +1366,7 @@ fn apply_routing_text(
     page: &mut SettingsPage,
     config: &Arc<zen_core::config::ConfigStore>,
     ops: &mut Vec<Action>,
+    lang: Lang,
 ) {
     // 没改就不写盘：避免每帧/每次失焦都触发一次配置文件重写。
     if page.routing_text == page.routing_saved_text {
@@ -1306,25 +1383,27 @@ fn apply_routing_text(
             app_paths: lines,
             apps: rules,
         },
+        lang,
     );
     page.routing_saved_text = page.routing_text.clone();
 }
 
 /// 导出日志（照抄原版 `exportLogsButton`：**打开日志目录**，不是复制/打包）。
-fn export_log(page: &mut SettingsPage) {
+fn export_log(page: &mut SettingsPage, lang: Lang) {
     // 2026-12-11 对齐原版: 06-settings-advanced.png（两个次按钮）+ zh-CN.json:63 tooltip「打开日志目录」
     match zen_core::log::log_path().and_then(|path| path.parent().map(|dir| dir.to_path_buf())) {
         Some(dir) => {
             // 打不开资源管理器不拦用户：失败只提示，不 panic、不阻断其它操作。
             if let Err(err) = std::process::Command::new("explorer").arg(&dir).spawn() {
-                page.debug_message = Some(Message::err(format!(
-                    "打开日志目录失败（{}）：{err}",
-                    dir.display()
-                )));
+                page.debug_message = Some(Message::err(crate::trf!(lang, "打开日志目录失败（{}）：{}", "Failed to open the log directory ({}): {}", dir.display(), err)));
             }
         }
         None => {
-            page.debug_message = Some(Message::err("日志尚未初始化，目录不可用"));
+            page.debug_message = Some(Message::err(tr(
+                lang,
+                "日志尚未初始化，目录不可用",
+                "Logging is not initialized yet; the directory is unavailable",
+            )));
         }
     }
 }
@@ -1334,16 +1413,17 @@ fn export_debug(
     page: &mut SettingsPage,
     config: &Arc<zen_core::config::ConfigStore>,
     ctx: &egui::Context,
+    lang: Lang,
 ) {
     match config.export_debug_data() {
         Ok(text) => {
             let chars = text.chars().count();
             ctx.copy_text(text);
-            page.debug_message = Some(Message::ok(format!(
-                "调试数据已复制到剪贴板（{chars} 字符）"
-            )));
+            page.debug_message = Some(Message::ok(crate::trf!(lang, "调试数据已复制到剪贴板（{} 字符）", "Debug data copied to the clipboard ({} characters)", chars)));
         }
-        Err(e) => page.debug_message = Some(Message::err(format!("生成调试数据失败：{e}"))),
+        Err(e) => {
+            page.debug_message = Some(Message::err(crate::trf!(lang, "生成调试数据失败：{}", "Failed to generate debug data: {}", e)))
+        }
     }
 }
 
@@ -1360,7 +1440,7 @@ pub fn show(
     let running = view.running();
 
     // 「测试上游」后台探测结果回填（try_recv；探测中每 60ms 请求一次重绘）。
-    poll_upstream_probe(ui.ctx(), page);
+    poll_upstream_probe(ui.ctx(), page, lang);
 
     // 页内消息：原版是 toast；egui 版固定在滚动区上方一行，始终可见（不随滚动跑掉）。
     if let Some(msg) = page.message.as_ref().or(page.debug_message.as_ref()) {
@@ -1452,16 +1532,14 @@ pub fn show(
                                 match config.set_update_policy(target) {
                                     Ok(()) => {
                                         page.message = Some(Message::ok(if on {
-                                            "已启用自动检查更新"
+                                            t(lang, "已启用自动检查更新", "Auto update checks enabled")
                                         } else {
-                                            "已关闭自动检查更新"
+                                            t(lang, "已关闭自动检查更新", "Auto update checks disabled")
                                         }));
                                         ops.push(Action::Refresh);
                                     }
                                     Err(e) => {
-                                        page.message = Some(Message::err(format!(
-                                            "保存更新策略失败：{e}"
-                                        )))
+                                        page.message = Some(Message::err(crate::trf!(lang, "保存更新策略失败：{}", "Failed to save update policy: {}", e)))
                                     }
                                 }
                             }
@@ -1469,7 +1547,8 @@ pub fn show(
                             let cached = backend.update_status();
                             let check = page.update_result.as_ref().or(cached.as_ref());
                             if let Some(check) = check {
-                                let _ = switch_resp.on_hover_text(check.status_text());
+                                let _ = switch_resp
+                                    .on_hover_text(crate::ui::update_status_text(lang, check));
                             }
                             ui.add_space(6.0);
                             helper(
@@ -1509,14 +1588,14 @@ pub fn show(
                                 .on_hover_text(t(lang, "打开日志目录", "Open log directory"))
                                 .clicked()
                             {
-                                export_log(page);
+                                export_log(page, lang);
                             }
                             if ui
                                 .button(t(lang, "导出调试数据", "Export debug data"))
                                 .on_hover_text(t(lang, "将调试信息复制到剪贴板", "Copy debug info to clipboard"))
                                 .clicked()
                             {
-                                export_debug(page, &config, ui.ctx());
+                                export_debug(page, &config, ui.ctx(), lang);
                             }
                         });
                     });
@@ -1567,7 +1646,7 @@ pub fn show(
                             );
                         });
                         if probe_clicked {
-                            start_upstream_probe(page);
+                            start_upstream_probe(page, lang);
                         }
                         // 「测试上游」结果行（按钮下方）：成功绿、失败红且不空白；没点过不占位。
                         match &page.upstream_probe {
@@ -1575,9 +1654,7 @@ pub fn show(
                             UpstreamProbeState::Running { host, port } => {
                                 let pal = palette_of(ui);
                                 ui.label(
-                                    egui::RichText::new(format!(
-                                        "测试上游：{host}:{port} · 正在探测（最多 6 秒）…"
-                                    ))
+                                    egui::RichText::new(crate::trf!(lang, "测试上游：{}:{} · 正在探测（最多 6 秒）…", "Test upstream: {}:{} · probing (up to 6 seconds)…", host, port))
                                     .color(pal.muted)
                                     .size(12.0),
                                 );
@@ -1586,7 +1663,7 @@ pub fn show(
                                 let pal = palette_of(ui);
                                 let color = if result.ok { pal.success } else { pal.danger };
                                 ui.label(
-                                    egui::RichText::new(upstream_probe_text(host, *port, result))
+                                    egui::RichText::new(upstream_probe_text(host, *port, lang, result))
                                         .color(color)
                                         .size(12.0),
                                 );
@@ -1676,7 +1753,7 @@ pub fn show(
                         helper(ui, t(lang, UPSTREAM_DESC, "Forward all outbound traffic through an upstream proxy. HTTP, HTTPS and SOCKS5 are supported."));
                         helper(ui, t(lang, UPSTREAM_HELPER, "Changes take effect after the proxy restarts."));
                         if upstream_dirty && !running {
-                            apply_upstream(page, &config, ops);
+                            apply_upstream(page, &config, ops, lang);
                         }
 
                         ui.add_space(role::FORM_GROUP_GAP);
@@ -1702,7 +1779,7 @@ pub fn show(
                         helper(ui, t(lang, PORT_DESC, "Port the proxy server listens on (0 = random)."));
                         helper(ui, t(lang, PORT_HELPER, "Using a port below 1024 may require administrator privileges."));
                         if port_save {
-                            apply_port(page, &config, ops, false);
+                            apply_port(page, &config, ops, false, lang);
                         }
 
                         ui.add_space(role::FORM_GROUP_GAP);
@@ -1727,7 +1804,7 @@ pub fn show(
                         helper(ui, t(lang, PAC_DESC, "Port the PAC (proxy auto-config) server listens on (0 = random)."));
                         helper(ui, t(lang, PAC_HELPER, "Using a port below 1024 may require administrator privileges."));
                         if pac_save {
-                            apply_port(page, &config, ops, true);
+                            apply_port(page, &config, ops, true, lang);
                         }
 
                         ui.add_space(role::FORM_GROUP_GAP);
@@ -1748,7 +1825,7 @@ pub fn show(
                         helper(ui, t(lang, IGNORED_DESC, "Hosts that should not be proxied. Use for certificate-pinned or proxy-incompatible services."));
                         helper(ui, t(lang, IGNORED_HELPER, "One hostname per line."));
                         if hosts_ui.inner.lost_focus() && !running {
-                            apply_ignored_hosts(page, &config, ops);
+                            apply_ignored_hosts(page, &config, ops, lang);
                         }
 
                         ui.add_space(role::FORM_GROUP_GAP);
@@ -1782,7 +1859,12 @@ pub fn show(
                         page.routing_mode = mode;
                         ui.add_space(6.0);
                         let routing_ui = ui.add_enabled_ui(!running, |ui| {
-                            multiline_input(ui, &mut page.routing_text, 8, ROUTING_HINT)
+                            multiline_input(
+                                ui,
+                                &mut page.routing_text,
+                                8,
+                                t(lang, ROUTING_HINT, ROUTING_HINT_EN),
+                            )
                         });
                         if running {
                             let _ = routing_ui
@@ -1803,7 +1885,7 @@ pub fn show(
                                 .map(|at| at.elapsed() >= std::time::Duration::from_millis(400))
                                 .unwrap_or(false);
                             if routing_ui.inner.lost_focus() || due {
-                                apply_routing_text(page, &config, ops);
+                                apply_routing_text(page, &config, ops, lang);
                                 page.routing_dirty_at = None;
                             } else if page.routing_dirty_at.is_some() {
                                 ui.ctx()
@@ -1824,7 +1906,7 @@ pub fn show(
                                 .on_hover_text(format!(
                                     "{}：{}",
                                     t(lang, "证书库状态", "Certificate store"),
-                                    cert_store_state_label(&page.ca_store)
+                                    cert_store_state_label(&page.ca_store, lang)
                                 ))
                                 .clicked()
                             {
@@ -1841,7 +1923,7 @@ pub fn show(
                                 uninstall.on_hover_text(format!(
                                     "{}：{}",
                                     t(lang, "证书库状态", "Certificate store"),
-                                    cert_store_state_label(&page.ca_store)
+                                    cert_store_state_label(&page.ca_store, lang)
                                 ))
                             };
                             if uninstall.clicked() {
@@ -1941,9 +2023,11 @@ pub fn show(
                                     let (msg, imported) =
                                         match zen_core::paths::go_config_file_path() {
                                             None => (
-                                                Message::err(
+                                                Message::err(t(
+                                                    lang,
                                                     "当前平台没有 Go 版配置目录（仅 Windows 支持）",
-                                                ),
+                                                    "This platform has no Go config directory (Windows only)",
+                                                )),
                                                 false,
                                             ),
                                             Some(path) => match config.import_go_config(&path) {
@@ -1952,27 +2036,16 @@ pub fn show(
                                                         .backup
                                                         .as_ref()
                                                         .map(|b| {
-                                                            format!(
-                                                                "，原配置已备份到 {}",
-                                                                b.display()
-                                                            )
+                                                            crate::trf!(lang, "，原配置已备份到 {}", "; previous config backed up to {}", b.display())
                                                         })
                                                         .unwrap_or_default();
                                                     (
-                                                        Message::ok(format!(
-                                                            "已从 Go 版导入配置：{} 条过滤列表（启用 {}）、{} 条规则{}",
-                                                            report.filter_lists,
-                                                            report.enabled_filter_lists,
-                                                            report.rules,
-                                                            backup
-                                                        )),
+                                                        Message::ok(crate::trf!(lang, "已从 Go 版导入配置：{} 条过滤列表（启用 {}）、{} 条规则{}", "Imported config from Go version: {} filter lists ({} enabled), {} rules{}", report.filter_lists, report.enabled_filter_lists, report.rules, backup)),
                                                         true,
                                                     )
                                                 }
                                                 Err(e) => (
-                                                    Message::err(format!(
-                                                        "从 Go 版导入配置失败：{e}"
-                                                    )),
+                                                    Message::err(crate::trf!(lang, "从 Go 版导入配置失败：{}", "Failed to import config from Go version: {}", e)),
                                                     false,
                                                 ),
                                             },
@@ -2020,15 +2093,16 @@ pub fn show(
                         };
                         job.append(
                             &format!(
-                                "{} v{}（",
+                                "{} v{}{}",
                                 t(lang, "版本", "Version"),
-                                zen_core::constants::VERSION
+                                zen_core::constants::VERSION,
+                                t(lang, "（", " (")
                             ),
                             0.0,
                             muted.clone(),
                         );
                         job.append(t(lang, CHANGELOG_LABEL, "changelog"), 0.0, link);
-                        job.append("）", 0.0, muted);
+                        job.append(t(lang, "）", ")"), 0.0, muted);
                         let changelog = ui
                             .add(egui::Label::new(job).sense(egui::Sense::click()))
                             .on_hover_text(crate::open_url::CHANGELOG_URL);
@@ -2060,12 +2134,12 @@ mod tests {
 
     #[test]
     fn port_input_validation() {
-        assert_eq!(PortInput::new(0).parse().unwrap(), 0);
-        assert_eq!(PortInput::new(8080).parse().unwrap(), 8080);
-        assert_eq!(PortInput { text: " 65535 ".into() }.parse().unwrap(), 65535);
+        assert_eq!(PortInput::new(0).parse(Lang::ZhCn).unwrap(), 0);
+        assert_eq!(PortInput::new(8080).parse(Lang::ZhCn).unwrap(), 8080);
+        assert_eq!(PortInput { text: " 65535 ".into() }.parse(Lang::ZhCn).unwrap(), 65535);
 
         for bad in ["", "  ", "-1", "65536", "abc", "80.5", "1e3"] {
-            assert!(PortInput { text: bad.into() }.parse().is_err(), "应拒绝 {bad:?}");
+            assert!(PortInput { text: bad.into() }.parse(Lang::ZhCn).is_err(), "应拒绝 {bad:?}");
         }
     }
 
@@ -2091,7 +2165,7 @@ mod tests {
             format!("已保存 {} 条忽略主机", 3),
             "上游代理设置已保存".to_string(),
         ] {
-            let msg = saved_restart_required(&detail);
+            let msg = saved_restart_required(Lang::ZhCn, &detail);
             assert!(msg.ok, "{detail}");
             assert!(msg.text.contains(&detail), "{}", msg.text);
             assert!(msg.text.contains("已保存"), "{}", msg.text);
@@ -2112,7 +2186,7 @@ mod tests {
         };
         let form = UpstreamForm::from_config(&up);
         assert_eq!(form.port, "1080");
-        assert_eq!(form.to_config().unwrap(), up);
+        assert_eq!(form.to_config(Lang::ZhCn).unwrap(), up);
 
         // 端口为空 → 0（关闭状态允许保留空地址）
         let disabled = zen_core::config::UpstreamProxyConfig {
@@ -2127,7 +2201,7 @@ mod tests {
         let form = UpstreamForm::from_config(&disabled);
         assert_eq!(form.port, "");
         assert_eq!(form.kind, zen_core::config::UpstreamProxyType::Http);
-        let up = form.to_config().expect("disabled form is valid");
+        let up = form.to_config(Lang::ZhCn).expect("disabled form is valid");
         assert!(!up.enabled);
         assert_eq!(up.port, 0);
     }
@@ -2149,7 +2223,7 @@ mod tests {
         };
         let mut form = UpstreamForm::from_config(&up);
         form.host = "10.0.0.2".into();
-        let saved = form.to_config().expect("合法端口");
+        let saved = form.to_config(Lang::ZhCn).expect("合法端口");
         assert_eq!(saved.host, "10.0.0.2");
         assert_eq!(saved.tls, up.tls, "保存后 upstream.tls.* 必须原样保留");
         assert_eq!(saved.tls.ca_file, "C:/certs/upstream-ca.pem");
@@ -2167,7 +2241,7 @@ mod tests {
             password: String::new(),
             tls: Default::default(),
         };
-        let err = form.to_config().expect_err("70000 不是合法 u16 端口");
+        let err = form.to_config(Lang::ZhCn).expect_err("70000 不是合法 u16 端口");
         assert!(err.contains("上游代理端口"), "{err}");
 
         // 端口合法但主机为空 → 交给 ConfigStore::set_upstream 校验（禁止静默接受）
@@ -2180,7 +2254,7 @@ mod tests {
             password: String::new(),
             tls: Default::default(),
         };
-        let up = form.to_config().expect("结构转换本身不校验业务规则");
+        let up = form.to_config(Lang::ZhCn).expect("结构转换本身不校验业务规则");
         assert!(up.validate().is_err(), "启用状态下空主机必须校验失败");
     }
 
@@ -2233,14 +2307,14 @@ mod tests {
     #[test]
     fn autostart_state_follows_registry_value() {
         // 开关初始值必须跟随注册表真实状态，不能再硬编码 false。
-        assert_eq!(autostart_state(Ok(true)), (true, None));
-        assert_eq!(autostart_state(Ok(false)), (false, None));
+        assert_eq!(autostart_state(Ok(true), Lang::ZhCn), (true, None));
+        assert_eq!(autostart_state(Ok(false), Lang::ZhCn), (false, None));
     }
 
     #[test]
     fn autostart_state_surfaces_read_errors() {
         // 读失败：开关按关闭显示，但错误文案必须可读（页面会渲染它），不许静默。
-        let (enabled, error) = autostart_state(Err("拒绝访问".to_string()));
+        let (enabled, error) = autostart_state(Err("拒绝访问".to_string()), Lang::ZhCn);
         assert!(!enabled, "读失败时开关按关闭显示");
         let text = error.unwrap_or_default();
         assert!(text.contains("读取开机自启状态失败"), "错误文案必须可读：{text}");
@@ -2250,11 +2324,11 @@ mod tests {
     #[test]
     fn ca_store_state_label_is_driven_by_store_result() {
         // 界面文案必须来自读库结果；Unknown/Checking 不得当成"未安装"。
-        assert!(cert_store_state_label(&CaStoreState::Installed).contains("已安装"));
-        assert!(cert_store_state_label(&CaStoreState::NotInstalled).contains("未安装"));
-        assert!(cert_store_state_label(&CaStoreState::Unknown).contains("尚未查询"));
-        assert!(cert_store_state_label(&CaStoreState::Checking).contains("正在读取"));
-        let err = cert_store_state_label(&CaStoreState::Error("拒绝访问".to_string()));
+        assert!(cert_store_state_label(&CaStoreState::Installed, Lang::ZhCn).contains("已安装"));
+        assert!(cert_store_state_label(&CaStoreState::NotInstalled, Lang::ZhCn).contains("未安装"));
+        assert!(cert_store_state_label(&CaStoreState::Unknown, Lang::ZhCn).contains("尚未查询"));
+        assert!(cert_store_state_label(&CaStoreState::Checking, Lang::ZhCn).contains("正在读取"));
+        let err = cert_store_state_label(&CaStoreState::Error("拒绝访问".to_string()), Lang::ZhCn);
         assert!(err.contains("读取失败"), "{err}");
         assert!(err.contains("拒绝访问"), "错误原文不能丢：{err}");
     }
@@ -2537,14 +2611,14 @@ mod tests {
             std::thread::sleep(Duration::from_millis(150));
             let _ = sock.shutdown(std::net::Shutdown::Both);
         });
-        let result = probe_upstream_tcp("127.0.0.1", port);
+        let result = probe_upstream_tcp("127.0.0.1", port, Lang::ZhCn);
         peer.join().unwrap();
         assert!(result.ok, "应连上：{result:?}");
         assert!(result.elapsed_ms >= 140, "总耗时未反映对端 150ms 后关闭：{result:?}");
         assert!(result.elapsed_ms < 3000, "不应等到 30 秒窗口耗尽：{result:?}");
         assert_eq!(result.phase, UpstreamProbePhase::Responded, "应判定为已响应：{result:?}");
         assert_eq!(
-            upstream_probe_text("127.0.0.1", port, &result),
+            upstream_probe_text("127.0.0.1", port, Lang::ZhCn, &result),
             format!(
                 "测试上游：127.0.0.1:{port} · 连接 {} ms · 响应 {} ms",
                 result.connect_ms, result.elapsed_ms
@@ -2559,9 +2633,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener); // 释放端口：connect 应被拒绝
-        let result = probe_upstream_tcp("127.0.0.1", port);
+        let result = probe_upstream_tcp("127.0.0.1", port, Lang::ZhCn);
         assert!(!result.ok, "拒绝连接不应判定成功：{result:?}");
-        let text = upstream_probe_text("127.0.0.1", port, &result);
+        let text = upstream_probe_text("127.0.0.1", port, Lang::ZhCn, &result);
         assert!(text.starts_with("连接失败："), "失败文案前缀不对：{text}");
         assert!(
             text.chars().count() > "连接失败：".chars().count(),
@@ -2569,8 +2643,8 @@ mod tests {
         );
 
         // 空主机：直接失败（不发 DNS 查询）。
-        let empty = probe_upstream_tcp("   ", 8080);
+        let empty = probe_upstream_tcp("   ", 8080, Lang::ZhCn);
         assert!(!empty.ok);
-        assert!(upstream_probe_text("", 0, &empty).starts_with("连接失败："));
+        assert!(upstream_probe_text("", 0, Lang::ZhCn, &empty).starts_with("连接失败："));
     }
 }
