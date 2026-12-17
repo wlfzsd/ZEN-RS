@@ -31,6 +31,13 @@ impl ExceptionRule {
     /// 语义与 [`Self::parse`] 完全相同；列表名驻留由调用方每批算一次
     /// （见 `NetworkRules::parse_rules_batch`）。
     pub fn parse_with_filter_set(raw: &str, filter: u32) -> Result<Self, RuleError> {
+        // R1（S4 复验 2026-12-17）：必须在 `strip_prefix("@@")` **之前**按完整 raw 判长。
+        // `Rule::build` 的长度门只看去掉 `@@` 的内层；若内层在 `OWNED_LEN_MAX` 附近，
+        // 补回 `@@` 后完整原文可达 2^31/2^31+1，Owned 编码 `len << 32` 会置 ARENA_FLAG，
+        // 导致 Arena 误判与 UB。这里按含 `@@` 的完整长度提前返回解析错误。
+        if let Err(message) = crate::rule::check_owned_len(raw.len()) {
+            return Err(RuleError::new(raw, message));
+        }
         let inner = raw.strip_prefix("@@").unwrap_or(raw);
         let mut rule = Rule::parse_with_filter_set(inner, filter)?;
         // Go 侧 ExceptionRule 也保留完整原文（便于日志与 badfilter 归一化）。

@@ -162,7 +162,25 @@ const ARENA_POS_MASK: usize = 0xFFFF_FFFF;
 const ARENA_LEN_MASK: usize = 0xFFFF;
 const ARENA_PATTERN_END_MASK: usize = 0x7FFF;
 const OWNED_PATTERN_END_MASK: usize = 0xFFFF_FFFF;
-const OWNED_LEN_MAX: usize = (1 << 31) - 1;
+pub(crate) const OWNED_LEN_MAX: usize = (1 << 31) - 1;
+
+/// 校验完整规则原文长度能否由 32B `Rule` 的 Owned 形态无损表示。
+///
+/// 超过 `OWNED_LEN_MAX` 时 `len << 32` 会占最高位（`ARENA_FLAG`），`RawText::is_arena()`
+/// 会把它误判成 Arena 指针并在 `Drop`/`as_str` 里解引用 → UB。因此所有可能把**完整原文**
+/// 写进 `RawText` 的入口（`Rule::build`、`ExceptionRule::parse_with_filter_set`，
+/// 以及 `promote_to_exception` 的兜底断言）都必须先过这道长度门；例外规则必须先按
+/// 含 `@@` 的完整 `raw.len()` 判，不能只看去掉前缀后的内层长度。
+pub(crate) fn check_owned_len(len: usize) -> Result<(), String> {
+    if len > OWNED_LEN_MAX {
+        Err(format!(
+            "规则原文过长：{} 字节，超过 32B Rule 布局上限 {} 字节",
+            len, OWNED_LEN_MAX
+        ))
+    } else {
+        Ok(())
+    }
+}
 
 // SAFETY: `RawText` 语义上持有 `Box<[u8]>`（Send+Sync）或 `Arc<TextArena>` 的一个强引用
 // （`TextArena` 内部只有原子与不可变数据，见 text_arena.rs 类型不变量），原文只读；
@@ -181,7 +199,14 @@ impl RawText {
     fn owned_with_pattern_end(text: &str, pattern_end: u32) -> Self {
         let bytes: Box<[u8]> = text.as_bytes().to_vec().into_boxed_slice();
         let len = bytes.len();
-        debug_assert!(len <= OWNED_LEN_MAX, "自有原文长度不能占用最高位与 ARENA_FLAG");
+        // 安全不变量：`len` 最高位必须为 0，否则 `second` 的 bit63 会被置成 ARENA_FLAG，
+        // `is_arena()` 误判后把 `Box<[u8]>` 当 `Arc<TextArena>` 解引用（UB）。这里用
+        // 硬 assert 而不是 debug_assert：任何漏掉入口长度检查的新调用方都必须在这里
+        // 以 panic 暴露，而不能在 release 里静默退化成 UB。
+        assert!(
+            len <= OWNED_LEN_MAX,
+            "自有原文长度 {len} 超过 32B Rule 布局上限 {OWNED_LEN_MAX}（会置 ARENA_FLAG 导致 UB）"
+        );
         debug_assert!(
             pattern_end as usize <= len,
             "pattern_end 不能超过原文长度：pattern_end={pattern_end} len={len}"
@@ -526,15 +551,8 @@ impl Rule {
     ) -> Result<Self, RuleError> {
         // 32B 布局的 Owned 形态用 31 bit 存 len（见 `RawText::second` 编码）；超过上限时
         // 无法无损表示，返回解析错误而不是截断长度（截断会让 Drop/切片越界）。
-        if raw.len() > OWNED_LEN_MAX {
-            return Err(RuleError::new(
-                raw,
-                format!(
-                    "规则原文过长：{} 字节，超过 32B Rule 布局上限 {} 字节",
-                    raw.len(),
-                    OWNED_LEN_MAX
-                ),
-            ));
+        if let Err(message) = check_owned_len(raw.len()) {
+            return Err(RuleError::new(raw, message));
         }
         // 断言"pattern 是 raw 的前缀"——整套零拷贝布局依赖这一点，破坏了要立刻炸。
         debug_assert!(
@@ -1082,6 +1100,13 @@ impl Rule {
     /// 2026-12-09 内存优化：`pattern` 不再单独存，改为 `raw` 的切片。例外规则先在
     /// `Rule::parse(inner)` 里按无 `@@` 的文本解析，这里再把完整原文放回去、偏移 +2。
     pub(crate) fn promote_to_exception(&mut self, full_raw: &str) {
+        // 入口已在 `ExceptionRule::parse_with_filter_set` 按含 `@@` 的完整 raw 长度拒绝；
+        // 这里再硬断言一次：直接调用方若绕过入口，也不能让超长 Owned len 置 ARENA_FLAG（UB）。
+        assert!(
+            check_owned_len(full_raw.len()).is_ok(),
+            "promote_to_exception 收到超长完整原文：{} 字节（必须在 ExceptionRule 入口先拒绝）",
+            full_raw.len()
+        );
         let prefix_len = if full_raw.starts_with("@@") { 2 } else { 0 };
         debug_assert!(
             full_raw[prefix_len..].starts_with(self.pattern()),
@@ -2252,6 +2277,32 @@ mod raw_text_tests {
             }
         }
         assert!(saw_spill, "4 轮共 200 个来源集合后必须至少出现一次 filter id >= 126 的 spill");
+    }
+
+    /// R1（S4 复验 2026-12-17 发现）：`@@` 例外规则先在 `ExceptionRule` 里去掉 `@@`
+    /// 再调 `Rule::build`，长度门只看内层；补回 `@@` 后完整原文可比内层多 2 字节，
+    /// 若内层恰在 `OWNED_LEN_MAX` 附近，`full_raw.len()` 会是 `2^31` 或 `2^31+1`，
+    /// 使 `len << 32` 置 bit63（ARENA_FLAG）→ `is_arena()` 误判 → UB。
+    /// 这里验证长度门的边界算术与 `@@` 场景的溢出位；完整 2 GiB 字符串不实际分配。
+    #[test]
+    fn owned_len_guard_covers_exception_full_raw_overflow() {
+        assert_eq!(OWNED_LEN_MAX, (1usize << 31) - 1);
+        assert!(check_owned_len(0).is_ok());
+        assert!(check_owned_len(OWNED_LEN_MAX - 2).is_ok());
+        assert!(check_owned_len(OWNED_LEN_MAX).is_ok());
+        let over_one = check_owned_len(OWNED_LEN_MAX + 1).expect_err("2^31 必须被长度门拒绝");
+        assert!(over_one.contains("超过 32B Rule 布局上限"), "错误文案：{over_one}");
+        let over_two = check_owned_len(OWNED_LEN_MAX + 2).expect_err("2^31+1 必须被长度门拒绝");
+        assert!(over_two.contains(&format!("{} 字节", OWNED_LEN_MAX + 2)));
+        // 若绕过长度门：内层取 OWNED_LEN_MAX-1 时，补回 `@@` 后完整原文 = OWNED_LEN_MAX+1；
+        // 它的 Owned 编码 len<<32 恰会置 bit63 → is_arena() 为真。这证明入口必须按完整 raw
+        // （含 `@@`）判长，而不是只判内层。
+        let inner_at_limit = OWNED_LEN_MAX - 1;
+        let full_after_promote = inner_at_limit + 2;
+        assert!(check_owned_len(inner_at_limit).is_ok());
+        assert!(check_owned_len(full_after_promote).is_err());
+        assert_ne!((full_after_promote << 32) & ARENA_FLAG, 0);
+        assert_eq!((OWNED_LEN_MAX << 32) & ARENA_FLAG, 0);
     }
 }
 
