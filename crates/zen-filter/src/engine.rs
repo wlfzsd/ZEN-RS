@@ -1219,6 +1219,10 @@ pub async fn list_sources_changed(
 /// 只在进程内比较用（哈希算法不保证跨 Rust 版本稳定，也不落盘），语义是
 /// "两个指纹相等 ⇒ 两次读到的正文逐字节相同"（64 位哈希碰撞概率可忽略，且这里
 /// 只是 fail-safe 判据：判"不同"就多重重建一次，判"相同"也还有长度兜底）。
+///
+/// 正文读不出（缺失等）时记 `len == u64::MAX, hash == 0` 的缺失标记（url 保留）：
+/// 两次快照同 URL 都是标记 ⇒ "仍读不出"这一状态相同；标记不可能等于真实文件长度/哈希，
+/// 缓存恢复后必与标记不等 ⇒ 调用方按输入已变重建。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListCacheDigest {
     pub url: String,
@@ -1234,7 +1238,8 @@ pub struct ListCacheDigest {
 /// 此时必须重建。只比较"本次下载 vs 刷新前缓存"是不够的——那样比的是缓存自己，
 /// 漏掉"缓存领先于引擎"的情况（2026-12-10 实测：预检因此误判"未变化"并跳过重建）。
 ///
-/// 任一根/子列表正文缺失或读不出来 → `Err`：调用方必须按"无法证明未变 ⇒ 重建"处理。
+/// 某节点正文缺失/读不出来 → 该节点记 `u64::MAX/0` 缺失标记并继续遍历；
+/// 只有空 URL 或 include 过深（会被装载路径跳过、无法纳入指纹）仍返回 `Err`。
 pub fn list_cache_digests(store: &ListStore, url: &str) -> zen_core::Result<Vec<ListCacheDigest>> {
     if url.is_empty() {
         return Err(zen_core::ZenError::new(
@@ -1264,13 +1269,19 @@ pub fn list_cache_digests(store: &ListStore, url: &str) -> zen_core::Result<Vec<
         }
 
         let path = store.content_path(&current);
-        let bytes = std::fs::read(&path).map_err(|e| {
-            zen_core::ZenError::with_source(
-                zen_core::ErrorKind::Fetch,
-                format!("读过滤列表缓存正文失败（{}）", path.display()),
-                e,
-            )
-        })?;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                // 缺缓存是 CacheOnly 的合法降级：记缺失标记而非把整份指纹变成 None；
+                // 同 URL 仍缺时快照可相等，文件出现后 len/hash 变真实值会触发重建。
+                digests.push(ListCacheDigest {
+                    url: current.clone(),
+                    len: u64::MAX,
+                    hash: 0,
+                });
+                continue;
+            }
+        };
         let hash = {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();

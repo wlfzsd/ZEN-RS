@@ -774,27 +774,42 @@ impl App {
         }
         // 竞态修复（docs/RELOAD_RACE_FIX.md）：建引擎前分配装载序号。
         let sequence = self.engine_gate.next_build();
-        let outcome = build_engine_impl(
-            &self.config,
-            &self.stats,
-            FetchMode::CacheOnly,
-            &self.filter_cache_dir,
-            None,
-            None,
-        )
-        .await?;
-        let snapshot = outcome.snapshot.clone();
-        let inputs = outcome.inputs;
-        let port = self
-            .start_with_engine(
-                outcome
-                    .engine
-                    .expect("CacheOnly 构建必定产出引擎（不经过联网预检跳过分支）"),
-                sequence,
+        // 2026-12-18 启停内存：stop() 不清 filter 槽，槽中引擎还在；若配置与磁盘缓存正文
+        // 自上次建/装引擎起都没变，重新 build 只会逐字节复现同一棵树，却让过程峰值≈2 棵树
+        // 并把 Windows 堆提交推高。复用与 reload_rules 同一指纹判据（reload_can_skip）：
+        // 基线 None/指纹读不出/任一项变了 ⇒ 仍走下面的全量重建（fail-safe）。
+        let reuse_existing = reload_can_skip(
+            self.engine_inputs_baseline().as_ref(),
+            &self.engine_inputs_now(),
+        );
+        let (built_engine, snapshot, inputs) = if reuse_existing {
+            zlog_info!(
+                "启动：配置与磁盘缓存自上次建引擎起均未变化，跳过重建（沿用当前引擎，规则 {} 条）",
+                self.stats.rule_count.load(Ordering::Relaxed)
+            );
+            (None, None, None)
+        } else {
+            let outcome = build_engine_impl(
+                &self.config,
+                &self.stats,
+                FetchMode::CacheOnly,
+                &self.filter_cache_dir,
+                None,
+                None,
             )
             .await?;
-        self.set_engine_list_snapshot(snapshot);
-        self.set_engine_inputs(inputs);
+            let snapshot = outcome.snapshot.clone();
+            let inputs = outcome.inputs;
+            let engine = outcome
+                .engine
+                .expect("CacheOnly 构建必定产出引擎（不经过联网预检跳过分支）");
+            (Some(engine), snapshot, Some(inputs))
+        };
+        let port = self.start_with_engine(built_engine, sequence).await?;
+        if let Some(inputs) = inputs {
+            self.set_engine_list_snapshot(snapshot);
+            self.set_engine_inputs(inputs);
+        }
         // 让“已用缓存、不等待核对、到期才后台更新”在日志里可见（用户令 m01156）：
         // 到期条数只读各列表的小 meta，不碰正文、不发请求。
         let due = {
@@ -803,7 +818,12 @@ impl App {
                 .len()
         };
         zlog_info!(
-            "启动：使用本地缓存建引擎（规则 {} 条，用时 {} ms）；后台核对队列 {} 条，静默更新、不等待",
+            "启动：{}（规则 {} 条，用时 {} ms）；后台核对队列 {} 条，静默更新、不等待",
+            if reuse_existing {
+                "配置与磁盘缓存自上次建引擎起均未变化，跳过重建（沿用当前引擎）"
+            } else {
+                "使用本地缓存建引擎"
+            },
             self.stats.rule_count.load(Ordering::Relaxed),
             started.elapsed().as_millis(),
             due
@@ -954,8 +974,52 @@ impl App {
             }
         }
         self.stop_pac_server().await;
-        self.stop_proxy_only().await
+        self.stop_proxy_only().await?;
+        self.release_engine_after_stop().await;
+        Ok(())
     }
+
+    /// 停止后立即丢弃规则引擎（2026-12-18 用户令 m01582：停止后快速释放用不到的内存）。
+    ///
+    /// 只换空占位并放掉旧引擎；`engine_inputs` 也清空，下次 `start` 因没有基线必须重建。
+    /// 走 `engine_gate.next_build()`＋`apply_engine` 也把序号推进，使停止前在途的旧 build
+    /// 即使晚到也会被 `EngineGate::install` 拒绝，不会重新把引擎装回已停止的槽。
+    async fn release_engine_after_stop(&self) {
+        *self.engine_inputs.lock() = None;
+        *self.engine_list_snapshot.lock() = None;
+        let sequence = self.engine_gate.next_build();
+        let empty = Arc::new(zen_filter::FilterEngine::new(Arc::new(ZenRulesAdapter {
+            inner: Arc::new(zen_rules::NetworkRules::new()),
+        })));
+        let outcome = self.apply_engine(empty, sequence);
+        let released = outcome.released;
+        // 2026-12-18 用户令 m01582：旧引擎在阻塞线程里 drop 完，再让 Windows 立即修剪工作集；
+        // 这是对象释放后的附加防线，不替代上面的 true drop，也不把 Private 保留页当已归还。
+        let trim = || {
+            drop(released);
+            Self::trim_working_set_after_release();
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let _ = handle.spawn_blocking(trim).await;
+        } else {
+            trim();
+        }
+    }
+
+    #[cfg(windows)]
+    fn trim_working_set_after_release() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn SetProcessWorkingSetSize(h: *mut std::ffi::c_void, min: usize, max: usize) -> i32;
+        }
+        unsafe {
+            SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn trim_working_set_after_release() {}
 
     /// 只停代理监听、不碰系统代理（`reload_rules` 重启时用）。
     async fn stop_proxy_only(&self) -> zen_core::Result<()> {
@@ -1598,10 +1662,11 @@ impl App {
     /// 用给定引擎启动代理（调用方保证目前未运行）。
     async fn start_with_engine(
         &self,
-        engine: Arc<zen_filter::FilterEngine>,
+        engine: Option<Arc<zen_filter::FilterEngine>>,
         sequence: u64,
     ) -> zen_core::Result<u16> {
         // 起始引擎已由调用方建好（`start()` 只给缓存版；`reload_rules` 给联网版）。
+        // `engine=None`＝未变输入复用路径，沿用槽中现有引擎（不换槽、不释放）。
         // 代理侧拿到的是 `SharedFilter` 句柄：之后换引擎不再需要重启监听。
         // 每次启动重解析上游（Go：设置/环境变量作用于"下一个代理实例"，
         // `upstreamchain.go:99-112`；非法值本次不启用上游，进程继续）。
@@ -1621,12 +1686,15 @@ impl App {
             configured_port as u16
         };
 
-        // 当前引擎写进共享槽，代理侧经 `SharedFilter` 每次请求读一次 ⇒ 之后换引擎免重启。
-        let installed = self.apply_engine(engine, sequence);
-        if !installed.installed {
-            zlog_info!("启动引擎被更新的构建超越，代理使用槽中较新引擎启动（配置以新引擎为准）");
+        // 当前引擎写进共享槽（`engine=None`＝未变输入复用：槽里就是它，不能再 install 换槽，
+        // 也不能 release_deferred 把正在用的同一份引擎释放掉）。
+        if let Some(engine) = engine {
+            let installed = self.apply_engine(engine, sequence);
+            if !installed.installed {
+                zlog_info!("启动引擎被更新的构建超越，代理使用槽中较新引擎启动（配置以新引擎为准）");
+            }
+            release_deferred(installed.released);
         }
-        release_deferred(installed.released);
         let provider: Arc<dyn RequestFilter> = Arc::new(SharedFilter(self.filter.clone()));
 
         // 上游连接超时：默认 30s（对齐 Go 常量）；显式配置时原样生效，**不做 max/min 夹紧**。
@@ -2245,7 +2313,8 @@ async fn refresh_list_caches(
 /// 汇总所有启用列表（含 `!#include` 子列表）当前磁盘缓存指纹（内容长度 + 内容哈希）。
 ///
 /// 用途见 [`App::engine_list_snapshot`]：建引擎后记基线、下次刷新比一次。
-/// 任一根/子列表正文读不出来 ⇒ `None`＝"无法证明未变"，调用方必须按"需要重建"处理。
+/// 读不出的正文由 list_cache_digests 记缺失标记（len=u64::MAX/hash=0）；只有空 URL/include
+/// 过深等仍返回 `None`＝"无法证明未变"，调用方必须按"需要重建"处理。
 fn list_cache_snapshot(
     config: &Arc<ConfigStore>,
     cache_dir: &std::path::Path,
@@ -2259,10 +2328,10 @@ fn list_cache_snapshot(
         match zen_filter::list_cache_digests(&store, &list.url) {
             Ok(mut digests) => snapshot.append(&mut digests),
             Err(e) => {
-                // 防御: 读不到缓存正文就无法证明"当前引擎装载的内容没变"，必须按需要重建处理；
+                // 防御: 空 URL/include 过深等仍无法形成可比对指纹，必须按需要重建处理；
                 //       返回 None 让调用方走重建分支（宁可多建一次，也不静默漏更新）。
-                // | 依据: crates/zen-filter/src/list_store.rs:478-510（正文缺失/长度不符时缓存不可信）
-                // | 移除: 缓存元数据带完整内容校验和、正文可被确定性校验之后
+                // | 依据: crates/zen-filter/src/engine.rs:1238-1261（空 URL/include 过深返回 Err）
+                // | 移除: 超深 include 分支的内容也能纳入指纹之后
                 zen_core::zlog_debug!(
                     "过滤列表缓存指纹不可得（{:?}，按需要重建处理）: {e}",
                     list.name
@@ -3912,6 +3981,87 @@ mod reload_tests {
     }
 
     #[test]
+    fn start_after_stop_reuses_engine_when_inputs_unchanged() {
+        let _guard = env_lock();
+        let runtime = test_runtime();
+        runtime.block_on(async {
+            let dir = temp_dir("start-reuse");
+            let server = CountingServer::start("||cached.test^\n");
+            let url = server.url.clone();
+            let config = test_config(&dir, &url, &["||user.test^"]);
+            let app = App::new_for_tests(config, &dir).expect("组装 App");
+            seed_cache(&dir.join("filters"), &url, "||cached.test^\n").await;
+
+            app.start().await.expect("首次启动");
+            let first_seq = installed_sequence(&app);
+            let first_ptr = slot_engine_ptr(&app);
+            assert!(first_seq > 0, "首次启动无基线，必须真正建树并装入槽");
+            assert_eq!(resource_status(&app.shared_filter(), "https://cached.test/a.js"), 204);
+            app.stop().await.expect("第一次停止");
+            assert_eq!(app.port(), None);
+            let reuse_logs_before = log_count("启动：配置与磁盘缓存自上次建引擎起均未变化");
+
+            app.start().await.expect("第二次启动");
+            assert_eq!(installed_sequence(&app), first_seq, "未变输入 stop→start 不得再装引擎");
+            assert_eq!(slot_engine_ptr(&app), first_ptr, "未变输入 stop→start 不得换槽");
+            assert!(
+                log_count("启动：配置与磁盘缓存自上次建引擎起均未变化") > reuse_logs_before,
+                "必须走启动复用分支: {:?}",
+                zen_core::log::recent(40)
+            );
+            // 复用的是同一棵真实引擎：规则命中与原来一致。
+            assert_eq!(resource_status(&app.shared_filter(), "https://cached.test/a.js"), 204);
+            assert_eq!(resource_status(&app.shared_filter(), "https://user.test/a.js"), 204);
+            assert_eq!(resource_status(&app.shared_filter(), "https://other.test/a.js"), 0);
+            app.stop().await.expect("第二次停止");
+            server.stop();
+        });
+    }
+
+    #[test]
+    fn start_after_stop_rebuilds_when_inputs_changed() {
+        let _guard = env_lock();
+        let runtime = test_runtime();
+        runtime.block_on(async {
+            let dir = temp_dir("start-rebuild");
+            let server = CountingServer::start("||cached.test^\n");
+            let url = server.url.clone();
+            let config = test_config(&dir, &url, &["||user.test^"]);
+            let app = App::new_for_tests(config.clone(), &dir).expect("组装 App");
+            seed_cache(&dir.join("filters"), &url, "||cached.test^\n").await;
+
+            app.start().await.expect("首次启动");
+            let first_seq = installed_sequence(&app);
+            let first_ptr = slot_engine_ptr(&app);
+            app.stop().await.expect("停止");
+            // 只改配置侧输入：旧基线必须失配并重建，新规则立即生效、旧规则失效。
+            config
+                .update(|c| {
+                    c.filter.rules = vec!["||changed.test^".to_string()];
+                    Ok(())
+                })
+                .expect("改用户规则");
+            app.start().await.expect("改规则后启动");
+            assert!(installed_sequence(&app) > first_seq, "配置变了必须重建并换槽");
+            assert_ne!(slot_engine_ptr(&app), first_ptr, "配置变了不得复用旧引擎");
+            assert_eq!(resource_status(&app.shared_filter(), "https://changed.test/a.js"), 204);
+            assert_eq!(resource_status(&app.shared_filter(), "https://user.test/a.js"), 0);
+
+            app.stop().await.expect("停止");
+            let seq_before_cache = installed_sequence(&app);
+            // 只改磁盘缓存正文：指纹 snapshot 变了也必须重建。
+            seed_cache(&dir.join("filters"), &url, "||cache2.test^\n").await;
+            app.start().await.expect("改缓存后启动");
+            assert!(installed_sequence(&app) > seq_before_cache, "缓存正文变了必须重建并换槽");
+            assert_eq!(resource_status(&app.shared_filter(), "https://cache2.test/a.js"), 204);
+            assert_eq!(resource_status(&app.shared_filter(), "https://cached.test/a.js"), 0);
+            assert_eq!(resource_status(&app.shared_filter(), "https://changed.test/a.js"), 204);
+            app.stop().await.expect("停止");
+            server.stop();
+        });
+    }
+
+    #[test]
     fn background_update_keeps_engine_pointer_when_lists_unchanged() {
         let _guard = env_lock();
         let runtime = test_runtime();
@@ -4507,6 +4657,57 @@ mod reload_tests {
         ));
         // 本次指纹读不出 ⇒ 必须重建。
         assert!(!reload_can_skip(Some(&inputs(11, snap)), &inputs(11, None)));
+    }
+
+    /// 缺缓存的合法降级配置：缺失本身要能进入快照比较（否则 start 复用永远不触发）；
+    /// 同一缺状态可复用，缓存恢复后必须因摘要变化而重建。
+    #[test]
+    fn cache_snapshot_marks_missing_list_and_stays_equal_until_restored() {
+        let dir = temp_dir("missing-cache-marker");
+        let url = "https://missing.invalid/filter.txt";
+        let config = test_config(&dir, url, &[]);
+        let cache_dir = dir.join("filters");
+        std::fs::create_dir_all(&cache_dir).expect("建缓存目录");
+
+        let before = list_cache_snapshot(&config, &cache_dir).expect("缺缓存也应得到可比较的指纹");
+        assert!(
+            before
+                .iter()
+                .any(|d| d.url == url && d.len == u64::MAX && d.hash == 0),
+            "缺 .cache.txt 应留下缺失标记: {before:?}"
+        );
+        let now = list_cache_snapshot(&config, &cache_dir).expect("第二次读指纹");
+        assert_eq!(before, now);
+        let baseline = EngineInputs {
+            config_hash: 11,
+            snapshot: Some(before.clone()),
+        };
+        assert!(reload_can_skip(
+            Some(&baseline),
+            &EngineInputs {
+                config_hash: 11,
+                snapshot: Some(now),
+            }
+        ));
+
+        let store = zen_filter::ListStore::new(cache_dir.clone());
+        let body = b"||new.test^\n";
+        std::fs::write(store.content_path(url), body).expect("写缓存正文");
+        let after = list_cache_snapshot(&config, &cache_dir).expect("缓存出现后的指纹");
+        assert!(
+            after
+                .iter()
+                .any(|d| d.url == url && d.len == body.len() as u64 && d.hash != 0),
+            "缓存出现后应变为真实摘要: {after:?}"
+        );
+        assert_ne!(before, after);
+        assert!(!reload_can_skip(
+            Some(&baseline),
+            &EngineInputs {
+                config_hash: 11,
+                snapshot: Some(after),
+            }
+        ));
     }
 
     /// 2026-12-16 用户令 m00001 回归：后台订阅核对只更新缓存文件，**不得重建/热替换引擎**；
