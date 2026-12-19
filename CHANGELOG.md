@@ -1,8 +1,42 @@
-# status=active | date=2026-12-18 | verified_at=2026-12-18 01:30 | depends=Cargo.toml#sha256:582339955eb6f8c2 | supersedes= | scope=ZEN-RS 版本更新日志（v0.2.0 起，最新发布 v0.4.1；2026-12-18 README/文档更新不升版本、不发 Release；发布流程见 docs/RELEASE_PROCESS.md）
+# status=active | date=2026-12-20 | verified_at=2026-12-20 00:20 | depends=Cargo.toml#sha256:6f95c2855ffcb865 | supersedes= | scope=ZEN-RS 版本更新日志（v0.2.0 起，最新发布 v0.4.5；发布流程见 docs/RELEASE_PROCESS.md）
 
 # 更新日志（CHANGELOG）
 
 本文件记录 ZEN-RS 的版本更新。版本号三处一致：`Cargo.toml`（`[workspace.package] version`）↔ git tag `vX.Y.Z` ↔ GitHub Release tag；**每次发布 GitHub 必须同时上传该版本最新成品 exe 与 `SHA256SUMS.txt`**，具体步骤见 [`docs/RELEASE_PROCESS.md`](docs/RELEASE_PROCESS.md)。实测数字与口径详见 [`README.md`](README.md) 与 [`docs/COMPARISON_ZENDESKTOP.md`](docs/COMPARISON_ZENDESKTOP.md)。
+
+## v0.4.5 — 2026-12-20
+
+相对 **v0.4.3**（`f8ee2b9`）的更新；版本号从 0.4.3 直接升到 0.4.5（跳过 0.4.4）。本版修复过滤器列表「自定义」订阅没有删除入口的问题，并同步 README / CHANGELOG。
+
+### 修复
+
+- **自定义订阅可删除（`crates/zen-gui/src/ui/filters.rs`）**：
+  - 过滤器列表 → 自定义：每条自定义订阅下新增「删除」按钮（垃圾桶图标、危险色描边）。仅自定义类型显示；其它列表不受影响。
+  - 点击弹出二次确认窗（显示订阅名，说明删除后从过滤器列表配置中移除该订阅、无法撤销、需要时可重新添加相同 URL）；「确认删除」才真正删除，「取消」不改任何状态。
+  - 删除通过 `ConfigStore::remove_filter_list` 写回配置；成功提示「已删除自定义列表：…」并触发刷新；失败提示「移除过滤列表失败：…」并保留订阅。代理运行中按钮禁用，并提示「请停止代理以删除此过滤列表」。
+  - 新增 5 项离屏 egui 交互测试：点击删除→确认→配置与磁盘同步移除；取消保留；运行中禁用；失败路径保留订阅；特殊字符名、多条列表与删空到空状态等边界。
+- **版本**：`Cargo.toml` `[workspace.package] version` 0.4.3 → **0.4.5**，`Cargo.lock` 5 个 `zen-*` 包同步；`--version` → `zen-plus-rs 0.4.5`。
+
+### 验证摘要
+
+- 发布构建（隔离 target `E:\zen-target-release-v0.4.5`，`build.ps1 build --release`）：EXIT=0；产物 sha256 `72d8eee88d13b1f9b0be322f1c7efe01935bc68ca915cd6af3b76f67509213b6`。
+- CLI 冒烟：`--version` → `zen-plus-rs 0.4.5`（exit 0）；`--help` exit 0；未知参数 exit 2。
+- `filters::` 单元/渲染测试 **14 passed / 0 failed**（含 5 项新增删除测试）。
+- `zen-gui` 全量 **142 passed / 0 failed**。
+- `build.ps1 test --workspace --no-fail-fast`：110 套件，**1428 passed / 1 failed / 21 ignored**。唯一失败为既有 `zen-net` 的 `app::reload_tests::start_after_stop_reuses_engine_when_inputs_unchanged`；在未改基线 `f8ee2b9` 上同样失败（left: 3 right: 1），不在本版改动面，未修。
+- 独立 S4 复验 verdict：**PASS-WITH-RISK**；记录 `docs/verify/20261220_v045_s4.json`（`RECORD=PASS`，`CORPUS=PASS`）。
+
+### 已知限制
+
+- 未启动真实主窗口做人工验收；原生 GUI 的深/浅主题像素对照未做（egui 离屏渲染测试覆盖了按钮、确认窗、取消、禁用与失败路径）。
+- 未做性能/内存基准复测（对比数据沿用 v0.4.1 时点，不是本版实测）。
+- v0.4.3 以来既有的 `zen-net` reload 测试失败未修。
+- 自更新仍只下载、校验并暂存，不自动替换正在运行的 exe。
+
+### 升级与回退
+
+- 升级：从 [Releases](https://github.com/wlfzsd/ZEN-RS/releases/tag/v0.4.5) 下载 `zen-plus-rs-v0.4.5-windows-x64.exe`（21,447,680 字节），用 `SHA256SUMS.txt` 校验 SHA256 → 退出正在运行的 ZEN-RS → 保留旧 exe 备份后替换 → 启动。
+- 回退：退出 0.4.5，重新运行旧 exe（v0.4.3 等旧资产仍在 Releases）。配置/数据目录 `%AppData%\Zen`、`%LocalAppData%\Zen` 与旧版兼容。
 
 ## 文档更新（不升版本）— 2026-12-18
 

@@ -10,7 +10,8 @@
 //!   右「立即更新订阅」（`refresh` 图标）；没有「类型」二字，也没有「共 N 条」之类小字。
 //! - 列表项：无卡片底色/圆角/左右内边距，只有 `border-bottom` 分隔（`FilterLists/index.css`）；
 //!   标题加粗 + 右侧开关；URL 单行省略；下面两个等宽半宽按钮（复制链接 / 在浏览器中打开）。
-//! - 删除按钮已按用户要求移除（原版只在「自定义」类型下才有删除，见 `index.tsx:242-268`）。
+//! - 自定义列表的「删除」按钮 + 二次确认弹窗（2026-12-19 用户反馈「已经添加的没有删除功能」；
+//!   原版只在「自定义」类型下才有删除，见 `index.tsx:242-268`），代理运行中禁用。
 //!
 //! 数据源：`ConfigStore::filter_lists()`（每 400ms 快照一次，见 `AppView`）。增删改都直接写
 //! `ConfigStore`（同步、原子落盘），写成功后 push `Action::Refresh`；代理运行中同时 push
@@ -47,6 +48,8 @@ pub(super) enum Icon {
     Help,
     /// `add`：添加过滤列表。
     Plus,
+    /// `trash`：删除自定义订阅。
+    Trash,
 }
 
 /// 过滤器页本地状态。
@@ -59,6 +62,8 @@ pub struct FiltersPage {
     pub new_url: String,
     pub new_trusted: bool,
     pub message: Option<Message>,
+    /// 待确认删除的自定义订阅 URL（点「删除」后写入；确认窗确认后才真删）。
+    pub pending_delete: Option<String>,
     /// 当前选中的列表类型（原版 `useState(FilterListType.GENERAL)`，
     /// 见 go-ref `FilterLists/index.tsx:43`）；没有「全部类型」项。
     pub type_filter: FilterListType,
@@ -308,6 +313,45 @@ pub(super) fn paint_icon(
                 stroke,
             );
         }
+        // trash：垃圾桶（盖沿 + 桶身 + 两条竖线）
+        Icon::Trash => {
+            painter.line_segment(
+                [egui::pos2(center.x - 5.0, center.y - 3.0), egui::pos2(center.x + 5.0, center.y - 3.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(center.x - 2.0, center.y - 3.0), egui::pos2(center.x - 1.2, center.y - 5.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(center.x + 2.0, center.y - 3.0), egui::pos2(center.x + 1.2, center.y - 5.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(center.x - 1.2, center.y - 5.0), egui::pos2(center.x + 1.2, center.y - 5.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(center.x - 4.0, center.y - 3.0), egui::pos2(center.x - 3.2, center.y + 5.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(center.x + 4.0, center.y - 3.0), egui::pos2(center.x + 3.2, center.y + 5.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(center.x - 3.2, center.y + 5.0), egui::pos2(center.x + 3.2, center.y + 5.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(center.x - 1.0, center.y - 0.5), egui::pos2(center.x - 0.7, center.y + 2.5)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(center.x + 1.0, center.y - 0.5), egui::pos2(center.x + 0.7, center.y + 2.5)],
+                stroke,
+            );
+        }
     }
 }
 
@@ -410,6 +454,65 @@ fn primary_button(ui: &mut egui::Ui, icon: Icon, label: &str, width: f32) -> egu
     resp
 }
 
+/// 危险操作按钮（原版自定义列表的「删除」：`Button intent="danger"`）：
+/// 纸面底 + 危险色描边/文字/图标（浅/深主题都保证可读）；禁用时文字灰化、描边退回普通色。
+fn danger_button(ui: &mut egui::Ui, icon: Icon, label: &str, width: f32) -> egui::Response {
+    let pal = crate::theme::palette_of(ui);
+    let enabled = ui.is_enabled();
+    let fg = if enabled { pal.danger } else { pal.muted };
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::proportional(14.0),
+        fg,
+    );
+    let icon_w = 14.0;
+    let gap = 4.0;
+    let content_w = icon_w + gap + galley.size().x;
+    let w = if width > 0.0 {
+        width
+    } else {
+        (content_w + 24.0).ceil()
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, BUTTON_H), egui::Sense::click());
+    let fill = if !enabled {
+        pal.button
+    } else if resp.is_pointer_button_down_on() {
+        pal.button_active
+    } else if resp.hovered() {
+        pal.button_hover
+    } else {
+        pal.button
+    };
+    let corner = egui::CornerRadius::same(crate::theme::RADIUS);
+    let painter = ui.painter();
+    painter.rect_filled(rect, corner, fill);
+    painter.rect_stroke(
+        rect,
+        corner,
+        egui::Stroke::new(
+            1.0,
+            if enabled { pal.danger } else { pal.button_border },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let left = rect.center().x - content_w * 0.5;
+    paint_icon(
+        painter,
+        icon,
+        egui::pos2(left + icon_w * 0.5, rect.center().y),
+        fg,
+    );
+    painter.galley(
+        egui::pos2(left + icon_w + gap, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
 // ---------------------------------------------------------------------------
 // 页面
 // ---------------------------------------------------------------------------
@@ -478,6 +581,7 @@ pub fn show(
                     }
                 });
         });
+    delete_confirm_dialog(ui, view, page, ops, backend);
 }
 
 /// 顶部一行：左类型下拉，右「立即更新订阅」；自定义类型额外给「更多」（导入/导出），
@@ -512,6 +616,7 @@ fn header(
             page.type_filter = selected;
             // 切类型时收起新增表单，避免「添加」在别的类型下留一个悬空表单
             page.add_open = false;
+            page.pending_delete = None;
         }
 
         // 原版只在「数字健康」类型显示「这是什么」（`index.tsx:101-110`）
@@ -649,6 +754,7 @@ fn more_menu(
 ///
 /// 2026-12-11 对齐原版: 02-filters.png（无卡片底/圆角/左右内边距，只有 border-bottom；
 /// 按钮在 URL 下面两列等宽；不显示完整网址；没有删除按钮）
+/// 2026-12-19：「自定义」类型在按钮下方多一个「删除」（运行中禁用，原版 `index.tsx:242-268`）。
 fn list_item(
     ui: &mut egui::Ui,
     list: &FilterList,
@@ -757,6 +863,31 @@ fn list_item(
                     ops.push(Action::OpenLink(list.url.clone()));
                 }
             });
+
+            // 2026-12-19 用户反馈「已经添加的没有删除功能」：只给「自定义」类型的每个订阅
+            // 一个删除入口（原版 go-ref `index.tsx:242-268`；运行中禁用，与 Go 版一致）。
+            // 点「删除」只挂起 URL，真正的删除在二次确认窗里进行。
+            if list.kind == FilterListType::Custom {
+                ui.add_space(10.0);
+                let resp = ui
+                    .add_enabled_ui(!view.running(), |ui| {
+                        danger_button(ui, Icon::Trash, tr(view.lang, "删除", "Delete"), 0.0)
+                    })
+                    .inner
+                    .on_hover_text(tr(
+                        view.lang,
+                        "删除该自定义订阅",
+                        "Delete this custom subscription",
+                    ))
+                    .on_disabled_hover_text(tr(
+                        view.lang,
+                        "请停止代理以删除此过滤列表",
+                        "Stop the proxy to delete this filter list",
+                    ));
+                if resp.clicked() {
+                    page.pending_delete = Some(list.url.clone());
+                }
+            }
         });
     let rect = inner.response.rect;
     ui.painter().hline(
@@ -869,6 +1000,103 @@ fn add_filter_list_section(
             }
             Err(e) => page.message = Some(Message::err(e)),
         }
+    }
+}
+
+/// 删除自定义订阅的二次确认弹窗。
+///
+/// 2026-12-19 用户反馈「已经添加的没有删除功能」：点「删除」先把 URL 放进
+/// `page.pending_delete`，确认窗点「确认删除」才真调 `ConfigStore::remove_filter_list`
+/// （config.rs:2094-2100：update→save_locked 原子落盘、失败回滚）。
+/// 取消/切类型/目标已不存在都不改配置；确认时若代理已在运行则拒删并报错（窗口不是真 modal，
+/// 后台可能已点过启动——这是兜底防线，主防线是运行中禁用按钮）。
+fn delete_confirm_dialog(
+    ui: &mut egui::Ui,
+    view: &AppView,
+    page: &mut FiltersPage,
+    ops: &mut Vec<Action>,
+    backend: &Arc<dyn Backend>,
+) {
+    let Some(url) = page.pending_delete.clone() else {
+        return;
+    };
+    // 防御: 确认窗打开期间配置可能被其它入口改动，待删 URL 已不在列表时不能再报「已删除」；依据: crates/zen-gui/src/ui/filters.rs:1015-1023｜移除: pending_delete 改为带列表版本号失效时
+    let Some(list) = view.config.filter.filter_lists.iter().find(|l| l.url == url) else {
+        page.pending_delete = None;
+        return;
+    };
+    let mut decision: Option<bool> = None;
+    egui::Window::new(tr(
+        view.lang,
+        "删除自定义订阅",
+        "Delete custom subscription",
+    ))
+    .id(egui::Id::new("zen_filter_delete_confirm"))
+    .collapsible(false)
+    .resizable(false)
+    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+    .show(ui.ctx(), |ui| {
+        ui.set_min_width(360.0);
+        ui.label(crate::trf!(
+            view.lang,
+            "确定要删除自定义订阅「{}」吗？",
+            "Delete the custom subscription \"{}\"?",
+            list.name
+        ));
+        ui.add_space(6.0);
+        ui.label(tr(
+            view.lang,
+            "删除后会从过滤器列表配置中移除该订阅，无法撤销；需要时可以重新添加相同 URL。",
+            "This removes the subscription from the filter list configuration and cannot be undone; you can re-add the same URL later.",
+        ));
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui
+                .button(tr(view.lang, "确认删除", "Confirm delete"))
+                .clicked()
+            {
+                decision = Some(true);
+            }
+            if ui.button(tr(view.lang, "取消", "Cancel")).clicked() {
+                decision = Some(false);
+            }
+        });
+    });
+    match decision {
+        // 防御: 确认窗不是真 modal，打开期间后台可能已启动代理；依据: crates/zen-gui/src/ui/filters.rs:1052-1058｜移除: 确认窗改成真 modal 且打开时能阻止启动操作后
+        Some(true) if view.running() => {
+            page.pending_delete = None;
+            page.message = Some(Message::err(tr(
+                view.lang,
+                "请停止代理以删除此过滤列表",
+                "Stop the proxy to delete this filter list",
+            )));
+        }
+        Some(true) => match backend.config().remove_filter_list(&url) {
+            Ok(()) => {
+                page.pending_delete = None;
+                let suffix = apply_list_change(view.lang, view.running(), false, ops);
+                page.message = Some(Message::ok(crate::trf!(
+                    view.lang,
+                    "已删除自定义列表：{}{}",
+                    "Custom filter list deleted: {}{}",
+                    list.name,
+                    suffix
+                )));
+                ops.push(Action::Refresh);
+            }
+            Err(e) => {
+                page.pending_delete = None;
+                page.message = Some(Message::err(crate::trf!(
+                    view.lang,
+                    "移除过滤列表失败：{}",
+                    "Failed to remove filter list: {}",
+                    e
+                )));
+            }
+        },
+        Some(false) => page.pending_delete = None,
+        None => {}
     }
 }
 
@@ -1176,20 +1404,473 @@ mod render_tests {
         assert!(ops.is_empty(), "未交互不应产生动作：{ops:?}");
     }
 
-    /// 用户第 8 条：只有「自定义列表」才出现「+ 添加过滤列表」入口（原版 CreateFilterList 同款）。
+    /// 用户第 8 条：只有「自定义列表」才出现「+ 添加过滤列表」入口（原版 CreateFilterList 同款）；
+    /// 2026-12-19 用户反馈已添加的自定义订阅删不掉 → 自定义条目下必须有「删除」入口。
     #[test]
-    fn custom_view_shows_add_entry_only_here() {
-        let (texts, _ops) = render(FilterListType::Custom);
+    fn custom_view_shows_add_and_delete_entries_only_here() {
+        let (texts, ops) = render(FilterListType::Custom);
         for needle in [
             "添加过滤列表",
             "我的自定义列表",
             "受信任",
             "复制链接",
             "在浏览器中打开",
+            "删除",
         ] {
             assert!(has(&texts, needle), "自定义类型缺少「{needle}」：{texts:?}");
         }
-        assert!(!has(&texts, "删除"), "删除按钮已按用户要求移除：{texts:?}");
         assert!(!has(&texts, "通用"), "只显示当前类型名：{texts:?}");
+        // 未点删除前一帧不得弹确认窗、不得自己改配置
+        assert!(!has(&texts, "确认删除"), "未点删除不应出现确认窗：{texts:?}");
+        assert!(ops.is_empty(), "未交互不应产生动作：{ops:?}");
+    }
+
+    // ------------------------------------------------------------------
+    // 删除入口的离屏点击链（2026-12-19 用户反馈「已经添加的没有删除功能」）
+    // 用 egui RawInput 事件走真实 show() 入口，不碰系统鼠标（项目 AGENTS.md 禁合成鼠标点击）。
+    // ------------------------------------------------------------------
+
+    struct Frame {
+        texts: Vec<String>,
+        /// 文字 → 该文字绘制矩形中心（用于离屏点击）
+        centers: Vec<(String, egui::Pos2)>,
+    }
+
+    fn collect_frame(shape: &egui::Shape, out: &mut Frame) {
+        match shape {
+            egui::Shape::Text(t) => {
+                let text = t.galley.job.text.clone();
+                let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+                out.centers.push((text.clone(), rect.center()));
+                out.texts.push(text);
+            }
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    collect_frame(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 跑一帧并喂事件（离屏：不碰任何系统鼠标/键盘）。
+    fn frame_at(
+        ctx: &egui::Context,
+        view: &AppView,
+        page: &mut FiltersPage,
+        ops: &mut Vec<Action>,
+        be: &Arc<dyn Backend>,
+        events: Vec<egui::Event>,
+    ) -> Frame {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(450.0, 4000.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            show(ui, view, page, ops, be);
+        });
+        // 防御: 离屏测试没有渲染器消费纹理增量，epaint 在 Drop 时要求其为空
+        // ｜依据: epaint-0.38.0/src/textures.rs:335-343｜移除: 接真实渲染器时删掉
+        out.textures_delta.clear();
+        let mut frame = Frame {
+            texts: Vec::new(),
+            centers: Vec::new(),
+        };
+        for clipped in &out.shapes {
+            collect_frame(&clipped.shape, &mut frame);
+        }
+        frame
+    }
+
+    fn center_of(frame: &Frame, needle: &str) -> egui::Pos2 {
+        frame
+            .centers
+            .iter()
+            .find(|(t, _)| t == needle)
+            .or_else(|| frame.centers.iter().find(|(t, _)| t.contains(needle)))
+            .map(|(_, p)| *p)
+            .unwrap_or_else(|| panic!("本帧文字里找不到「{needle}」：{:?}", frame.texts))
+    }
+
+    /// 离屏点击：先移入指针、再按下、再抬起，返回抬起那一帧。
+    fn click_at(
+        ctx: &egui::Context,
+        view: &AppView,
+        page: &mut FiltersPage,
+        ops: &mut Vec<Action>,
+        be: &Arc<dyn Backend>,
+        pos: egui::Pos2,
+    ) -> Frame {
+        let _ = frame_at(ctx, view, page, ops, be, vec![egui::Event::PointerMoved(pos)]);
+        let press = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        };
+        let _ = frame_at(ctx, view, page, ops, be, vec![press]);
+        let release = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        frame_at(ctx, view, page, ops, be, vec![release])
+    }
+
+    fn view_of(config: &Arc<ConfigStore>, running: bool) -> AppView {
+        AppView {
+            snap: zen_core::stats::StatsSnapshot {
+                running,
+                ..Default::default()
+            },
+            port: None,
+            backend_kind: "mock",
+            config: config.snapshot(),
+            lang: Lang::ZhCn,
+            log_lines: Vec::new(),
+            requests: Vec::new(),
+            fonts_ok: true,
+            list_update: None,
+            sync: None,
+        }
+    }
+
+    /// 真实 ConfigStore（落盘）+ 1 条自定义订阅。
+    fn custom_config(tag: &str) -> (Arc<ConfigStore>, String, PathBuf) {
+        let dir = zen_core::test_support::unique_dir(tag);
+        let config = Arc::new(super::tests::fresh_config(&dir));
+        let url = "https://example.test/custom-delete.txt".to_string();
+        config
+            .add_filter_list(FilterList {
+                name: "待删自定义订阅".into(),
+                kind: FilterListType::Custom,
+                url: url.clone(),
+                enabled: true,
+                trusted: false,
+                locales: Vec::new(),
+            })
+            .unwrap();
+        (config, url, dir)
+    }
+
+    /// 自定义列表点「删除」→ 弹确认窗 → 点「确认删除」→ 内存与磁盘的 config 都不再有该 URL。
+    #[test]
+    fn custom_delete_click_through_confirm_removes_and_persists() {
+        let (config, url, dir) = custom_config("gui-filters-delete-happy");
+        let backend = Arc::new(crate::backend::MockBackend::new(config.clone()));
+        let be: Arc<dyn Backend> = backend;
+        let mut page = FiltersPage::new();
+        page.type_filter = FilterListType::Custom;
+        let view = view_of(&config, false);
+        let ctx = egui::Context::default();
+        let mut ops: Vec<Action> = Vec::new();
+
+        let first = frame_at(&ctx, &view, &mut page, &mut ops, &be, Vec::new());
+        assert!(
+            first.texts.iter().any(|t| t == "删除"),
+            "自定义条目缺少「删除」按钮：{:?}",
+            first.texts
+        );
+        let pos = center_of(&first, "删除");
+        let _ = click_at(&ctx, &view, &mut page, &mut ops, &be, pos);
+        assert_eq!(
+            page.pending_delete.as_deref(),
+            Some(url.as_str()),
+            "点「删除」应先把该 URL 挂起待确认"
+        );
+        assert!(
+            config.filter_lists().iter().any(|l| l.url == url),
+            "确认前不得改配置"
+        );
+        assert!(ops.is_empty(), "确认前不得产生动作：{ops:?}");
+
+        // egui Window 的首帧只登记 Area，正文在下一帧才排出来
+        let dialog = frame_at(&ctx, &view, &mut page, &mut ops, &be, Vec::new());
+        assert!(
+            dialog.texts.iter().any(|t| t.contains("删除自定义订阅")),
+            "点「删除」应弹出确认窗：{:?}",
+            dialog.texts
+        );
+        assert!(
+            dialog.texts.iter().any(|t| t.contains("确认删除")),
+            "确认窗应带「确认删除」按钮：{:?}",
+            dialog.texts
+        );
+        assert!(
+            config.filter_lists().iter().any(|l| l.url == url),
+            "弹确认窗不得改配置"
+        );
+        assert!(ops.is_empty(), "弹确认窗不得产生动作：{ops:?}");
+        let confirm_pos = center_of(&dialog, "确认删除");
+        let _ = click_at(&ctx, &view, &mut page, &mut ops, &be, confirm_pos);
+        assert!(page.pending_delete.is_none(), "确认删除后确认窗必须收起");
+        assert!(
+            config.filter_lists().iter().all(|l| l.url != url),
+            "确认删除后内存配置应已移除该订阅"
+        );
+        let reread = ConfigStore::load_from(&dir).expect("reload config");
+        assert!(
+            reread.filter_lists().iter().all(|l| l.url != url),
+            "落盘 config.json 重读不应再有该订阅"
+        );
+        assert_eq!(ops, vec![Action::Refresh], "成功删除后应请求刷新视图快照");
+        let msg = page.message.as_ref().expect("应有结果提示");
+        assert!(msg.ok, "删除成功应为 ok 提示：{}", msg.text);
+        assert!(msg.text.contains("已删除自定义列表"), "提示：{}", msg.text);
+        assert!(msg.text.contains("代理未运行"), "提示：{}", msg.text);
+    }
+
+    /// 弹确认窗后点「取消」：订阅保留、不产生任何动作、确认窗收起。
+    #[test]
+    fn custom_delete_cancel_keeps_subscription() {
+        let (config, url, _dir) = custom_config("gui-filters-delete-cancel");
+        let backend = Arc::new(crate::backend::MockBackend::new(config.clone()));
+        let be: Arc<dyn Backend> = backend;
+        let mut page = FiltersPage::new();
+        page.type_filter = FilterListType::Custom;
+        let view = view_of(&config, false);
+        let ctx = egui::Context::default();
+        let mut ops: Vec<Action> = Vec::new();
+
+        let first = frame_at(&ctx, &view, &mut page, &mut ops, &be, Vec::new());
+        let pos = center_of(&first, "删除");
+        let _ = click_at(&ctx, &view, &mut page, &mut ops, &be, pos);
+        assert_eq!(page.pending_delete.as_deref(), Some(url.as_str()));
+        let dialog = frame_at(&ctx, &view, &mut page, &mut ops, &be, Vec::new());
+        let cancel_pos = center_of(&dialog, "取消");
+        let _ = click_at(&ctx, &view, &mut page, &mut ops, &be, cancel_pos);
+        assert!(page.pending_delete.is_none(), "取消后确认窗必须收起");
+        assert!(
+            config.filter_lists().iter().any(|l| l.url == url),
+            "取消后订阅必须保留"
+        );
+        assert!(ops.is_empty(), "取消不得触发任何动作：{ops:?}");
+        assert!(page.message.is_none(), "取消不应报成功：{:?}", page.message);
+    }
+
+    /// 代理运行中：「删除」按钮禁用，点了不挂起、不弹窗、不改配置（与 Go 原版一致）。
+    #[test]
+    fn running_custom_delete_button_is_disabled() {
+        let (config, url, _dir) = custom_config("gui-filters-delete-running");
+        let backend = Arc::new(crate::backend::MockBackend::new(config.clone()));
+        let be: Arc<dyn Backend> = backend;
+        let mut page = FiltersPage::new();
+        page.type_filter = FilterListType::Custom;
+        let view = view_of(&config, true);
+        let ctx = egui::Context::default();
+        let mut ops: Vec<Action> = Vec::new();
+
+        let first = frame_at(&ctx, &view, &mut page, &mut ops, &be, Vec::new());
+        assert!(
+            first.texts.iter().any(|t| t == "删除"),
+            "运行中仍显示删除按钮（禁用态）：{:?}",
+            first.texts
+        );
+        let pos = center_of(&first, "删除");
+        let after = click_at(&ctx, &view, &mut page, &mut ops, &be, pos);
+        assert!(page.pending_delete.is_none(), "运行中点击不应进入确认");
+        assert!(
+            !after.texts.iter().any(|t| t.contains("确认删除")),
+            "运行中不得弹出确认窗：{:?}",
+            after.texts
+        );
+        assert!(
+            config.filter_lists().iter().any(|l| l.url == url),
+            "运行中不得改配置"
+        );
+        assert!(ops.is_empty(), "运行中不得产生动作：{ops:?}");
+    }
+
+    /// 失败路径①：确认窗打开后代理转为运行中 → 确认时拒删、保留订阅、不产生动作。
+    /// 失败路径②：落盘失败（临时文件名被目录占住）→ 报错原文给用户、配置回滚、不请求刷新；
+    /// 解除阻塞后重试同一流程能删成功（不留半锁死状态）。
+    #[test]
+    fn delete_failure_paths_report_and_keep_subscription() {
+        // ① 确认窗打开后 running 变为 true（真实场景：窗口不挡后台「启动」按钮）
+        let (config, url, _dir) = custom_config("gui-filters-delete-race");
+        let backend = Arc::new(crate::backend::MockBackend::new(config.clone()));
+        let be: Arc<dyn Backend> = backend;
+        let mut page = FiltersPage::new();
+        page.type_filter = FilterListType::Custom;
+        let ctx = egui::Context::default();
+        let mut ops: Vec<Action> = Vec::new();
+        let stopped = view_of(&config, false);
+        let first = frame_at(&ctx, &stopped, &mut page, &mut ops, &be, Vec::new());
+        let pos = center_of(&first, "删除");
+        let _ = click_at(&ctx, &stopped, &mut page, &mut ops, &be, pos);
+        assert_eq!(page.pending_delete.as_deref(), Some(url.as_str()));
+        let running = view_of(&config, true);
+        let dialog = frame_at(&ctx, &running, &mut page, &mut ops, &be, Vec::new());
+        let confirm = center_of(&dialog, "确认删除");
+        let _ = click_at(&ctx, &running, &mut page, &mut ops, &be, confirm);
+        let msg = page.message.as_ref().expect("运行中确认应给错误提示");
+        assert!(!msg.ok, "运行中确认应为错误提示：{}", msg.text);
+        assert!(
+            msg.text.contains("请停止代理以删除此过滤列表"),
+            "提示：{}",
+            msg.text
+        );
+        assert!(page.pending_delete.is_none(), "拒删后确认窗必须收起");
+        assert!(
+            config.filter_lists().iter().any(|l| l.url == url),
+            "运行中拒删必须保留订阅"
+        );
+        assert!(ops.is_empty(), "运行中拒删不得产生动作：{ops:?}");
+
+        // ② 落盘失败：用空目录占住 config.json.tmp，save_locked 的写入必失败
+        let (config, url, dir) = custom_config("gui-filters-delete-savefail");
+        let backend = Arc::new(crate::backend::MockBackend::new(config.clone()));
+        let be: Arc<dyn Backend> = backend;
+        let mut page = FiltersPage::new();
+        page.type_filter = FilterListType::Custom;
+        let ctx = egui::Context::default();
+        let mut ops: Vec<Action> = Vec::new();
+        let view = view_of(&config, false);
+        let first = frame_at(&ctx, &view, &mut page, &mut ops, &be, Vec::new());
+        let pos = center_of(&first, "删除");
+        let _ = click_at(&ctx, &view, &mut page, &mut ops, &be, pos);
+        let dialog = frame_at(&ctx, &view, &mut page, &mut ops, &be, Vec::new());
+        let confirm = center_of(&dialog, "确认删除");
+        let blocker = dir.join("config.json.tmp");
+        std::fs::create_dir(&blocker).expect("create save blocker dir");
+        let _ = click_at(&ctx, &view, &mut page, &mut ops, &be, confirm);
+        std::fs::remove_dir(&blocker).expect("remove save blocker dir");
+        let msg = page.message.as_ref().expect("落盘失败应给错误提示");
+        assert!(!msg.ok, "落盘失败应为错误提示：{}", msg.text);
+        assert!(
+            msg.text.contains("移除过滤列表失败"),
+            "落盘失败应提示原因：{}",
+            msg.text
+        );
+        assert!(page.pending_delete.is_none(), "失败后确认窗必须收起");
+        assert!(
+            config.filter_lists().iter().any(|l| l.url == url),
+            "落盘失败必须回滚内存改动"
+        );
+        let reread = ConfigStore::load_from(&dir).expect("reload config");
+        assert!(
+            reread.filter_lists().iter().any(|l| l.url == url),
+            "磁盘上的订阅不得丢"
+        );
+        assert!(ops.is_empty(), "失败不得请求刷新：{ops:?}");
+
+        // 解除阻塞后重试：必须能删成功
+        let again = frame_at(&ctx, &view, &mut page, &mut ops, &be, Vec::new());
+        let pos = center_of(&again, "删除");
+        let _ = click_at(&ctx, &view, &mut page, &mut ops, &be, pos);
+        assert_eq!(
+            page.pending_delete.as_deref(),
+            Some(url.as_str()),
+            "失败后页状态应可重试"
+        );
+        let dialog = frame_at(&ctx, &view, &mut page, &mut ops, &be, Vec::new());
+        let confirm = center_of(&dialog, "确认删除");
+        let _ = click_at(&ctx, &view, &mut page, &mut ops, &be, confirm);
+        assert!(
+            config.filter_lists().iter().all(|l| l.url != url),
+            "解除阻塞后重试应删除成功"
+        );
+        assert_eq!(ops, vec![Action::Refresh], "重试成功后应请求刷新");
+    }
+
+    /// 边界：特殊字符（U+2028/U+2029/U+0085/引号）的订阅名、多条自定义订阅只删所选一条、
+    /// 删空后界面不再有「删除」入口但仍保留添加入口。
+    #[test]
+    fn delete_boundary_special_names_multiple_and_empty_state() {
+        let dir = zen_core::test_support::unique_dir("gui-filters-delete-boundary");
+        let config = Arc::new(super::tests::fresh_config(&dir));
+        let url_a = "https://example.test/special-a.txt?x=1&y=2".to_string();
+        let url_b = "https://example.test/special-b.txt".to_string();
+        for (name, url) in [
+            (
+                "特殊\u{2028}行\u{2029}段\u{0085}「名」".to_string(),
+                url_a.clone(),
+            ),
+            ("第二条".to_string(), url_b.clone()),
+        ] {
+            config
+                .add_filter_list(FilterList {
+                    name,
+                    kind: FilterListType::Custom,
+                    url,
+                    enabled: true,
+                    trusted: false,
+                    locales: Vec::new(),
+                })
+                .expect("add custom list");
+        }
+        let backend = Arc::new(crate::backend::MockBackend::new(config.clone()));
+        let be: Arc<dyn Backend> = backend;
+        let mut page = FiltersPage::new();
+        page.type_filter = FilterListType::Custom;
+        let ctx = egui::Context::default();
+        let mut ops: Vec<Action> = Vec::new();
+        let view = view_of(&config, false);
+        let first = frame_at(&ctx, &view, &mut page, &mut ops, &be, Vec::new());
+        let delete_count = first.texts.iter().filter(|t| t.as_str() == "删除").count();
+        assert_eq!(
+            delete_count, 2,
+            "两条自定义订阅应各有一个删除入口：{:?}",
+            first.texts
+        );
+        let pos = center_of(&first, "删除");
+        let _ = click_at(&ctx, &view, &mut page, &mut ops, &be, pos);
+        assert_eq!(
+            page.pending_delete.as_deref(),
+            Some(url_a.as_str()),
+            "第一个删除入口对应第一条（含特殊字符名）"
+        );
+        let dialog = frame_at(&ctx, &view, &mut page, &mut ops, &be, Vec::new());
+        assert!(
+            dialog.texts.iter().any(|t| t.contains("特殊")),
+            "确认窗应显示含特殊字符的订阅名：{:?}",
+            dialog.texts
+        );
+        let confirm = center_of(&dialog, "确认删除");
+        let _ = click_at(&ctx, &view, &mut page, &mut ops, &be, confirm);
+        assert!(page.pending_delete.is_none(), "删除后确认窗应收起");
+        assert!(
+            config.filter_lists().iter().all(|l| l.url != url_a),
+            "选中的 URL 必须已删除"
+        );
+        assert!(
+            config.filter_lists().iter().any(|l| l.url == url_b),
+            "未选中的自定义订阅必须保留"
+        );
+        assert_eq!(ops, vec![Action::Refresh], "删除成功应请求刷新");
+
+        // 刷新后的快照（真实 App 里由 Action::Refresh → refresh() 得到）：再删剩下的那条
+        let view2 = view_of(&config, false);
+        ops.clear();
+        let second = frame_at(&ctx, &view2, &mut page, &mut ops, &be, Vec::new());
+        let pos = center_of(&second, "删除");
+        let _ = click_at(&ctx, &view2, &mut page, &mut ops, &be, pos);
+        assert_eq!(page.pending_delete.as_deref(), Some(url_b.as_str()));
+        let dialog = frame_at(&ctx, &view2, &mut page, &mut ops, &be, Vec::new());
+        let confirm = center_of(&dialog, "确认删除");
+        let _ = click_at(&ctx, &view2, &mut page, &mut ops, &be, confirm);
+        assert!(
+            config.filter_lists().is_empty(),
+            "两条都删后配置里不应再有自定义订阅"
+        );
+
+        // 空列表边界：没有「删除」入口，添加入口还在（不会越界/崩溃）
+        let view3 = view_of(&config, false);
+        let empty = frame_at(&ctx, &view3, &mut page, &mut ops, &be, Vec::new());
+        assert!(
+            !empty.texts.iter().any(|t| t == "删除"),
+            "没有自定义订阅时不应有删除入口：{:?}",
+            empty.texts
+        );
+        assert!(
+            empty.texts.iter().any(|t| t.contains("添加过滤列表")),
+            "空列表仍应保留添加入口：{:?}",
+            empty.texts
+        );
     }
 }

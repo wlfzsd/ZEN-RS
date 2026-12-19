@@ -90,22 +90,22 @@ Rust 单进程 + 自带 egui 界面，**不依赖 WebView2 / Edge**；zen-deskto
 
 ### 下载和开始用
 
-**最新版 v0.4.1（2026-12-17）**：[Releases](https://github.com/wlfzsd/ZEN-RS/releases)
+**最新版 v0.4.5（2026-12-20）**：[Releases](https://github.com/wlfzsd/ZEN-RS/releases/tag/v0.4.5)
 
-- 下载 `zen-plus-rs-v0.4.1-windows-x64.exe`（**21,413,376 字节**）；SHA256：`9e5c1ac2d0328b9b87f4f70ea1d28f3e07edf71b8a16c1551aa132d0c6729e41`（`SHA256SUMS.txt` 同页）。本次仅更新 README 文档，未改源码、不升版本，无需重新下载。
+- 下载 `zen-plus-rs-v0.4.5-windows-x64.exe`（**21,447,680 字节**）；SHA256：`72d8eee88d13b1f9b0be322f1c7efe01935bc68ca915cd6af3b76f67509213b6`（`SHA256SUMS.txt` 同页）。v0.4.5 在 v0.4.3 基础上升级（跳过 0.4.4）：过滤器列表的「自定义」订阅新增删除按钮。
 - 直接运行，首次按界面提示信任 CA；无安装器，不静默改系统设置。
 - 升级：**先退出旧版**，再打开新 exe；配置与数据沿用 `%AppData%\Zen`、`%LocalAppData%\Zen`。
 - 开机自启：`--autostart on | off | status`（写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `Zen` 值，`off` 撤销）。
 - 想同时开调试实例：`--debug-instance --data-dir <独立目录> --port 0`（跳过单实例互斥，不抢主程序焦点；配置/CA 请另配 `ZEN_PLUS_CONFIG_DIR` 与 `--ca-dir`）。
 - 自更新：内置检查 + 下载 + SHA256 校验 + 暂存，**不自动替换**正在运行的 exe；是否替换由你决定。
-- 旧版本（v0.4.0 / v0.3.0 / v0.2.0）资产保留在 Releases 页面供回退。
+- 旧版本（v0.4.3 / v0.4.1 / v0.4.0 / v0.3.0 / v0.2.0）资产保留在 Releases 页面供回退。
 
 ```powershell
 # 运行
-.\zen-plus-rs-v0.4.1-windows-x64.exe
+.\zen-plus-rs-v0.4.5-windows-x64.exe
 
 # 校验下载（应显示同一 SHA256）
-Get-FileHash -Algorithm SHA256 .\zen-plus-rs-v0.4.1-windows-x64.exe
+Get-FileHash -Algorithm SHA256 .\zen-plus-rs-v0.4.5-windows-x64.exe
 ```
 
 ### 自己编译（Windows）
@@ -127,7 +127,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 test --workspace --fea
 
 ### 版本策略
 
-ZEN-RS 使用自己的版本线（当前 **v0.4.1**），每个版本都在 Release 中写明更新内容，并同时上传最新成品 exe 与 `SHA256SUMS.txt`；版本号由构建写入程序（`--version` 可查）。对比基线版本写在本 README 与发布说明里。纯文档修订随 master 更新，不升版本、不发新 Release。
+ZEN-RS 使用自己的版本线（当前 **v0.4.5**），每个版本都在 Release 中写明更新内容，并同时上传最新成品 exe 与 `SHA256SUMS.txt`；版本号由构建写入程序（`--version` 可查）。对比基线版本写在本 README 与发布说明里。纯文档修订随 master 更新，不升版本、不发新 Release。
 
 ### License
 
@@ -219,19 +219,19 @@ Headless engine comparison, not the full GUI app; only 33k full_x and idle were 
 
 ### Download & get started
 
-**Latest v0.4.1 (2026-12-17)**: [Releases](https://github.com/wlfzsd/ZEN-RS/releases)
+**Latest v0.4.5 (2026-12-20)**: [Releases](https://github.com/wlfzsd/ZEN-RS/releases/tag/v0.4.5)
 
-- Grab `zen-plus-rs-v0.4.1-windows-x64.exe` (**21,413,376 bytes**); SHA256 `9e5c1ac2d0328b9b87f4f70ea1d28f3e07edf71b8a16c1551aa132d0c6729e41` (and `SHA256SUMS.txt` on the same page). This update is README-only: no source change, no version bump, no need to re-download.
+- Grab `zen-plus-rs-v0.4.5-windows-x64.exe` (**21,447,680 bytes**); SHA256 `72d8eee88d13b1f9b0be322f1c7efe01935bc68ca915cd6af3b76f67509213b6` (and `SHA256SUMS.txt` on the same page). v0.4.5 builds on v0.4.3 (skipping 0.4.4): custom filter subscriptions gain a Delete button.
 - Single runnable exe, no installer. Follow the UI prompt to trust the CA on first use; nothing silently changes system settings.
 - Upgrade: **exit the old version first**, then launch the new exe; config/data live in `%AppData%\Zen` / `%LocalAppData%\Zen`.
 - Autostart: `--autostart on | off | status` (writes the real `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `Zen`; `off` removes it).
 - Isolated test instance: `--debug-instance --data-dir <dir> --port 0` (skips the single-instance lock and never steals focus from your main window; also set `ZEN_PLUS_CONFIG_DIR` and `--ca-dir` for full isolation).
 - Self-update: checks, downloads, verifies SHA256 and stages the file — **never replaces the running exe on its own**.
-- Older assets (v0.4.0 / v0.3.0 / v0.2.0) stay on the Releases page for rollback.
+- Older assets (v0.4.3 / v0.4.1 / v0.4.0 / v0.3.0 / v0.2.0) stay on the Releases page for rollback.
 
 ```powershell
-.\zen-plus-rs-v0.4.1-windows-x64.exe
-Get-FileHash -Algorithm SHA256 .\zen-plus-rs-v0.4.1-windows-x64.exe
+.\zen-plus-rs-v0.4.5-windows-x64.exe
+Get-FileHash -Algorithm SHA256 .\zen-plus-rs-v0.4.5-windows-x64.exe
 ```
 
 ### Build from source (Windows)
@@ -253,7 +253,7 @@ For non-ASCII workspace paths, set an ASCII `CARGO_TARGET_DIR` first (see [docs/
 
 ### Versioning
 
-ZEN-RS keeps its own release line (currently **v0.4.1**). Every release lists its changes and ships the latest built exe plus `SHA256SUMS.txt`; the version is compiled into the binary (`--version`). The baseline version used for comparison is stated in this README and in the release notes. Docs-only revisions ride on `master` without a version bump or a new release.
+ZEN-RS keeps its own release line (currently **v0.4.5**). Every release lists its changes and ships the latest built exe plus `SHA256SUMS.txt`; the version is compiled into the binary (`--version`). The baseline version used for comparison is stated in this README and in the release notes. Docs-only revisions ride on `master` without a version bump or a new release.
 
 ### License
 
