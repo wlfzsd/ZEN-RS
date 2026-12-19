@@ -24,7 +24,7 @@
 - `filters::` 单元/渲染测试 **14 passed / 0 failed**（含 5 项新增删除测试）。
 - `zen-gui` 全量 **142 passed / 0 failed**。
 - `build.ps1 test --workspace --no-fail-fast`：110 套件，**1428 passed / 1 failed / 21 ignored**。唯一失败为既有 `zen-net` 的 `app::reload_tests::start_after_stop_reuses_engine_when_inputs_unchanged`；在未改基线 `f8ee2b9` 上同样失败（left: 3 right: 1），不在本版改动面，未修。
-- 独立 S4 复验 verdict：**PASS-WITH-RISK**；记录 `docs/verify/20261220_v045_s4.json`（`RECORD=PASS`，`CORPUS=PASS`）。
+- 独立 S4 复验 verdict：**PASS-WITH-RISK**；`RECORD=PASS`、`CORPUS=PASS`（复验记录保存在本轮工作区，未入库）。
 
 ### 已知限制
 
