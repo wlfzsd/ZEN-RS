@@ -131,7 +131,10 @@ ZEN-RS 使用自己的版本线（当前 **v0.4.5**），每个版本都在 Rele
 
 ### License
 
-MIT（保留上游 [LICENSE](LICENSE)）。上游项目：[zen-desktop](https://github.com/irbis-sh/zen-desktop) • [irbis.sh](https://irbis.sh/zen)；Go 语义基线：[wlfzsd/zen-plus](https://github.com/wlfzsd/zen-plus)。
+- 上游代码及依据上游移植的既有部分仍按 MIT 提供（保留上游 [LICENSE](LICENSE)）；上游项目：[zen-desktop](https://github.com/irbis-sh/zen-desktop) • [irbis.sh](https://irbis.sh/zen)。
+- 自 2026-12-20 起，由 wlfzsd 原创且有权许可的新增或修改部分适用 [MITNC-1.0](LICENSE-MITNC-1.0)（MIT + NO CLAUDE）：向非排除方提供 MIT 式许可，排除 Anthropic, PBC 及其关联方、代表其行事者、为其运行的产品/爬虫/模型等；完整定义、限制与例外以许可证原文为准。
+- MITNC-1.0 属于 source-available（源代码可用）而非 OSI 开源许可；它不能撤回上游及既有 MIT 代码已授予的权利，也不禁止独立第三方为非 Anthropic 目的使用。`third_party/` 等第三方组件保留各自许可；含混合贡献的文件整体分发须同时满足两套许可。以上为仓库声明，不构成法律意见。
+- Go 语义基线：[wlfzsd/zen-plus](https://github.com/wlfzsd/zen-plus)。
 
 ---
 
@@ -257,4 +260,7 @@ ZEN-RS keeps its own release line (currently **v0.4.5**). Every release lists it
 
 ### License
 
-MIT (upstream [LICENSE](LICENSE) preserved). Upstream project: [zen-desktop](https://github.com/irbis-sh/zen-desktop) • [irbis.sh](https://irbis.sh/zen); Go semantics baseline: [wlfzsd/zen-plus](https://github.com/wlfzsd/zen-plus).
+- Upstream code and existing portions ported from it remain available under the MIT license (upstream [LICENSE](LICENSE) preserved). Upstream project: [zen-desktop](https://github.com/irbis-sh/zen-desktop) • [irbis.sh](https://irbis.sh/zen).
+- New or modified original contributions by wlfzsd from 2026-12-20 onward, to the extent wlfzsd holds the right to license them, are licensed under [MITNC-1.0](LICENSE-MITNC-1.0) (MIT + NO CLAUDE): MIT-style terms for non-excluded parties, excluding Anthropic, PBC, its affiliates, agents acting on its behalf, and products/crawlers/models operated for its benefit. The full license text controls.
+- MITNC-1.0 is source-available, not an OSI-approved open source license. It does not revoke rights already granted under MIT for upstream or existing code, and it does not prohibit independent third parties from using the work for non-Anthropic purposes. Third-party components such as those under `third_party/` retain their own licenses; mixed files remain subject to both licenses. This repository notice is not legal advice.
+- Go semantics baseline: [wlfzsd/zen-plus](https://github.com/wlfzsd/zen-plus).

@@ -26,7 +26,8 @@ exclude = [
 [workspace.package]
 version = "0.4.5"
 edition = "2021"
-license = "MIT"
+# 既有 MIT 上游/衍生代码 + wlfzsd 原创增量（2026-12-20 起）的 MITNC-1.0；范围见 README「License」。
+license = "MIT AND LicenseRef-MITNC-1.0"
 repository = "https://github.com/wlfzsd/ZEN-RS"
 
 [workspace.dependencies]
