@@ -500,3 +500,117 @@ async fn h2_inbound_mirrors_client_hello_on_egress() {
 async fn h1_inbound_mirrors_client_hello_on_egress() {
     run_case("h1").await;
 }
+
+#[tokio::test]
+async fn h2_inbound_preserves_go_header_list_limit() {
+    let (ca_pem, cert_der, key_der) = shared_ca().clone();
+    let (origin_port, _origin_seen) =
+        spawn_recording_origin(&ca_pem, &cert_der, &key_der).await;
+    let ca_dir = tempfile::tempdir().expect("创建临时 MITM CA 目录失败");
+    let ca = CertAuthority::load_or_create(ca_dir.path()).expect("生成测试 MITM CA 失败");
+    let ca_der = ca.ca_der();
+    let proxy = ProxyHandle::start(ProxyOptions {
+        port: 0,
+        ignored_hosts: Vec::new(),
+        ca: Some(Arc::new(TestCa { ca })),
+        upstream: None,
+        timeouts: Default::default(),
+        filter: Arc::new(PassFilter),
+        stats: Arc::new(Stats::new()),
+        app_routing: None,
+    })
+    .await
+    .expect("代理启动失败");
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(ca_der))
+        .expect("把测试 MITM CA 加进信任库失败");
+    let mut client_cfg = zen_net::tls::client_config_builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    // 入站优先 h2；同时保留 http/1.1，让本用例的 h1-only 本地源站能完成镜像握手。
+    client_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+    let tcp = connect_tunnel(proxy.port(), origin_port).await;
+    let name = rustls::pki_types::ServerName::try_from("localhost").expect("非法测试域名");
+    let tls = tokio::time::timeout(Duration::from_secs(10), connector.connect(name, tcp))
+        .await
+        .expect("入站 TLS 握手超时")
+        .expect("入站 TLS 握手失败");
+    assert_eq!(
+        tls.get_ref().1.alpn_protocol(),
+        Some(&b"h2"[..]),
+        "本用例必须覆盖 h2 入站"
+    );
+
+    let (mut sender, conn) = hyper::client::conn::http2::handshake::<_, _, Empty<Bytes>>(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(tls),
+    )
+    .await
+    .expect("h2 客户端握手失败");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    // RFC 9113 的列表大小按解码后的 name.len + value.len + 32 计；这里的
+    // h2 客户端由 hyper 构造，不为这条 GET 补其它常规字段。total 因而能
+    // 精确落在 hyper/h2 的 `>=` 比较边界上，而不是只测一个宽松的大数。
+    let request_for = |path: &str, total: usize| {
+        let host = format!("localhost:{origin_port}");
+        // :method=GET、:scheme=https、:authority=host、:path=path
+        let base = 42 + 44 + (10 + host.len() + 32) + (5 + path.len() + 32);
+        let value_len = total
+            .checked_sub(base + "x-zen-probe".len() + 32)
+            .expect("列表总大小小于必有伪头与字段开销");
+        Request::builder()
+            .method("GET")
+            .uri(format!("https://localhost:{origin_port}{path}"))
+            .header("x-zen-probe", "a".repeat(value_len))
+            .body(Empty::<Bytes>::new())
+            .expect("构造 h2 请求失败")
+    };
+
+    // 16,384 是旧 hyper 默认首个触发 431 的列表大小；1,048,896 是 Go 默认
+    // 传入 h2 的 SETTINGS 值，而 h2-0.4.21 用 `>=`，所以本端可收到 L-1。
+    // 负例必须最后发送：431 由 h2 协议栈合成，并会重置该流。
+    for (total, expected) in [
+        (16_384usize, 200u16),
+        (1_048_895, 200),
+        (1_048_896, 431),
+    ] {
+        let response = tokio::time::timeout(
+            Duration::from_secs(30),
+            sender.send_request(request_for("/r431-header-limit", total)),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("列表大小 {total} 的 h2 请求超时"))
+        .unwrap_or_else(|e| panic!("列表大小 {total} 的 h2 请求失败: {e}"));
+        assert_eq!(
+            response.status().as_u16(),
+            expected,
+            "解码后列表大小 {total} 的 HTTP 状态"
+        );
+        if expected == 200 {
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .unwrap_or_else(|e| panic!("列表大小 {total} 读响应体失败: {e}"))
+                .to_bytes();
+            assert_eq!(
+                &body[..],
+                ORIGIN_BODY,
+                "列表大小 {total} 的请求应经过完整链路到源站"
+            );
+        } else {
+            assert!(
+                response.headers().is_empty(),
+                "h2 协议层 431 不应带任何响应头"
+            );
+        }
+    }
+
+    proxy.shutdown().await;
+}

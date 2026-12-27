@@ -302,6 +302,16 @@ const H2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
 ///   这里显式写成 250，避免与 Go 行为漂移。
 const H2_MAX_CONCURRENT_STREAMS: u32 = 250;
 
+/// h2 入站请求头列表上限（未压缩的 name + value + 每字段 32 字节）。
+///
+/// 依据: Go 原版内层 `http.Server.MaxHeaderBytes` 默认取 `http.DefaultMaxHeaderBytes`
+///   = 1 MiB；x/net/http2 为 HTTP/2 的列表计权加 10×32，得 1,048,896 B
+///   （golang.org/x/net@v0.56.0/http2/server.go:500-505、config.go:118-125）。
+///   hyper-1.13.1 的默认只有 16 KiB（src/proto/h2/server.rs:40,76），会让 Go 原版
+///   能接收的请求在到达过滤器前被本地 431 拒绝。
+/// 保留显式上限：这是边界保护，不是取消限制；Go 原版同样有上限。
+const H2_MAX_HEADER_LIST_SIZE: u32 = 1_048_896;
+
 /// 启动 MITM：取出客户端连接升级句柄 → spawn TLS 服务端 → 返回 200。
 ///
 /// 返回 `Ok(200 空体)` 后，hyper 会把 TCP 连接所有权交给 spawn 里的任务。
@@ -559,6 +569,8 @@ pub(crate) async fn start(
                     .keep_alive_timeout(H2_KEEP_ALIVE_INTERVAL)
                     // 见 H2_MAX_CONCURRENT_STREAMS：对齐 Go 内层 HTTP/2 默认值 250。
                     .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
+                    // 见 H2_MAX_HEADER_LIST_SIZE：保留上限并与 Go 内层默认值对齐。
+                    .max_header_list_size(H2_MAX_HEADER_LIST_SIZE)
                     .serve_connection(
                         TokioIo::new(InboundRecordingIo {
                             inner: tls_stream,
