@@ -1,8 +1,38 @@
-# status=active | date=2026-12-20 | verified_at=2026-12-20 00:20 | depends=Cargo.toml#sha256:6f95c2855ffcb865 | supersedes= | scope=ZEN-RS 版本更新日志（v0.2.0 起，最新发布 v0.4.5；发布流程见 docs/RELEASE_PROCESS.md）
+# status=active | date=2026-12-27 | verified_at=2026-12-27 10:22 | depends=Cargo.toml#sha256:5e278c159e29cac2 | supersedes= | scope=ZEN-RS 版本更新日志（v0.2.0 起，最新发布 v0.4.6；发布流程见 docs/RELEASE_PROCESS.md）
 
 # 更新日志（CHANGELOG）
 
 本文件记录 ZEN-RS 的版本更新。版本号三处一致：`Cargo.toml`（`[workspace.package] version`）↔ git tag `vX.Y.Z` ↔ GitHub Release tag；**每次发布 GitHub 必须同时上传该版本最新成品 exe 与 `SHA256SUMS.txt`**，具体步骤见 [`docs/RELEASE_PROCESS.md`](docs/RELEASE_PROCESS.md)。实测数字与口径详见 [`README.md`](README.md) 与 [`docs/COMPARISON_ZENDESKTOP.md`](docs/COMPARISON_ZENDESKTOP.md)。
+
+## v0.4.6 — 2026-12-27
+
+相对 **v0.4.5**（`42d362c`）的补丁更新：修复入站 HTTP/2 请求头列表被过早按 16 KiB 拒绝的问题。
+
+### 修复
+
+- **入站 HTTP/2 请求头列表上限与 Go 原版对齐（`crates/zen-net/src/proxy/mitm.rs`）**：
+  - hyper 默认的 16 KiB 请求头列表上限，会让较长但合法的 URL 查询参数请求在进入过滤规则前被 h2 协议栈直接返回 431（空的协议层响应，不经过过滤器）。
+  - 显式设置 `max_header_list_size` 为 1,048,896 字节（1 MiB 加 HTTP/2 每字段 32 字节计数，共 10×32；与 Go 原版默认一致）。超过上限的请求仍会被拒绝。
+  - 新增回归测试（`crates/zen-net/tests/h2_inbound_mirror_test.rs`）：16,384 与 1,048,895 字节请求通过完整代理链路到源站（200），1,048,896 字节返回协议层 431（空响应头）。
+- **版本**：`Cargo.toml` `[workspace.package] version` 0.4.5 → **0.4.6**，`Cargo.lock` 5 个 `zen-*` 包同步；`--version` → `zen-plus-rs 0.4.6`。
+
+### 验证摘要
+
+- 定向回归 `cargo test -p zen-net --test h2_inbound_mirror_test -- --test-threads=1`：**3 passed / 0 failed**（h1 与 h2 入站镜像、头列表边界回归）。
+- 发布构建（隔离 target `E:\zen-rs\zen-target-release-v0.4.6`，`build.ps1 build --release`）：EXIT=0；产物 `zen-plus-rs-v0.4.6-windows-x64.exe`，**21,447,680 字节**，SHA256 `8cc9425dcbb5f69871648f694ad31d862a2203f51901f2492051bab4288eb80d`。
+- CLI 冒烟：`--version` → `zen-plus-rs 0.4.6`（exit 0）；`--help` → exit 0；未知参数 → exit 2。
+- 用户端实测：原本触发 431 的抖音评论请求恢复正常（用户 2026-12-27 反馈）。
+
+### 未包含 / 已知限制
+
+- 上限仍为 1,048,896 字节，超过这个大小的请求仍会被拒绝；没有取消限制。
+- 本次没有重新跑全量工作区测试、长时间稳定性或高并发压测；只在 v0.4.6 上做了定向回归、发布构建和 CLI 冒烟。
+- 其它已知限制沿用 v0.4.5 的说明。
+
+### 升级与回退
+
+- 升级：从 [Releases](https://github.com/wlfzsd/ZEN-RS/releases/tag/v0.4.6) 下载 `zen-plus-rs-v0.4.6-windows-x64.exe`（21,447,680 字节），用 `SHA256SUMS.txt` 校验 SHA256 → 退出正在运行的 ZEN-RS → 保留旧 exe 备份后替换 → 启动。
+- 回退：退出 0.4.6，重新运行旧 exe（v0.4.5 等旧资产仍在 Releases）。配置/数据目录 `%AppData%\Zen`、`%LocalAppData%\Zen` 与旧版兼容。
 
 ## v0.4.5 — 2026-12-20
 
