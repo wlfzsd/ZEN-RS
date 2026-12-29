@@ -782,8 +782,9 @@ impl ProxyCtx {
     ///
     /// 语义约束（任务口径）：
     /// - **有界**：只重试 1 次，且只对镜像路径生效（非镜像失败原样返回）；
-    /// - **换参数**：重试用 [`MirrorSpec::conservative`]（去掉 GREASE/cookie/
-    ///   compress_certificate/ECH 等可选扩展），`key_share` 每次握手现生成；
+    /// - **不降级指纹**：重试仍用同一份 Chrome 镜像参数 [`MirrorSpec`]（含 GREASE/
+    ///   ALPS/ECH 等），`key_share` 与随机数每次握手现生成；不再使用
+    ///   [`MirrorSpec::conservative`]——降级后的 ClientHello 明显不是 Chrome，会被指纹识别；
     /// - **不掩盖失败**：两次都失败时返回的错误串同时带首次与重试原因，日志也分别记录；
     /// - **有总上限**：重试只拿握手预算的 1/4（默认 5s），首握＋重拨＋重试合计不超过
     ///   1.25×`timeouts.tls_handshake`（默认 25s）。改前首握超时后重试仍给全额 20s，
@@ -836,7 +837,7 @@ impl ProxyCtx {
             )) as BoxErr);
         }
         let retry_budget = retry_cap.min(total_left);
-        zlog_warn!("镜像 TLS 握手 {host} 首次失败，准备保守 ClientHello 重试 1 次: {first}");
+        zlog_warn!("镜像 TLS 握手 {host} 首次失败，准备同款 Chrome 镜像 ClientHello 重拨重试 1 次: {first}");
         // 重试必须重拨：失败握手已把旧字节流写脏，不能在同一条流上重来。
         // 重拨与重试握手都吃同一份剩余预算：超了就按超时如实报错，不叠加新预算。
         let redial_started = std::time::Instant::now();
@@ -883,10 +884,9 @@ impl ProxyCtx {
             }
         };
         let handshake_budget = retry_budget.saturating_sub(redial_started.elapsed());
-        let conservative = Arc::new(spec.conservative());
         let retry_started = std::time::Instant::now();
         let retry_result = tls_mimic::with_spec(
-            Some(conservative),
+            Some(spec),
             self.tls_connect_with_timeout(stream, host, handshake_budget),
         )
         .await;
@@ -918,7 +918,7 @@ impl ProxyCtx {
                     host,
                     port,
                     format!(
-                        "镜像 TLS 握手 {host} 首次失败: {first}；重试（保守 ClientHello）仍失败: {second}{hint}"
+                        "镜像 TLS 握手 {host} 首次失败: {first}；重试（同款 Chrome 镜像 ClientHello）仍失败: {second}{hint}"
                     ),
                     second,
                 )) as BoxErr)
@@ -2423,7 +2423,9 @@ async fn forward_h2(
     // P2：把入站 HEADERS 观察到的伪头/常规头顺序与优先级字段带给 vendor 版 h2 的编码器
     // （`HeaderOrder` 扩展）。抽成函数是为了让 P1 的 RST 重试路径与主路径用同一份注入逻辑
     // （含 `ZEN_H2_NO_STYLE` 诊断开关），否则重试请求会悄悄丢掉镜像样式、A/B 不可比。
-    apply_h2_style(&mut request, &prefs, !no_request_body);
+    // 2026-12-29：END_STREAM 并入 HEADERS 的根因修复已在位，恢复 Chrome 的 HEADERS
+    // PRIORITY 字段（无体请求也带），与 Chrome 实测一致；RST 回归见指纹审计文档。
+    apply_h2_style(&mut request, &prefs, true);
     zlog_debug!(
         "出站 HTTP/2 到 {host}:{port}（源站 ALPN=h2，SETTINGS 跟随入站: {:?}）",
         prefs
@@ -2591,8 +2593,9 @@ async fn forward_h2(
 /// 优先级字段），用于判定 bilibili s1 的 `RST_STREAM(INTERNAL_ERROR)` 是否由优先级字段触发。
 /// 默认不设＝行为不变。
 ///
-/// `with_priority`（2026-12-14 根因修复）：无体请求传 `false`——实测该形态下保留 PRIORITY
-/// 字段仍有约 12% RST（见 `docs/H2_RST_ROOTCAUSE.md`），去掉后 0/200。
+/// `with_priority`：2026-12-14 曾因无体请求约 12% RST 而传 `false`（`docs/H2_RST_ROOTCAUSE.md`）；
+/// 当时 END_STREAM 并入 HEADERS 的根因修复已落地，2026-12-29 起恢复 `true`（Chrome 的
+/// HEADERS 带 PRIORITY 字段），RST 是否复发按真机实测复核。
 fn apply_h2_style<B>(request: &mut Request<B>, prefs: &h2_egress::H2Prefs, with_priority: bool) {
     if std::env::var_os("ZEN_H2_NO_STYLE").is_none() {
         if let Some(style) = h2_style::current_style().or_else(|| h2_style::fallback_style(prefs)) {
@@ -2637,8 +2640,8 @@ async fn h2_retry_after_rst(
         .await
         .map_err(|_| boxed_err(format!("h2 RST 重试等待 h2 握手超时（{header_timeout:?}）")))??;
     let mut request = build_h2_request(info, empty_body())?;
-    // 重试只对空体 GET/HEAD 生效（调用方判据 `retryable_body`），因此固定无体语义。
-    apply_h2_style(&mut request, prefs, false);
+    // 重试只对空体 GET/HEAD 生效（调用方判据 `retryable_body`）；样式与主路径一致（含 PRIORITY）。
+    apply_h2_style(&mut request, prefs, true);
     match tokio::time::timeout(
         header_timeout,
         h2_egress::send_on(&mut sender, request, None, true),

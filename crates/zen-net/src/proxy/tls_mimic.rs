@@ -8,11 +8,13 @@
 //! （旧版为 ALPN 去 h2、丢 PSK/ECH、丢弃本端算不出密钥共享的组），拨出站时再
 //! `ApplyPreset`（`uptls.go:280-295`）按 spec 重新生成 ClientHello。
 //!
-//! **2026-12-15 当前实际策略**（与旧版 Go 裁剪不同处均有实测/协议依据，见各方法注释）：
+//! **2026-12-29 当前实际策略**（与旧版 Go 裁剪不同处均有实测/协议依据，见各方法注释）：
 //! - ALPN 不裁（P1 起出站协议跟随入站协商结果，旧"去 h2"已不适用）；
-//! - ALPS（`application_settings`，0x44cd/0x4469）默认丢弃（2026-12-10 Google/YouTube 502 根因修复）；
+//! - ALPS（`application_settings`）默认保留，旧码点 0x4469 改写为 0x44cd；源站回 ALPS 时
+//!   按 RFC 发送客户端 EncryptedExtensions（HTTP/2 空设置）——Google/YouTube 与 Chrome 实测通过；
 //! - PSK / early_data 丢弃；ECH 保留并改写为 GREASE 式载荷（对齐 Go utls 实测行为）；
-//! - 曲线/keyshare 只保留 ring 能算的 X25519 / P-256 / P-384（P-521、X25519MLKEM768 等裁剪）。
+//! - 曲线/keyshare 保留 X25519 / X25519MLKEM768(4588) / P-256 / P-384 与 GREASE
+//!   （P-521、X25519MLKEM768 等裁剪）；4588 的密钥共享按 RFC 10024 生成 1216 字节。
 //!
 //! rustls 做不到这件事：它的扩展集合由强类型 `ClientExtensions` 固定
 //! （rustls-0.23.48 `src/msgs/handshake.rs:879-982`），顺序只能按 `order_seed`
@@ -36,7 +38,7 @@
 //! | 只保留扩展/套件/曲线顺序 | `uptls.go:119-136` | [`MirrorSpec::parse`] |
 //! | ALPN 保持客户端原样（P1 起出站协议跟随入站协商，不再摘 h2） | `uptls.go:228-247`（旧行为对应"出站固定 h1"，已不适用） | [`MirrorSpec::parse`] 不再裁剪 |
 //! | 丢 PSK / early_data，保留 ECH（GREASE 化载荷） | `uptls.go:138-170`、`uptls.go:280-295` | [`MirrorSpec::drop_credentials`]、`grease_ech` |
-//! | ALPS 默认丢弃（Google 502 根因修复） | 2026-12-10 实测（`docs/H2_EGRESS_RC2_ALPS.md`） | [`MirrorSpec::drop_application_settings`] |
+//! | ALPS 默认保留（0x4469→0x44cd，回客户端 EncryptedExtensions） | 2026-12-29 实测；旧 502 根因是源站回 ALPS 后客户端未应答 | [`MirrorSpec::drop_application_settings`]、`tls13_finish` |
 //! | 只留本端能算的组 | `uptls.go:178-214` | [`MirrorSpec::trim_groups`] |
 //! | 每次握手重新生成 spec（keyshare 不能复用） | `uptls.go:326-337` | 每次 `connect` 都新建 `KeyShares` |
 //! | 抓不到 hello → 回退本端默认 TLS | `uptls.go:331-337` | `server.rs::tls_connect` 的 `None` 分支 |
@@ -53,7 +55,7 @@ use std::sync::Arc;
 use rustls::client::WebPkiServerVerifier;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use zen_core::zlog_debug;
+use zen_core::{zlog_debug, zlog_info};
 
 // ===========================================================================
 // 常量
@@ -110,6 +112,8 @@ const EXT_APPLICATION_SETTINGS_OLD: u16 = 0x4469;
 const GROUP_P256: u16 = 0x0017;
 const GROUP_P384: u16 = 0x0018;
 const GROUP_X25519: u16 = 0x001d;
+/// X25519MLKEM768（RFC 10024；Chrome 158 默认首个非 GREASE 组）：0x11ec。
+const GROUP_X25519_MLKEM768: u16 = 0x11ec;
 
 // TLS 1.3 套件
 const TLS13_AES_128_GCM_SHA256: u16 = 0x1301;
@@ -538,7 +542,7 @@ impl MirrorSpec {
         Ok(spec)
     }
 
-    /// 生产裁剪顺序：丢凭证（PSK/early_data）→ 裁曲线/keyshare → 丢 ALPS（默认）。
+    /// 生产裁剪顺序：丢凭证（PSK/early_data）→ 裁曲线/keyshare → ALPS（默认 keep）。
     fn finish_parse(&mut self) -> MResult<()> {
         self.drop_credentials();
         // P1：ALPN 不裁剪（原来摘 h2 是因为出站固定 h1）。出站协议由源站协商结果
@@ -550,29 +554,26 @@ impl MirrorSpec {
 
     /// ★2026-12-10 RC2 根因修复：默认**丢弃 ALPS**（`application_settings`）扩展。
     ///
-    /// 为什么需要：镜像 ClientHello 里带着 Chrome 的 ALPS 原文时，Google 系源站在握手刚完成
-    /// 就回 `alert(unexpected_message(10))`（实测：YouTube 整页 502、视频不起播）。ALPS 让服务端
-    /// 在握手期就拿到"客户端将如何说 h2 设置"的声明，而我们的出站 h2 栈不是 Chrome，声明与
-    /// 实际行为对不上即被拒。**丢弃 ALPS 后 35 次口径全部恢复起播**（证据与 A/B 表见
-    /// `docs/H2_EGRESS_RC2_ALPS.md`）。
+    /// 历史：只保留 ClientHello 的 ALPS 而不回客户端 EncryptedExtensions 时，BoringSSL 源站
+    /// （Google/YouTube）会在握手刚完成时回 `alert(unexpected_message(10))`（实测整页 502）。
+    /// 2026-12-29 起 `tls13_finish` 已按 ALPS 规范在服务端 Finished 后回客户端
+    /// EncryptedExtensions（HTTP/2 空设置，与 Chrome 一致），默认改为 `keep` 以逐项镜像
+    /// Chrome 的扩展列表（JA3/JA4 扩展数 17、含 17613）。
     ///
-    /// 代价：出站 JA3 的扩展列表会少一项（17613 / 旧版 17513），与"逐项镜像 Chrome"存在张力；
-    /// 量化差异与备选修法（按 ALPS 声明发真实 SETTINGS，见 RC2-B）同见该文档。
-    ///
-    /// 诊断开关 `ZEN_HELLO_ALPS=keep|empty|zerovec`：`keep` 保留原样（复现 502 用），
-    /// 不设或其它值＝`drop`（生产默认）。
+    /// 诊断开关 `ZEN_HELLO_ALPS=drop|empty|zerovec|keep`：不设＝`keep`（生产默认）；
+    /// 诊断旧行为可设 `drop`（会少一项扩展，JA3/JA4 与 Chrome 不一致）。
     fn drop_application_settings(&mut self) {
         let mode = std::env::var("ZEN_HELLO_ALPS")
-            .unwrap_or_else(|_| "drop".to_string())
+            .unwrap_or_else(|_| "keep".to_string())
             .to_lowercase();
         self.apply_alps_policy(&mode);
     }
 
     /// ALPS 策略本体（纯函数，单测直接覆盖；env 只在上面的 `drop_application_settings` 读）。
     ///
-    /// - `keep`：原样保留（仅诊断，用于复现 Google/YouTube 502）；
+    /// - `keep`：原样保留（生产默认；配合 `tls13_finish` 的客户端 EncryptedExtensions 应答）；
     /// - `empty` / `zerovec`：清空 ALPS 载荷 / 置 `00 00`（仅诊断；Google 仍 502，见 `H2_EGRESS_RC2_ALPS.md`）；
-    /// - 其它（含不设、`drop`）：移除 0x44cd 与 0x4469（生产默认）。
+    /// - 其它（含 `drop`）：移除 0x44cd 与 0x4469（旧行为/诊断）。
     ///
     /// 返回被移除的扩展个数。
     fn apply_alps_policy(&mut self, mode: &str) -> usize {
@@ -707,7 +708,7 @@ impl MirrorSpec {
     /// 回退本端默认 TLS（与 Go `extractMimicSpec` 返回 nil 同一条路径）。
     fn trim_groups(&mut self) -> MResult<()> {
         let usable = |g: u16| -> bool {
-            matches!(g, GROUP_X25519 | GROUP_P256 | GROUP_P384) || is_grease(g)
+            matches!(g, GROUP_X25519 | GROUP_X25519_MLKEM768 | GROUP_P256 | GROUP_P384) || is_grease(g)
         };
 
         if !self.groups.is_empty() {
@@ -737,7 +738,7 @@ impl MirrorSpec {
                 .groups
                 .iter()
                 .copied()
-                .find(|g| matches!(*g, GROUP_X25519 | GROUP_P256 | GROUP_P384))
+                .find(|g| matches!(*g, GROUP_X25519 | GROUP_X25519_MLKEM768 | GROUP_P256 | GROUP_P384))
             {
                 self.keyshare_groups.push(group);
             }
@@ -1008,7 +1009,9 @@ impl MirrorSpec {
         out
     }
 
-    /// 保守版镜像参数：**只用于首次镜像握手失败后的 1 次重试**，不参与正常路径。
+    /// 保守版镜像参数：保留作诊断/单测对照，**不参与正常路径与重试链路**。
+    /// （重试若换成这份保守 hello 会丢掉 GREASE/ALPS/ECH 等，指纹立刻从 Chrome 变成
+    ///   通用 TLS 客户端；`tls_retry` 现改为用同一份 Chrome 镜像 spec 重拨重试。）
     ///
     /// 为什么需要它：镜像 hello 逐字节重放客户端指纹，其中有些内容对"本端要连的那台
     /// 源站/中间盒"未必友好（GREASE 随机值、ECH 密文、compress_certificate、HRR
@@ -1890,6 +1893,13 @@ fn md5(data: &[u8]) -> [u8; 16] {
 enum ShareKey {
     /// 真协商用的临时私钥。
     Ecdh(ring::agreement::EphemeralPrivateKey),
+    /// X25519MLKEM768 混合组（RFC 10024，组号 0x11ec）：ML-KEM-768 解封装私钥＋
+    /// X25519 临时私钥；`mlkem_public` 是已序列化的 ML-KEM-768 封装公钥（1184 字节）。
+    Hybrid {
+        mlkem_decap: Box<ml_kem::DecapsulationKey<ml_kem::MlKem768>>,
+        mlkem_public: Vec<u8>,
+        x25519: ring::agreement::EphemeralPrivateKey,
+    },
     /// GREASE 占位：只有 1 字节随机填充。
     Grease(Vec<u8>),
 }
@@ -1900,26 +1910,45 @@ struct KeyShares {
 }
 
 impl KeyShares {
+    /// 为一组生成共享材料（`generate` 与 HRR 后的 `generate_group` 共用）。
+    fn generate_one(group: u16, rng: &ring::rand::SystemRandom) -> MResult<ShareKey> {
+        use ring::rand::SecureRandom as _;
+        if is_grease(group) {
+            // GREASE 共享：1 字节随机填充（uTLS/Chrome 的形态就是 1 字节）。
+            let mut fill = [0u8; 1];
+            rng.fill(&mut fill)
+                .map_err(|_| MimicError::Crypto("生成 GREASE 填充失败".into()))?;
+            return Ok(ShareKey::Grease(fill.to_vec()));
+        }
+        if group == GROUP_X25519_MLKEM768 {
+            use ml_kem::kem::{Kem as _, KeyExport as _};
+            let (mlkem_decap, mlkem_ek) = ml_kem::MlKem768::generate_keypair();
+            let mlkem_public = mlkem_ek.to_bytes().as_slice().to_vec();
+            let x25519 = ring::agreement::EphemeralPrivateKey::generate(
+                &ring::agreement::X25519,
+                rng,
+            )
+            .map_err(|_| MimicError::Crypto("生成 X25519 临时密钥失败".into()))?;
+            return Ok(ShareKey::Hybrid {
+                mlkem_decap: Box::new(mlkem_decap),
+                mlkem_public,
+                x25519,
+            });
+        }
+        let alg = group_agreement_alg(group).ok_or_else(|| {
+            MimicError::Unsupported(format!("密钥共享组 0x{group:04x} 无可用算法"))
+        })?;
+        let key = ring::agreement::EphemeralPrivateKey::generate(alg, rng)
+            .map_err(|_| MimicError::Crypto("生成临时密钥失败".into()))?;
+        Ok(ShareKey::Ecdh(key))
+    }
+
     /// 按 spec 的 key_share 请求顺序生成共享。
     fn generate(spec: &MirrorSpec) -> MResult<Self> {
-        use ring::rand::SecureRandom as _;
         let rng = ring::rand::SystemRandom::new();
         let mut keys = Vec::new();
         for group in spec.keyshare_groups() {
-            if is_grease(*group) {
-                // GREASE 共享：1 字节随机填充（uTLS/Chrome 的形态就是 1 字节）。
-                let mut fill = [0u8; 1];
-                rng.fill(&mut fill)
-                    .map_err(|_| MimicError::Crypto("生成 GREASE 填充失败".into()))?;
-                keys.push((*group, ShareKey::Grease(fill.to_vec())));
-                continue;
-            }
-            let alg = group_agreement_alg(*group).ok_or_else(|| {
-                MimicError::Unsupported(format!("密钥共享组 0x{group:04x} 无可用算法"))
-            })?;
-            let key = ring::agreement::EphemeralPrivateKey::generate(alg, &rng)
-                .map_err(|_| MimicError::Crypto("生成临时密钥失败".into()))?;
-            keys.push((*group, ShareKey::Ecdh(key)));
+            keys.push((*group, Self::generate_one(*group, &rng)?));
         }
         Ok(Self { keys })
     }
@@ -1935,6 +1964,21 @@ impl KeyShares {
                         .map_err(|_| MimicError::Crypto("计算公钥失败".into()))?;
                     out.push((*group, pubkey.as_ref().to_vec()));
                 }
+                ShareKey::Hybrid {
+                    mlkem_public,
+                    x25519,
+                    ..
+                } => {
+                    // RFC 10024 §4：客户端共享 = ML-KEM-768 封装公钥(1184) || X25519 公钥(32)。
+                    let x_pub = x25519
+                        .compute_public_key()
+                        .map_err(|_| MimicError::Crypto("计算 X25519 公钥失败".into()))?;
+                    let mut pubkey =
+                        Vec::with_capacity(mlkem_public.len() + x_pub.as_ref().len());
+                    pubkey.extend_from_slice(mlkem_public);
+                    pubkey.extend_from_slice(x_pub.as_ref());
+                    out.push((*group, pubkey));
+                }
                 ShareKey::Grease(fill) => out.push((*group, fill.clone())),
             }
         }
@@ -1942,12 +1986,12 @@ impl KeyShares {
     }
 
     /// 取出某一组的临时私钥（HRR 之后重新握手时也要用同一套逻辑）。
-    fn take(&mut self, group: u16) -> Option<ring::agreement::EphemeralPrivateKey> {
+    fn take(&mut self, group: u16) -> Option<ShareKey> {
         let pos = self.keys.iter().position(|(g, _)| *g == group)?;
         match self.keys.remove(pos).1 {
-            ShareKey::Ecdh(key) => Some(key),
             // GREASE 组没有私钥；服务端不会选它，走到这里说明服务端行为异常。
             ShareKey::Grease(_) => None,
+            key => Some(key),
         }
     }
 
@@ -1966,14 +2010,52 @@ fn group_agreement_alg(group: u16) -> Option<&'static ring::agreement::Algorithm
 }
 
 fn agree(
-    private: ring::agreement::EphemeralPrivateKey,
+    private: ShareKey,
     group: u16,
     peer_public: &[u8],
 ) -> MResult<Vec<u8>> {
+    if let ShareKey::Hybrid {
+        mlkem_decap,
+        x25519,
+        ..
+    } = private
+    {
+        // RFC 10024 §4：服务端共享 = ML-KEM-768 密文(1088) || X25519 公钥(32)，共 1120 字节；
+        // 共享密钥 = ML-KEM 共享密钥(32) || X25519 共享密钥(32)，共 64 字节。
+        const MLKEM_CT_LEN: usize = 1088;
+        if peer_public.len() != MLKEM_CT_LEN + 32 {
+            return Err(MimicError::Crypto(format!(
+                "X25519MLKEM768 服务端共享长度 {} 非法（应为 {}）",
+                peer_public.len(),
+                MLKEM_CT_LEN + 32
+            )));
+        }
+        use ml_kem::kem::Decapsulate as _;
+        let (ct_bytes, x_peer) = peer_public.split_at(MLKEM_CT_LEN);
+        let ct: ml_kem::Ciphertext<ml_kem::MlKem768> = ct_bytes
+            .try_into()
+            .map_err(|_| MimicError::Crypto("X25519MLKEM768 密文长度非法".into()))?;
+        let mlkem_ss = mlkem_decap.decapsulate(&ct);
+        let x_peer = ring::agreement::UnparsedPublicKey::new(&ring::agreement::X25519, x_peer);
+        let x_ss = ring::agreement::agree_ephemeral(x25519, &x_peer, |secret| secret.to_vec())
+            .map_err(|_| MimicError::Crypto("X25519 协商失败（X25519MLKEM768）".into()))?;
+        let mut shared = Vec::with_capacity(64);
+        shared.extend_from_slice(mlkem_ss.as_slice());
+        shared.extend_from_slice(&x_ss);
+        return Ok(shared);
+    }
     let alg = group_agreement_alg(group)
         .ok_or_else(|| MimicError::Unsupported(format!("密钥共享组 0x{group:04x} 无可用算法")))?;
+    let key = match private {
+        ShareKey::Ecdh(key) => key,
+        ShareKey::Grease(_) | ShareKey::Hybrid { .. } => {
+            return Err(MimicError::Crypto(format!(
+                "组 0x{group:04x} 没有可用的 ECDH 私钥"
+            )))
+        }
+    };
     let peer = ring::agreement::UnparsedPublicKey::new(alg, peer_public);
-    ring::agreement::agree_ephemeral(private, &peer, |secret| secret.to_vec())
+    ring::agreement::agree_ephemeral(key, &peer, |secret| secret.to_vec())
         .map_err(|_| MimicError::Crypto(format!("ECDH 协商失败（组 0x{group:04x}）")))
 }
 
@@ -2074,10 +2156,10 @@ fn parse_certificate_12(body: &[u8]) -> MResult<Vec<CertificateDer<'static>>> {
     Ok(out)
 }
 
-/// CompressedCertificate（RFC 8879）：`context` 只在 TLS 1.3 存在。
+/// CompressedCertificate（RFC 8879）：`algorithm(2) + uncompressed_length(3) +
+/// compressed_certificate_message<1..2^24-1>`，**没有** Certificate 消息的 `context` 字段。
 fn parse_compressed_certificate(body: &[u8]) -> MResult<Vec<CertificateDer<'static>>> {
     let mut r = Reader::new(body);
-    let _context = r.vec_u8()?;
     let algorithm = r.u16()?;
     let uncompressed_len = r.u24()?;
     let compressed_len = r.u24()?;
@@ -2240,13 +2322,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
 impl KeyShares {
     /// 只为一组生成临时密钥（HRR 之后重发 ClientHello2 用）。
     fn generate_group(group: u16) -> MResult<Self> {
-        let alg = group_agreement_alg(group).ok_or_else(|| {
-            MimicError::Unsupported(format!("密钥共享组 0x{group:04x} 无可用算法"))
-        })?;
-        let key = ring::agreement::EphemeralPrivateKey::generate(alg, &ring::rand::SystemRandom::new())
-            .map_err(|_| MimicError::Crypto("生成临时密钥失败".into()))?;
+        let rng = ring::rand::SystemRandom::new();
+        let key = Self::generate_one(group, &rng)?;
         Ok(Self {
-            keys: vec![(group, ShareKey::Ecdh(key))],
+            keys: vec![(group, key)],
         })
     }
 }
@@ -2386,24 +2465,43 @@ fn parse_server_alpn(data: Option<&[u8]>) -> MResult<Option<Vec<u8>>> {
     Ok(chosen)
 }
 
-/// TLS 1.3 EncryptedExtensions 里只关心 ALPN：返回源站选中的协议（`None`＝没回 ALPN）。
+/// TLS 1.3 EncryptedExtensions 的解析结果。
+struct EncryptedExtensions {
+    /// 源站选中的 ALPN（`None`＝没回 ALPN）。
+    alpn: Option<Vec<u8>>,
+    /// 源站是否回了 application_settings（ALPS）及其使用的扩展码点。
+    alps: Option<u16>,
+}
+
+/// 解析 TLS 1.3 EncryptedExtensions：ALPN 与 ALPS 应答。
 ///
 /// P1 起出站协议跟随入站协商：镜像 ALPN 已与入站客户端一致（不再摘 h2），源站选
 /// `h2` 就走 h2 出站，选 `http/1.1` 就走 h1。其他协议本端说不了，仍按协议错误失败。
-fn check_encrypted_extensions(body: &[u8]) -> MResult<Option<Vec<u8>>> {
+///
+/// ALPS（application_settings）：客户端在 ClientHello 里枚举支持 ALPS 的 ALPN
+/// 协议，源站在 EncryptedExtensions 回 application_settings 后，客户端**必须**在
+/// 服务端 Finished 之后、自己 Finished 之前回一条客户端 EncryptedExtensions
+/// （见 `tls13_finish`）。不回会被 BoringSSL 源站判 unexpected_message。
+fn check_encrypted_extensions(body: &[u8]) -> MResult<EncryptedExtensions> {
     let mut r = Reader::new(body);
     let total = r.u16()? as usize;
     let raw = r.bytes(total)?;
     let mut er = Reader::new(raw);
     let mut negotiated = None;
+    let mut alps = None;
     while er.remaining() > 0 {
         let id = er.u16()?;
         let data = er.vec_u16()?;
         if id == EXT_ALPN {
             negotiated = parse_server_alpn(Some(data))?;
+        } else if id == EXT_APPLICATION_SETTINGS || id == EXT_APPLICATION_SETTINGS_OLD {
+            alps = Some(id);
         }
     }
-    Ok(negotiated)
+    Ok(EncryptedExtensions {
+        alpn: negotiated,
+        alps,
+    })
 }
 
 /// TLS 1.3 服务端 flight：EncryptedExtensions / Certificate / CertificateVerify /
@@ -2429,12 +2527,23 @@ where
     let mut want_client_cert = false;
     // P1：源站 ALPN 决定出站协议（h2/h1），交给 `MirrorStream::alpn_protocol` 读取。
     let mut negotiated_alpn: Option<Vec<u8>> = None;
+    // 源站回了 ALPS 时记下其码点，用于回客户端 EncryptedExtensions。
+    let mut alps_ack: Option<u16> = None;
 
     loop {
         let th_before = conn.transcript_hash(hash);
         let (typ, body) = conn.read_handshake().await?;
+        zlog_debug!(
+            "[hello] TLS1.3 服务端握手消息 host={server_name} typ=0x{typ:02x} len={} head={}",
+            body.len(),
+            hex(&body[..body.len().min(16)])
+        );
         match typ {
-            HS_ENCRYPTED_EXTENSIONS => negotiated_alpn = check_encrypted_extensions(&body)?,
+            HS_ENCRYPTED_EXTENSIONS => {
+                let ee = check_encrypted_extensions(&body)?;
+                negotiated_alpn = ee.alpn;
+                alps_ack = ee.alps;
+            }
             // 源站要客户端证书：本端没有，按 RFC 8446 §4.4.2 发空 Certificate。
             HS_CERTIFICATE_REQUEST => want_client_cert = true,
             HS_CERTIFICATE => {
@@ -2478,17 +2587,42 @@ where
         }
     }
 
+    // 应用流量密钥的 transcript 口径＝**服务端 Finished 之后**（RFC 8446 §7.1：
+    // `[sender]_application_traffic_secret_0` 用 ServerFinished 处的 transcript hash）。
+    // 必须在写客户端 EncryptedExtensions / Certificate / Finished **之前**取。
+    let th_app = conn.transcript_hash(hash);
+
+    if let Some(codepoint) = alps_ack {
+        // ALPS：只有客户端 ClientHello 提供过该码点，源站才允许应答；应答后客户端
+        // 必须回一条客户端 EncryptedExtensions：u16 扩展总长 + [u16 码点 + u16 长度 + 数据]。
+        // Chrome for HTTP/2 的本地应用设置数据为空（Chromium http_network_session.cc：
+        // `application_settings_[NextProto::kProtoHTTP2] = {}`），因此 body 为
+        // `00 04 <码点> 00 00`。
+        let offered = spec
+            .extensions
+            .iter()
+            .any(|(id, _)| (*id == EXT_APPLICATION_SETTINGS || *id == EXT_APPLICATION_SETTINGS_OLD) && *id == codepoint);
+        if !offered {
+            return Err(MimicError::Protocol(format!(
+                "源站回了客户端未提供的 application_settings 码点 0x{codepoint:04x}"
+            )));
+        }
+        let mut body = Vec::with_capacity(6);
+        body.extend_from_slice(&4u16.to_be_bytes());
+        body.extend_from_slice(&codepoint.to_be_bytes());
+        body.extend_from_slice(&0u16.to_be_bytes());
+        conn.write_handshake(HS_ENCRYPTED_EXTENSIONS, &body).await?;
+        zlog_info!(
+            "[hello] ALPS 应答：host={server_name} 码点=0x{codepoint:04x}，已发送客户端 EncryptedExtensions"
+        );
+    }
+
     if want_client_cert {
         conn.write_handshake(HS_CERTIFICATE, &[0x00, 0x00, 0x00, 0x00])
             .await?;
     }
     let th = conn.transcript_hash(hash);
     let client_finished = ks.finished(&ks.client_hs_secret, &th);
-    // 应用流量密钥的 transcript 口径＝**服务端 Finished 之后**（RFC 8446 §7.1：
-    // `[sender]_application_traffic_secret_0` 用 ServerFinished 处的 transcript hash）。
-    // 这里必须用写 client Finished **之前**的 th——写成之后会多一条客户端 Finished，
-    // 读密钥就与源站对不上（真实站点上表现为"记录解密/校验失败"）。
-    let th_app = th.clone();
     conn.write_handshake(HS_FINISHED, &client_finished).await?;
 
     let client_ap = ks.app_secret(b"c ap traffic", &th_app);
@@ -2600,7 +2734,7 @@ where
     conn.write_cleartext_handshake(HS_CLIENT_KEY_EXCHANGE, &cke)
         .await?;
 
-    let shared = agree(private, group, &peer_point)?;
+    let shared = agree(ShareKey::Ecdh(private), group, &peer_point)?;
     let master = if sh.ext(EXT_EXTENDED_MASTER_SECRET).is_some() {
         // RFC 7627：session_hash = 到 ClientKeyExchange（含）为止的握手消息哈希。
         let session_hash = conn.transcript_hash(hash);
@@ -3237,11 +3371,18 @@ mod tests {
         out
     }
 
-    /// 裁剪后的 JA3：GREASE 剔除、PSK 已丢（**ECH 保留**，对齐 Go 实测行为）、ALPN 原样保留。
+    /// 裁剪后的 JA3：GREASE 剔除、PSK 已丢（**ECH 保留**，对齐 Go 实测行为）、ALPN 原样保留、
+    /// **ALPS 保留**（生产默认 keep：测试 hello 用旧码点 0x4469=17513，JA3 里带 17513；
+    /// 与真实 Chrome 一致，Chrome 发 0x44cd=17613）。
     ///
     /// 规范串不带空格（Salesforce JA3 口径），因此与服务端回显的 `ja3` 可逐字对比；
     /// 实测 `ZEN_MIMIC_LIVE=1` 对 tls.peet.ws 的真实握手回显与本串完全一致。
     const EXPECTED_JA3: &str = concat!(
+        "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172,",
+        "0-23-65281-10-11-35-16-5-13-43-45-51-27-17513-65037,29-23-24,0"
+    );
+    /// 显式 `apply_alps_policy("drop")` 之后的 JA3（去掉 17513/17613 两个 ALPS 码点）。
+    const EXPECTED_JA3_ALPS_DROPPED: &str = concat!(
         "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172,",
         "0-23-65281-10-11-35-16-5-13-43-45-51-27-65037,29-23-24,0"
     );
@@ -3677,9 +3818,10 @@ mod tests {
         assert!(spec.has_extension(EXT_ECH), "正常 spec 不应被修改");
     }
 
-    /// 默认策略（drop）对**新旧两个 ALPS id** 都生效：0x4469(17513) 与 0x44cd(17613)。
+    /// 默认策略（keep）保留 ALPS 原样；显式 `apply_alps_policy("drop")` 仍能把
+    /// **新旧两个 ALPS id**（0x4469=17513 与 0x44cd=17613）都移除。
     #[test]
-    fn alps_default_drop_removes_both_ids_and_keeps_expected_ja3() {
+    fn alps_default_keep_preserves_both_ids_and_explicit_drop_removes_them() {
         for id in [EXT_APPLICATION_SETTINGS_OLD, EXT_APPLICATION_SETTINGS] {
             let record = build_test_hello_with_alps(id);
             // 未裁剪态确认测试 hello 真的带上了目标 id（否则断言为空转）。
@@ -3691,18 +3833,33 @@ mod tests {
                 raw.ja3_string(true).contains(&format!("-{ja3_id}-")),
                 "未裁剪态 JA3 应含 {ja3_id}（0x{id:04x} 的 JA3 编号）"
             );
-            // 生产入口：默认 drop。
+            // 生产入口：默认 keep（原样保留，JA3 必含该码点）。
             let spec = MirrorSpec::parse_record(&record).expect("默认裁剪解析");
-            assert!(!spec.has_extension(id), "默认模式必须丢弃 ALPS 0x{id:04x}");
-            assert!(!spec.has_extension(EXT_APPLICATION_SETTINGS), "不得残留 0x44cd");
-            assert!(!spec.has_extension(EXT_APPLICATION_SETTINGS_OLD), "不得残留 0x4469");
+            assert!(spec.has_extension(id), "默认模式必须保留 ALPS 0x{id:04x}");
+            let expected_keep = EXPECTED_JA3.replace(
+                "27-17513-65037",
+                &format!("27-{ja3_id}-65037"),
+            );
             assert_eq!(
                 spec.ja3_string(true),
-                EXPECTED_JA3,
-                "丢弃 ALPS(0x{id:04x}) 后 JA3 应等于 EXPECTED_JA3"
+                expected_keep,
+                "keep 后裁剪态 JA3 应只差 ALPS 码点本身（0x{id:04x}）"
+            );
+            assert!(
+                spec.ja3_string(true).contains(&format!("-{ja3_id}-")),
+                "keep 后 JA3 必含 {ja3_id}（0x{id:04x}）"
+            );
+            // 显式 drop 仍生效：移除 ALPS，JA3 回到无 ALPS 的形态。
+            let mut again = spec;
+            assert_eq!(again.apply_alps_policy("drop"), 1);
+            assert!(!again.has_extension(EXT_APPLICATION_SETTINGS), "drop 后不得残留 0x44cd");
+            assert!(!again.has_extension(EXT_APPLICATION_SETTINGS_OLD), "drop 后不得残留 0x4469");
+            assert_eq!(
+                again.ja3_string(true),
+                EXPECTED_JA3_ALPS_DROPPED,
+                "显式 drop ALPS(0x{id:04x}) 后 JA3 应等于 EXPECTED_JA3_ALPS_DROPPED"
             );
             // 幂等：已丢弃后再裁一次移除数为 0。
-            let mut again = spec;
             assert_eq!(again.apply_alps_policy("drop"), 0);
         }
     }
@@ -3818,5 +3975,52 @@ mod tests {
         random[0] = 0xff;
         let out = grease_ech(&d, &random);
         assert_eq!(out[5], 0x00, "0xff 撞号 +1 应回绕到 0x00");
+    }
+
+    /// CompressedCertificate（RFC 8879）线格式：algorithm(2)+uncompressed_length(3)+
+    /// compressed_certificate_message(3 字节长度前缀 + brotli 数据)，没有 context 字节。
+    /// 回归：此前误在开头读了 TLS 1.3 Certificate 的 context，导致 httpbin 等
+    /// 返回压缩证书的站点被误判为“需要 585243 字节”。
+    #[test]
+    fn compressed_certificate_parses_rfc8879_brotli_without_context() {
+        use std::io::Write;
+        let der = b"FAKECERTDER-BYTES";
+        let mut cert_body = vec![0x00u8]; // TLS 1.3 Certificate: empty request_context
+        let mut entry = Vec::new();
+        entry.extend_from_slice(&(der.len() as u32).to_be_bytes()[1..]);
+        entry.extend_from_slice(der);
+        entry.extend_from_slice(&[0x00, 0x00]); // 空扩展
+        cert_body.extend_from_slice(&(entry.len() as u32).to_be_bytes()[1..]);
+        cert_body.extend_from_slice(&entry);
+
+        let mut comp = Vec::new();
+        {
+            let mut w = brotli::CompressorWriter::new(&mut comp, 4096, 4, 22);
+            w.write_all(&cert_body).expect("brotli 压缩");
+        }
+        let mut body = vec![0x00, 0x02]; // algorithm = brotli
+        body.extend_from_slice(&(cert_body.len() as u32).to_be_bytes()[1..]);
+        body.extend_from_slice(&(comp.len() as u32).to_be_bytes()[1..]);
+        body.extend_from_slice(&comp);
+
+        let chain = parse_compressed_certificate(&body).expect("RFC 8879 压缩证书应可解析");
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].as_ref(), der);
+
+        // 解压内容带 4 字节握手头时也接受（部分实现如此）。
+        let mut with_header = vec![HS_CERTIFICATE];
+        with_header.extend_from_slice(&(cert_body.len() as u32).to_be_bytes()[1..]);
+        with_header.extend_from_slice(&cert_body);
+        let mut comp2 = Vec::new();
+        {
+            let mut w = brotli::CompressorWriter::new(&mut comp2, 4096, 4, 22);
+            w.write_all(&with_header).expect("brotli 压缩");
+        }
+        let mut body2 = vec![0x00, 0x02];
+        body2.extend_from_slice(&(with_header.len() as u32).to_be_bytes()[1..]);
+        body2.extend_from_slice(&(comp2.len() as u32).to_be_bytes()[1..]);
+        body2.extend_from_slice(&comp2);
+        let chain2 = parse_compressed_certificate(&body2).expect("带握手头形态应可解析");
+        assert_eq!(chain2[0].as_ref(), der);
     }
 }

@@ -1157,6 +1157,9 @@ fn mitm_server_config(
         .with_no_client_auth()
         .with_cert_resolver(base.cert_resolver.clone());
     config.alpn_protocols = decision.protocols();
+    // 同 `ca.rs::server_config`：不发 TLS1.3 session ticket，避免 Chrome 入站恢复握手
+    // 带 PSK 而出站镜像丢掉 PSK 造成指纹差异（入站/出站统一为全新握手）。
+    config.send_tls13_tickets = 0;
     Arc::new(config)
 }
 
