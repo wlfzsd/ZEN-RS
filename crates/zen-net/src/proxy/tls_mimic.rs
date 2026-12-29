@@ -49,8 +49,10 @@
 //! **没有**动 `proxy/mod.rs`：`mod.rs` 同时被另一路改造（上游纯转发）写入，共用文件会互相覆盖。
 //! 后续若要归档到 `mod.rs`，把那一行 `#[path]` 声明换成 `mod.rs` 的一行 `pub mod tls_mimic;` 即可。
 
+use std::collections::HashMap;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use rustls::client::WebPkiServerVerifier;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -389,6 +391,10 @@ pub(crate) struct MirrorSpec {
     alpn: Vec<Vec<u8>>,
     /// 客户端是否声明 extended_master_secret（TLS 1.2 用它派生主密钥）。
     ems: bool,
+    /// 入站原始 ClientHello 是否带 pre_shared_key(0x29)。该扩展会被 `drop_credentials`
+    /// 从镜像扩展列表移除，但出站是否尝试 PSK 恢复必须以入站真实行为为准：
+    /// 入站是恢复握手才出站恢复，入站是全新握手（浏览器首次/票据过期被驱逐）则出站全新。
+    saw_psk: bool,
 }
 
 /// P2-fix（YT502）：把入站 ECH 载荷换成"GREASE 式"载荷，长度与扩展 id 不变。
@@ -515,6 +521,7 @@ impl MirrorSpec {
             extensions.push((id, data));
         }
 
+        let saw_psk = extensions.iter().any(|(id, _)| *id == EXT_PRE_SHARED_KEY);
         let mut spec = Self {
             record_version,
             legacy_version,
@@ -528,6 +535,7 @@ impl MirrorSpec {
             offers_tls13: false,
             alpn: Vec::new(),
             ems: false,
+            saw_psk,
         };
         spec.index_extensions()?;
         // S-B7 诊断留痕：入站原始 ClientHello（裁剪前的扩展 id / groups / keyshare / JA3 哈希），
@@ -919,6 +927,72 @@ impl MirrorSpec {
         cookie: Option<&[u8]>,
         share_groups: Option<&[u16]>,
     ) -> Vec<u8> {
+        self.build_handshake_core(random, shares, cookie, share_groups, &[])
+    }
+
+    /// 会话恢复 ClientHello：在镜像结构（扩展顺序/套件/曲线与入站一致）的**末尾**
+    /// 追加 Chrome 真实恢复握手中的 `pre_shared_key`（RFC 8446 §4.2.11，必须是最后一个扩展），
+    /// 并填写 binder（对截断后的 ClientHello 的 transcript 做 HMAC）。
+    ///
+    /// 真实 Chrome 159 恢复握手抓包（2026-12-30，resume-capture6/conn2、conn3，本地
+    /// OpenSSL 1.3 服务器回 2 张 ticket）：扩展数 19→20，唯一新增项是末尾 0x0029；
+    /// 其余扩展（ALPS/ECH-GREASE/keyshare 含 0x11ec+X25519/session_id 32B）保持原样。
+    /// 0-RTT 的 `early_data` 只在票据带 `max_early_data_size` 时出现，位于 PSK 之前；
+    /// 本端当前未真正发送 0-RTT 数据，因此不伪造该扩展。
+    pub(crate) fn build_resumption_handshake(
+        &self,
+        random: &[u8; 32],
+        shares: &[(u16, Vec<u8>)],
+        ticket: &CachedTicket,
+    ) -> MResult<Vec<u8>> {
+        let (hash, _) = tls13_suite(ticket.suite)?;
+        let age = ticket.obfuscated_age_ms(Instant::now());
+        let identity_len = 2 + ticket.ticket.len() + 4;
+        let mut psk_payload = Vec::with_capacity(2 + identity_len + 2 + 1 + hash.len());
+        psk_payload.extend((identity_len as u16).to_be_bytes());
+        psk_payload.extend((ticket.ticket.len() as u16).to_be_bytes());
+        psk_payload.extend(&ticket.ticket);
+        psk_payload.extend(age.to_be_bytes());
+        // binders<7..2^16-1>：1 个 binder，binder 长度为套件哈希长度（占位先填零）。
+        psk_payload.extend(((1 + hash.len()) as u16).to_be_bytes());
+        psk_payload.push(hash.len() as u8);
+        psk_payload.extend(std::iter::repeat(0u8).take(hash.len()));
+        let mut hs = self.build_handshake_core(
+            random,
+            shares,
+            None,
+            None,
+            &[(EXT_PRE_SHARED_KEY, psk_payload)],
+        );
+        // binder = Finished(binder_key, Transcript-Hash(Truncate(CH)))
+        // 截断口径（rustls-0.23.49 src/client/tls13.rs fill_in_psk_binder /
+        // msgs/handshake.rs encoding_for_binder_signing）：去掉末尾 binders 向量整体
+        // （2 字节列表长度 + 1 字节 binder 长度 + hash.len() 字节 binder），握手头长度保持完整 CH 长度。
+        let binder_tail = 2 + 1 + hash.len();
+        if hs.len() < binder_tail + 4 {
+            return Err(MimicError::Crypto("ClientHello 过短，无法计算 PSK binder".into()));
+        }
+        let truncated = &hs[..hs.len() - binder_tail];
+        let zeros = hash.zero_filled();
+        let early_secret = hkdf_extract(hash, &zeros, &ticket.psk);
+        let empty_hash = hash.digest(&[]);
+        let binder_key = derive_secret(hash, &early_secret, b"res binder", &empty_hash);
+        let finished_key = hkdf_expand_label(hash, &binder_key, b"finished", &[], hash.len());
+        let th = hash.digest(truncated);
+        let binder = hmac(hash, &finished_key, &th);
+        let start = hs.len() - hash.len();
+        hs[start..].copy_from_slice(&binder);
+        Ok(hs)
+    }
+
+    fn build_handshake_core(
+        &self,
+        random: &[u8; 32],
+        shares: &[(u16, Vec<u8>)],
+        cookie: Option<&[u8]>,
+        share_groups: Option<&[u16]>,
+        extra_exts: &[(u16, Vec<u8>)],
+    ) -> Vec<u8> {
         let groups: &[u16] = share_groups.unwrap_or(&self.keyshare_groups);
         let mut body = Vec::with_capacity(512);
         body.extend(self.legacy_version.to_be_bytes());
@@ -986,6 +1060,11 @@ impl MirrorSpec {
             exts.extend(((c.len() + 2) as u16).to_be_bytes());
             exts.extend((c.len() as u16).to_be_bytes());
             exts.extend(c);
+        }
+        for (id, payload) in extra_exts {
+            exts.extend(id.to_be_bytes());
+            exts.extend((payload.len() as u16).to_be_bytes());
+            exts.extend(payload);
         }
         body.extend((exts.len() as u16).to_be_bytes());
         body.extend(exts);
@@ -2198,6 +2277,100 @@ fn parse_compressed_certificate(body: &[u8]) -> MResult<Vec<CertificateDer<'stat
 }
 
 // ===========================================================================
+// TLS 1.3 出站会话恢复缓存（2026-12-30；只在本进程内存中，不落盘）
+// ===========================================================================
+
+const TICKET_CACHE_MAX_HOSTS: usize = 128;
+const TICKET_CACHE_MAX_PER_HOST: usize = 4;
+/// 距过期不足该秒数的票据不再使用（避免网络往返后已过期）。
+const TICKET_EXPIRY_SKEW_SECS: u32 = 30;
+
+#[derive(Clone, Debug)]
+struct CachedTicket {
+    psk: Vec<u8>,
+    ticket: Vec<u8>,
+    age_add: u32,
+    received: Instant,
+    lifetime: u32,
+    suite: u16,
+    #[allow(dead_code)]
+    max_early_data: u32,
+}
+
+impl CachedTicket {
+    fn obfuscated_age_ms(&self, now: Instant) -> u32 {
+        let elapsed_ms = now.duration_since(self.received).as_millis();
+        let age = elapsed_ms.min(u32::MAX as u128) as u32;
+        self.age_add.wrapping_add(age)
+    }
+
+    fn usable(&self, now: Instant) -> bool {
+        let age = now.duration_since(self.received).as_secs();
+        self.lifetime > TICKET_EXPIRY_SKEW_SECS
+            && age < u64::from(self.lifetime.saturating_sub(TICKET_EXPIRY_SKEW_SECS))
+    }
+}
+
+/// 出站票据缓存键＝源站主机名（小写）+ 入站镜像 ALPN 列表（票据绑定 ALPN 协商结果）。
+fn ticket_cache_key(server_name: &str, spec: &MirrorSpec) -> String {
+    let mut alpn = Vec::new();
+    for proto in &spec.alpn {
+        alpn.extend((proto.len() as u16).to_be_bytes());
+        alpn.extend(proto);
+    }
+    format!("{}\n{}", server_name.to_ascii_lowercase(), hex(&alpn))
+}
+
+fn outbound_ticket_cache() -> &'static Mutex<HashMap<String, Vec<CachedTicket>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Vec<CachedTicket>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 取出一张可用票据（单次使用：取出即删除，握手失败也不会被反复重试）。
+fn take_cached_ticket(key: &str) -> Option<CachedTicket> {
+    let mut map = match outbound_ticket_cache().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let now = Instant::now();
+    let list = map.get_mut(key)?;
+    list.retain(|t| t.usable(now));
+    list.pop()
+}
+
+fn store_cached_ticket(key: String, ticket: CachedTicket) {
+    let mut map = match outbound_ticket_cache().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if !map.contains_key(&key) && map.len() >= TICKET_CACHE_MAX_HOSTS {
+        if let Some(oldest) = map.iter().min_by_key(|(_, v)| {
+            v.iter()
+                .map(|t| t.received)
+                .min()
+                .unwrap_or_else(Instant::now)
+        }) {
+            let oldest_key = oldest.0.clone();
+            map.remove(&oldest_key);
+        }
+    }
+    let list = map.entry(key).or_default();
+    list.push(ticket);
+    if list.len() > TICKET_CACHE_MAX_PER_HOST {
+        let drop_n = list.len() - TICKET_CACHE_MAX_PER_HOST;
+        list.drain(..drop_n);
+    }
+}
+
+/// 会话恢复所需的客户端状态：resumption_master_secret、套件与缓存键。
+/// 仅在 TLS1.3 握手成功后存在；TLS1.2（本端不支持 ticket 恢复）为 None。
+struct ResumptionState {
+    master: Vec<u8>,
+    suite: u16,
+    cache_key: String,
+}
+
+// ===========================================================================
 // TLS 1.3 密钥调度（RFC 8446 §7.1）
 // ===========================================================================
 
@@ -2222,10 +2395,21 @@ struct Tls13KeySchedule {
 
 impl Tls13KeySchedule {
     fn new(suite: u16, shared: &[u8], transcript_hash: &[u8]) -> MResult<Self> {
+        Self::new_with_psk(suite, shared, transcript_hash, None)
+    }
+
+    /// RFC 8446 §7.1：PSK 恢复时 Early Secret = HKDF-Extract(0, PSK)；全新握手 PSK 位置是
+    /// Hash.length 个 0 字节。其余派生与全新握手一致（handshake_secret 仍混入 ECDHE 共享）。
+    fn new_with_psk(
+        suite: u16,
+        shared: &[u8],
+        transcript_hash: &[u8],
+        psk: Option<&[u8]>,
+    ) -> MResult<Self> {
         let (hash, kind) = tls13_suite(suite)?;
         let zeros = hash.zero_filled();
         let empty_hash = hash.digest(&[]);
-        let early_secret = hkdf_extract(hash, &zeros, &zeros);
+        let early_secret = hkdf_extract(hash, &zeros, psk.unwrap_or(&zeros));
         let derived = derive_secret(hash, &early_secret, b"derived", &empty_hash);
         let handshake_secret = hkdf_extract(hash, &derived, shared);
         let client_hs_secret =
@@ -2359,8 +2543,34 @@ where
     let mut conn = Conn::new(io);
     let random = random_32()?;
     let mut shares = KeyShares::generate(spec)?;
-
-    let mut ch = spec.build_handshake(&random, &shares.public()?, None);
+    let cache_key = ticket_cache_key(server_name, spec);
+    // 单次使用：取出即从缓存删除；若远端拒绝票据/握手失败，下一次重试自动退回完整握手。
+    // 只在入站浏览器本身带 PSK（真实恢复）时出站才尝试恢复；入站全新则出站也全新。
+    let cached_ticket = if spec.saw_psk {
+        take_cached_ticket(&cache_key)
+    } else {
+        None
+    };
+    if spec.saw_psk && cached_ticket.is_none() {
+        zlog_info!("[hello] 入站为恢复握手但源站票据缓存无可用项 host={server_name}，出站退回完整握手");
+    }
+    let publics = shares.public()?;
+    let mut ch = match &cached_ticket {
+        Some(ticket) => match spec.build_resumption_handshake(&random, &publics, ticket) {
+            Ok(hs) => {
+                zlog_info!(
+                    "[hello] 出站尝试 TLS1.3 会话恢复 host={server_name} ticket_len={}",
+                    ticket.ticket.len()
+                );
+                hs
+            }
+            Err(e) => {
+                zlog_info!("[hello] 构造会话恢复 ClientHello 失败，退回完整握手: {e}");
+                spec.build_handshake(&random, &publics, None)
+            }
+        },
+        None => spec.build_handshake(&random, &publics, None),
+    };
     conn.transcript.extend_from_slice(&ch);
     conn.write_record(RECORD_HANDSHAKE, &ch).await?;
 
@@ -2381,6 +2591,13 @@ where
         hrr_count += 1;
         if hrr_count > 1 {
             return Err(MimicError::Protocol("收到第二次 HelloRetryRequest".into()));
+        }
+        // 带 PSK 的 ClientHello 收到 HRR 时需要按 HRR 后的 transcript 重算 binder；
+        // 本端不在此路径冒险复用一张已取出的票据：直接失败交给 tls_retry 重拨完整握手。
+        if cached_ticket.is_some() {
+            return Err(MimicError::Protocol(
+                "会话恢复 ClientHello 收到 HelloRetryRequest，退回完整握手重试".into(),
+            ));
         }
         let group = {
             let data = sh
@@ -2428,12 +2645,59 @@ where
         let shared = agree(private, group, &peer_public)?;
         let (hash, _) = tls13_suite(sh.suite)?;
         let th_sh = conn.transcript_hash(hash);
-        let ks = Tls13KeySchedule::new(sh.suite, &shared, &th_sh)?;
+        let resumed = sh.ext(EXT_PRE_SHARED_KEY).is_some();
+        let psk_for_schedule = if resumed {
+            let selected = sh
+                .ext(EXT_PRE_SHARED_KEY)
+                .map(|d| {
+                    if d.len() != 2 {
+                        return Err(MimicError::Protocol(
+                            "ServerHello pre_shared_key 扩展长度非 2".into(),
+                        ));
+                    }
+                    Ok(u16::from_be_bytes([d[0], d[1]]))
+                })
+                .transpose()?
+                .unwrap_or(1);
+            let ticket = cached_ticket.as_ref().ok_or_else(|| {
+                MimicError::Protocol("源站选择了本端未提供的 PSK identity".into())
+            })?;
+            if selected != 0 {
+                return Err(MimicError::Protocol(format!(
+                    "ServerHello 选中的 PSK identity={selected} 超出本端提供的 1 个"
+                )));
+            }
+            Some(ticket.psk.clone())
+        } else {
+            None
+        };
+        let ks = Tls13KeySchedule::new_with_psk(
+            sh.suite,
+            &shared,
+            &th_sh,
+            psk_for_schedule.as_deref(),
+        )?;
         conn.tls13 = true;
         let read = ks.cipher(&ks.server_hs_secret)?;
         let write = ks.cipher(&ks.client_hs_secret)?;
         conn.set_ciphers(Some(read), Some(write));
-        tls13_finish(conn, spec, server_name, &verifier, sh.suite, ks).await
+        if resumed {
+            zlog_info!(
+                "[hello] 出站 TLS1.3 会话恢复成功 host={server_name} suite=0x{:04x}",
+                sh.suite
+            );
+        }
+        tls13_finish(
+            conn,
+            spec,
+            server_name,
+            &verifier,
+            sh.suite,
+            ks,
+            resumed,
+            cache_key,
+        )
+        .await
     } else {
         let _ = &sh.session_id;
         tls12_finish(conn, server_name, &verifier, sh, &random).await
@@ -2513,6 +2777,8 @@ async fn tls13_finish<S>(
     verifier: &WebPkiServerVerifier,
     suite: u16,
     ks: Tls13KeySchedule,
+    _resumed: bool,
+    ticket_cache_key: String,
 ) -> MResult<MirrorStream<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -2624,6 +2890,10 @@ where
     let th = conn.transcript_hash(hash);
     let client_finished = ks.finished(&ks.client_hs_secret, &th);
     conn.write_handshake(HS_FINISHED, &client_finished).await?;
+    // RFC 8446 §7.1：resumption_master_secret = Derive-Secret(Master Secret, "res master",
+    // ClientHello...client Finished)，必须在客户端 Finished 写入 transcript 之后计算。
+    let th_res = conn.transcript_hash(hash);
+    let resumption_master_secret = ks.app_secret(b"res master", &th_res);
 
     let client_ap = ks.app_secret(b"c ap traffic", &th_app);
     let server_ap = ks.app_secret(b"s ap traffic", &th_app);
@@ -2638,6 +2908,11 @@ where
         server_ap,
         client_ap,
         negotiated_alpn,
+        Some(ResumptionState {
+            master: resumption_master_secret,
+            suite,
+            cache_key: ticket_cache_key,
+        }),
     ))
 }
 
@@ -2813,6 +3088,7 @@ where
         master.clone(),
         master,
         negotiated_alpn,
+        None,
     ))
 }
 
@@ -2859,6 +3135,8 @@ pub(crate) struct MirrorStream<S> {
     plain_out: Vec<u8>,
     eof: bool,
     shutdown: bool,
+    /// TLS1.3 resumption_master_secret 等（接收 NewSessionTicket 后派生 PSK 并缓存）。
+    resumption: Option<ResumptionState>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> MirrorStream<S> {
@@ -2870,6 +3148,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MirrorStream<S> {
         read_secret: Vec<u8>,
         write_secret: Vec<u8>,
         alpn: Option<Vec<u8>>,
+        resumption: Option<ResumptionState>,
     ) -> Self {
         Self {
             conn,
@@ -2893,6 +3172,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MirrorStream<S> {
             plain_out: Vec::new(),
             eof: false,
             shutdown: false,
+            resumption,
         }
     }
 
@@ -3029,7 +3309,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MirrorStream<S> {
         Ok((inner, plain[..pos].to_vec()))
     }
 
-    /// 处理 post-handshake 握手消息：NewSessionTicket 丢弃，KeyUpdate 换读密钥。
+    /// 处理 post-handshake 握手消息：NewSessionTicket 解析并缓存 PSK，KeyUpdate 换读密钥。
     fn process_post_handshake(&mut self) -> MResult<()> {
         loop {
             if self.hs_buf.len() < 4 {
@@ -3045,7 +3325,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MirrorStream<S> {
             let body = self.hs_buf[4..4 + len].to_vec();
             self.hs_buf.drain(..4 + len);
             match typ {
-                HS_NEW_SESSION_TICKET => {}
+                HS_NEW_SESSION_TICKET => self.handle_new_session_ticket(&body)?,
                 HS_KEY_UPDATE => {
                     if body.len() != 1 {
                         return Err(MimicError::Protocol("KeyUpdate 长度非法".into()));
@@ -3074,6 +3354,62 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MirrorStream<S> {
                 _ => {}
             }
         }
+    }
+
+    /// 解析 TLS1.3 NewSessionTicket（RFC 8446 §4.6.1）并派生 PSK：
+    /// PSK = HKDF-Expand-Label(resumption_master_secret, "resumption", ticket_nonce, Hash.length)。
+    fn handle_new_session_ticket(&mut self, body: &[u8]) -> MResult<()> {
+        let Some(res) = self.resumption.as_ref() else {
+            return Ok(());
+        };
+        let mut r = Reader::new(body);
+        let lifetime = {
+            let b = r.bytes(4)?;
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        };
+        let age_add = {
+            let b = r.bytes(4)?;
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        };
+        let nonce = r.vec_u8()?.to_vec();
+        let ticket = r.vec_u16()?.to_vec();
+        let exts_raw = r.vec_u16()?;
+        let mut max_early_data = 0u32;
+        let mut er = Reader::new(exts_raw);
+        while er.remaining() > 0 {
+            let id = er.u16()?;
+            let data = er.vec_u16()?;
+            if id == EXT_EARLY_DATA && data.len() == 4 {
+                max_early_data = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+            }
+        }
+        if lifetime == 0 || ticket.is_empty() {
+            zlog_debug!(
+                "[hello] 忽略无效 NewSessionTicket lifetime={lifetime} ticket_len={}",
+                ticket.len()
+            );
+            return Ok(());
+        }
+        let (hash, _) = tls13_suite(res.suite)?;
+        let psk = hkdf_expand_label(hash, &res.master, b"resumption", &nonce, hash.len());
+        let cached = CachedTicket {
+            psk,
+            ticket: ticket.clone(),
+            age_add,
+            received: Instant::now(),
+            lifetime,
+            suite: res.suite,
+            max_early_data,
+        };
+        zlog_info!(
+            "[hello] 缓存源站会话票据 host_key_len={} lifetime={} ticket_len={} max_early_data={}",
+            res.cache_key.len(),
+            lifetime,
+            ticket.len(),
+            max_early_data
+        );
+        store_cached_ticket(res.cache_key.clone(), cached);
+        Ok(())
     }
 
     fn encrypt_record(&mut self, typ: u8, plaintext: &[u8]) -> MResult<Vec<u8>> {
@@ -4022,5 +4358,84 @@ mod tests {
         body2.extend_from_slice(&comp2);
         let chain2 = parse_compressed_certificate(&body2).expect("带握手头形态应可解析");
         assert_eq!(chain2[0].as_ref(), der);
+    }
+
+    #[test]
+    fn resumption_hello_appends_psk_last_and_differs_from_fresh() {
+        let raw = build_test_hello();
+        let spec = MirrorSpec::parse_record(&raw).expect("解析测试 ClientHello");
+        assert!(spec.saw_psk, "原始测试 Hello 带 PSK，解析后应记录 saw_psk");
+        assert!(!spec.has_extension(EXT_PRE_SHARED_KEY), "镜像扩展列表仍须剔除入站 PSK");
+        let shares = KeyShares::generate(&spec).expect("生成密钥共享").public().expect("公钥");
+        let ticket = CachedTicket {
+            psk: vec![0x5au8; 32],
+            ticket: vec![0x33u8; 64],
+            age_add: 0x1122_3344,
+            received: Instant::now(),
+            lifetime: 3600,
+            suite: 0x1301,
+            max_early_data: 0,
+        };
+        let random = [0x77u8; 32];
+        let resumed = spec.build_resumption_handshake(&random, &shares, &ticket).expect("恢复 Hello");
+        let fresh = spec.build_handshake(&random, &shares, None);
+        // 尾部 PSK 扩展 = 4B 扩展头 + 2B identities_len + (2B ticket_len + 64B ticket + 4B age)
+        // + 2B binders_len + (1B binder_len + 32B binder) = 111B。
+        assert_eq!(resumed.len(), fresh.len() + 111, "恢复 Hello 只多尾部 PSK 扩展");
+        let body_len = ((resumed[1] as usize) << 16) | ((resumed[2] as usize) << 8) | resumed[3] as usize;
+        assert_eq!(resumed.len(), body_len + 4);
+        // 最后一个扩展必须是 pre_shared_key(0x0029)
+        let body = &resumed[4..];
+        let mut off = 2 + 32;
+        off += 1 + body[off] as usize; // session id
+        off += 2 + u16::from_be_bytes([body[off], body[off + 1]]) as usize; // cipher suites
+        off += 1 + body[off] as usize; // compression
+        let extensions_len = u16::from_be_bytes([body[off], body[off + 1]]) as usize;
+        let ext_start = off + 2;
+        let mut p = ext_start;
+        let mut last_id = 0u16;
+        let mut count = 0usize;
+        while p < ext_start + extensions_len {
+            let id = u16::from_be_bytes([body[p], body[p + 1]]);
+            let len = u16::from_be_bytes([body[p + 2], body[p + 3]]) as usize;
+            last_id = id;
+            count += 1;
+            p += 4 + len;
+        }
+        assert_eq!(last_id, EXT_PRE_SHARED_KEY, "pre_shared_key 必须是最后一个扩展");
+        assert_eq!(count, spec.extensions.len() + 1);
+        assert_ne!(resumed, fresh);
+        assert!(resumed[resumed.len() - 32..].iter().any(|b| *b != 0), "binder 不能全零");
+    }
+
+    #[test]
+    fn ticket_cache_max_per_host_and_single_use() {
+        let key = format!("cache-test-{}.example\n00", std::process::id());
+        let mk = |lifetime: u32| CachedTicket {
+            psk: vec![1u8; 32],
+            ticket: vec![2u8; 16],
+            age_add: 7,
+            received: Instant::now(),
+            lifetime,
+            suite: 0x1301,
+            max_early_data: 0,
+        };
+        for i in 0..6u8 {
+            let mut t = mk(3600);
+            t.ticket = vec![i; 16];
+            store_cached_ticket(key.clone(), t);
+        }
+        let map = outbound_ticket_cache().lock().unwrap();
+        let list = map.get(&key).expect("key exists");
+        assert_eq!(list.len(), TICKET_CACHE_MAX_PER_HOST);
+        assert_eq!(list[0].ticket[0], 2, "超过上限淘汰最旧");
+        drop(map);
+        for expected in (2..6u8).rev() {
+            let t = take_cached_ticket(&key).expect("应取到票据");
+            assert_eq!(t.ticket[0], expected, "后进先出单次使用");
+        }
+        assert!(take_cached_ticket(&key).is_none(), "取空后不再可用");
+        store_cached_ticket(key.clone(), mk(10));
+        assert!(take_cached_ticket(&key).is_none(), "低于过期余量的票据不可用");
     }
 }

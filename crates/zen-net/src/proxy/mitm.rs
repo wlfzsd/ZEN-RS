@@ -1157,9 +1157,9 @@ fn mitm_server_config(
         .with_no_client_auth()
         .with_cert_resolver(base.cert_resolver.clone());
     config.alpn_protocols = decision.protocols();
-    // 同 `ca.rs::server_config`：不发 TLS1.3 session ticket，避免 Chrome 入站恢复握手
-    // 带 PSK 而出站镜像丢掉 PSK 造成指纹差异（入站/出站统一为全新握手）。
-    config.send_tls13_tickets = 0;
+    // 同 `ca.rs::server_config`：发 TLS1.3 ticket，but 必须复用全进程共享 ticketer，
+    // 否则每次重建配置都会换 ticket 加密密钥，浏览器恢复握手必然失败。
+    crate::tls::apply_inbound_tls13_tickets(&mut config);
     Arc::new(config)
 }
 

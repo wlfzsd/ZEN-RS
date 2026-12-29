@@ -325,12 +325,9 @@ impl CertAuthority {
         let mut config = crate::tls::server_config_builder()
             .with_no_client_auth()
             .with_cert_resolver(resolver);
-        // 不向入站客户端（Chrome）发 TLS1.3 session ticket：客户端拿不到票据就永远不会
-        // 对代理发 PSK(0x29) 恢复握手，代理出站镜像的 Chrome ClientHello 与源站看到的
-        // 始终是同一份"全新握手"指纹。若发 ticket，Chrome 恢复连接时入站带 PSK，而
-        // 出站镜像必然丢掉 PSK（代理没有源站的 resumption secret）→ 出站扩展数/位置
-        // 与 Chrome 真实恢复握手不一致（见 docs/FINGERPRINT_AUDIT_20261229.md）。
-        config.send_tls13_tickets = 0;
+        // 2026-12-30：入站开始正常发 TLS1.3 ticket（与 Chrome 真机一致），浏览器恢复
+        // 握手带 PSK(0x29)；出站由 `proxy::tls_mimic` 缓存源站票据并做真实 PSK 恢复。
+        crate::tls::apply_inbound_tls13_tickets(&mut config);
         Arc::new(config)
     }
 

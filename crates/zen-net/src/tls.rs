@@ -25,7 +25,9 @@ use std::sync::Arc;
 
 use once_cell::sync::Lazy;
 use rustls::crypto::CryptoProvider;
+use rustls::server::ProducesTickets;
 use rustls::{ClientConfig, ConfigBuilder, ServerConfig, SupportedProtocolVersion, WantsVerifier};
+use zen_core::zlog_warn;
 
 /// 取 rustls 的 ring 后端 provider。
 ///
@@ -76,4 +78,33 @@ pub fn server_config_builder_with_versions(
     ServerConfig::builder_with_provider(ring_provider())
         .with_protocol_versions(versions)
         .expect("ring provider 必须支持调用方指定的协议版本")
+}
+
+/// 全进程共享的入站 TLS1.3 ticket 加密器。
+///
+/// 必须共享同一实例：`mitm_server_config` 每条新连接都会重建 `ServerConfig`，若每次新建
+/// ticketer，浏览器拿到的上一张 ticket 在新配置里无法解密，恢复握手永远失败。
+static TLS13_TICKETER: Lazy<Option<Arc<dyn ProducesTickets>>> = Lazy::new(|| {
+    match rustls::crypto::ring::Ticketer::new() {
+        Ok(t) => Some(t),
+        Err(e) => {
+            zlog_warn!("TLS1.3 入站 ticket 加密器初始化失败，入站将不发 ticket: {e}");
+            None
+        }
+    }
+});
+
+/// 给入站 `ServerConfig` 装上共享 ticket 加密器：每条入站连接与源站一样发 2 张
+/// TLS1.3 NewSessionTicket，这样 Chrome 恢复连接时会在末尾带 pre_shared_key(0x29)，
+/// 与出站镜像的真实 Chrome 恢复握手结构一致（出站缓存见 `proxy::tls_mimic`）。
+pub fn apply_inbound_tls13_tickets(config: &mut ServerConfig) {
+    match TLS13_TICKETER.as_ref() {
+        Some(ticketer) => {
+            config.ticketer = Arc::clone(ticketer);
+            config.send_tls13_tickets = 2;
+        }
+        None => {
+            config.send_tls13_tickets = 0;
+        }
+    }
 }
