@@ -90,22 +90,22 @@ Rust 单进程 + 自带 egui 界面，**不依赖 WebView2 / Edge**；zen-deskto
 
 ### 下载和开始用
 
-**最新版 v0.4.6（2026-12-27）**：[Releases](https://github.com/wlfzsd/ZEN-RS/releases/tag/v0.4.6)
+**最新版 v0.4.7（2026-12-30）**：[Releases](https://github.com/wlfzsd/ZEN-RS/releases/tag/v0.4.7)
 
-- 下载 `zen-plus-rs-v0.4.6-windows-x64.exe`（**21,447,680 字节**）；SHA256：`8cc9425dcbb5f69871648f694ad31d862a2203f51901f2492051bab4288eb80d`（`SHA256SUMS.txt` 同页）。v0.4.6 修复入站 HTTP/2 请求头列表过早以 431 拒绝的问题，上限对齐 Go 原版（1,048,896 字节）。
+- 下载 `zen-plus-rs-v0.4.7-windows-x64.exe`（**21,579,264 字节**）；SHA256：`040e3686dda4fde33bcc73ba5901de692ba6c1926aa8b58a026a5d776ca85116`（`SHA256SUMS.txt` 同页）。v0.4.7 对齐 Chrome 159 的 TLS/HTTP2 指纹（ALPS、ML-KEM 混合组、HTTP/2 优先级与压缩证书解析）并新增 TLS 1.3 1-RTT 会话恢复；真实 ECH 与 0-RTT 真机验证仍未完成，详见更新日志与已知限制。
 - 直接运行，首次按界面提示信任 CA；无安装器，不静默改系统设置。
 - 升级：**先退出旧版**，再打开新 exe；配置与数据沿用 `%AppData%\Zen`、`%LocalAppData%\Zen`。
 - 开机自启：`--autostart on | off | status`（写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `Zen` 值，`off` 撤销）。
 - 想同时开调试实例：`--debug-instance --data-dir <独立目录> --port 0`（跳过单实例互斥，不抢主程序焦点；配置/CA 请另配 `ZEN_PLUS_CONFIG_DIR` 与 `--ca-dir`）。
 - 自更新：内置检查 + 下载 + SHA256 校验 + 暂存，**不自动替换**正在运行的 exe；是否替换由你决定。
-- 旧版本（v0.4.5 / v0.4.3 / v0.4.1 / v0.4.0 / v0.3.0 / v0.2.0）资产保留在 Releases 页面供回退。
+- 旧版本（v0.4.6 / v0.4.5 / v0.4.3 / v0.4.1 / v0.4.0 / v0.3.0 / v0.2.0）资产保留在 Releases 页面供回退。
 
 ```powershell
 # 运行
-.\zen-plus-rs-v0.4.6-windows-x64.exe
+.\zen-plus-rs-v0.4.7-windows-x64.exe
 
 # 校验下载（应显示同一 SHA256）
-Get-FileHash -Algorithm SHA256 .\zen-plus-rs-v0.4.6-windows-x64.exe
+Get-FileHash -Algorithm SHA256 .\zen-plus-rs-v0.4.7-windows-x64.exe
 ```
 
 ### 自己编译（Windows）
@@ -127,7 +127,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 test --workspace --fea
 
 ### 版本策略
 
-ZEN-RS 使用自己的版本线（当前 **v0.4.6**），每个版本都在 Release 中写明更新内容，并同时上传最新成品 exe 与 `SHA256SUMS.txt`；版本号由构建写入程序（`--version` 可查）。对比基线版本写在本 README 与发布说明里。纯文档修订随 master 更新，不升版本、不发新 Release。
+ZEN-RS 使用自己的版本线（当前 **v0.4.7**），每个版本都在 Release 中写明更新内容，并同时上传最新成品 exe 与 `SHA256SUMS.txt`；版本号由构建写入程序（`--version` 可查）。对比基线版本写在本 README 与发布说明里。纯文档修订随 master 更新，不升版本、不发新 Release。
 
 ### License
 

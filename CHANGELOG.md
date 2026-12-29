@@ -4,6 +4,36 @@
 
 本文件记录 ZEN-RS 的版本更新。版本号三处一致：`Cargo.toml`（`[workspace.package] version`）↔ git tag `vX.Y.Z` ↔ GitHub Release tag；**每次发布 GitHub 必须同时上传该版本最新成品 exe 与 `SHA256SUMS.txt`**，具体步骤见 [`docs/RELEASE_PROCESS.md`](docs/RELEASE_PROCESS.md)。实测数字与口径详见 [`README.md`](README.md) 与 [`docs/COMPARISON_ZENDESKTOP.md`](docs/COMPARISON_ZENDESKTOP.md)。
 
+## v0.4.7 — 2026-12-30
+
+相对 **v0.4.6**（`093db3f`）的补丁更新：出站 TLS / HTTP/2 指纹镜像进一步对齐 Chrome 159，新增 TLS 1.3 1-RTT 会话恢复。
+
+### 修复与改进
+
+- **ALPS 协商对齐（`crates/zen-net/src/proxy/tls_mimic.rs`、`crates/zen-net/src/cert/ca.rs`）**：识别当前码点 `0x44cd` 与旧码点，并在源站接受时按 Chromium 的空 HTTP/2 应用设置回发客户端 EncryptedExtensions；修复了源站返回 ALPS 后不回应导致部分 Google 站点 502 的问题。
+- **混合密钥交换对齐**：新增 RFC 10024 混合组 `0x11ec`（ML-KEM-768 + X25519），按 Chrome 结构生成 1216 字节客户端密钥共享并完成共享密钥计算；其余密钥交换保持 Chrome 镜像。
+- **HTTP/2 帧与优先级对齐**：恢复了无请求体请求的 HEADERS PRIORITY 标志镜像，入站/出站 SETTINGS、窗口增量、伪头顺序与常规头序保持此前的 Chrome 对齐；保留“空体才 HEADERS+END_STREAM、带体请求不丢正文”的行为约束。
+- **压缩证书解析修复**：支持 RFC 8879 `CompressedCertificate`（zlib/brotli/zstd），修复部分源站握手解析失败。
+- **重试不降级指纹**：镜像 TLS 握手首次失败后的重试继续使用同款 Chrome 镜像 ClientHello，不再切换为保守降级指纹。
+- **TLS 1.3 会话恢复（`tls_mimic.rs`、`ca.rs`、`mitm.rs`、`tls.rs`）**：入站与出站共享票据签发配置；出站按主机缓存源站 NewSessionTicket，后续连接发送带 PSK/binder 的恢复 ClientHello；入站关闭 TLS 1.3 票据签使入站/出站 PSK 行为保持一致；恢复遇到 HRR 时回退完整握手。
+- **0-RTT 报价（仅单测覆盖）**：源站票据 `max_early_data>0` 时，恢复 ClientHello 在 PSK 之前追加空 `early_data(0x002a)` 扩展；源站接受时按 RFC 8446 在客户端 Finished 前补发 `EndOfEarlyData`。本端不发送 0-RTT 应用数据。
+- **版本**：`Cargo.toml` `[workspace.package] version` 0.4.6 → **0.4.7**，`Cargo.lock` 5 个 `zen-*` 包同步；`--version` → `zen-plus-rs 0.4.7`。
+
+### 验证摘要
+
+- `tls_mimic` 单元测试：**23 passed / 0 failed**（含恢复 Hello、票据缓存、0-RTT 报价扩展顺序、EncryptedExtensions early_data 解析）。
+- 集成回归：`h2_inbound_mirror_test` 3 passed、`tls_mirror_retry_test` 2 passed、`tls_verifier_recovery_test` 1 passed，合计 6 项全过。
+- v0.4.7 候选真机（Chrome 159）：`tls.peet.ws` 的 JA4、JA4_r、peetprint、Akamai HTTP/2 指纹与直连 Chrome 的对照结果为 EQUAL；`httpbin.org/anything`、`bilibili.com`、`gstatic.com` 页面/接口请求正常；TLS1.3 1-RTT 会话恢复日志确认成功。
+- 发布构建：隔离 target `E:\zen-rs\zen-target-release-v0.4.7`，`build.ps1 build --release` EXIT=0；成品 `zen-plus-rs-v0.4.7-windows-x64.exe` **21,579,264 字节**，SHA256 `040e3686dda4fde33bcc73ba5901de692ba6c1926aa8b58a026a5d776ca85116`。
+- CLI 冒烟：`--version` → `zen-plus-rs 0.4.7`（exit 0）；`--help` → exit 0；未知参数 → exit 2。
+
+### 已知限制
+
+- **真实 ECH 未实现**：仍只保留 GREASE ECH 镜像，不读取 HTTPS DNS 中的 ECHConfig，也不执行 HPKE 加解密/accept_confirmation；当前网络环境（DoH 不可用/超时、部分 Google 域名出站 10053）也无法取得端到端验证条件。
+- **0-RTT 未取得真机接受样本**：只有单测覆盖报价路径与 EndOfEarlyData 逻辑，未在 `max_early_data>0` 源站的新连接恢复握手上取得端到端成功样本。
+- 会话票据缓存为进程内内存、单次使用、每 host 最多 4 张；恢复遇到 HRR 回退完整握手。
+- 未执行长时间压力测试（30 分钟/2 小时 soak 未在本版本重跑）；真实浏览器整轮长测与真实风控 A/B 未做。
+
 ## v0.4.6 — 2026-12-27
 
 相对 **v0.4.5**（`42d362c`）的补丁更新：修复入站 HTTP/2 请求头列表被过早按 16 KiB 拒绝的问题。
