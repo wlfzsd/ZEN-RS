@@ -73,10 +73,11 @@ const RECORD_ALERT: u8 = 0x15;
 const RECORD_CHANGE_CIPHER_SPEC: u8 = 0x14;
 const RECORD_APPLICATION_DATA: u8 = 0x17;
 
-const HS_CLIENT_HELLO: u8 = 0x01;
-const HS_SERVER_HELLO: u8 = 0x02;
-const HS_NEW_SESSION_TICKET: u8 = 0x04;
-const HS_ENCRYPTED_EXTENSIONS: u8 = 0x08;
+ const HS_CLIENT_HELLO: u8 = 0x01;
+ const HS_SERVER_HELLO: u8 = 0x02;
+ const HS_NEW_SESSION_TICKET: u8 = 0x04;
+const HS_END_OF_EARLY_DATA: u8 = 0x05;
+ const HS_ENCRYPTED_EXTENSIONS: u8 = 0x08;
 const HS_CERTIFICATE: u8 = 0x0b;
 const HS_SERVER_KEY_EXCHANGE: u8 = 0x0c;
 const HS_CERTIFICATE_REQUEST: u8 = 0x0d;
@@ -937,8 +938,10 @@ impl MirrorSpec {
     /// 真实 Chrome 159 恢复握手抓包（2026-12-30，resume-capture6/conn2、conn3，本地
     /// OpenSSL 1.3 服务器回 2 张 ticket）：扩展数 19→20，唯一新增项是末尾 0x0029；
     /// 其余扩展（ALPS/ECH-GREASE/keyshare 含 0x11ec+X25519/session_id 32B）保持原样。
-    /// 0-RTT 的 `early_data` 只在票据带 `max_early_data_size` 时出现，位于 PSK 之前；
-    /// 本端当前未真正发送 0-RTT 数据，因此不伪造该扩展。
+    /// 0-RTT 的 `early_data` 只在票据带 `max_early_data_size` 时出现，位于 PSK 之前。
+    /// 本端发送空早期数据（0 字节 0-RTT 记录）：服务端接受时会在 EncryptedExtensions
+    /// 回 `early_data`，客户端随后按 RFC 8446 §4.5 补发 EndOfEarlyData；
+    /// 不接受的源站直接忽略该扩展，仍可走 1-RTT 恢复。
     pub(crate) fn build_resumption_handshake(
         &self,
         random: &[u8; 32],
@@ -957,13 +960,12 @@ impl MirrorSpec {
         psk_payload.extend(((1 + hash.len()) as u16).to_be_bytes());
         psk_payload.push(hash.len() as u8);
         psk_payload.extend(std::iter::repeat(0u8).take(hash.len()));
-        let mut hs = self.build_handshake_core(
-            random,
-            shares,
-            None,
-            None,
-            &[(EXT_PRE_SHARED_KEY, psk_payload)],
-        );
+        let mut extra_exts: Vec<(u16, Vec<u8>)> = Vec::new();
+        if ticket.max_early_data > 0 {
+            extra_exts.push((EXT_EARLY_DATA, Vec::new()));
+        }
+        extra_exts.push((EXT_PRE_SHARED_KEY, psk_payload));
+        let mut hs = self.build_handshake_core(random, shares, None, None, &extra_exts);
         // binder = Finished(binder_key, Transcript-Hash(Truncate(CH)))
         // 截断口径（rustls-0.23.49 src/client/tls13.rs fill_in_psk_binder /
         // msgs/handshake.rs encoding_for_binder_signing）：去掉末尾 binders 向量整体
@@ -2735,6 +2737,8 @@ struct EncryptedExtensions {
     alpn: Option<Vec<u8>>,
     /// 源站是否回了 application_settings（ALPS）及其使用的扩展码点。
     alps: Option<u16>,
+    /// 源站是否接受了 0-RTT early_data（回空扩展 0x002a）。
+    early_data: bool,
 }
 
 /// 解析 TLS 1.3 EncryptedExtensions：ALPN 与 ALPS 应答。
@@ -2753,6 +2757,7 @@ fn check_encrypted_extensions(body: &[u8]) -> MResult<EncryptedExtensions> {
     let mut er = Reader::new(raw);
     let mut negotiated = None;
     let mut alps = None;
+    let mut early_data = false;
     while er.remaining() > 0 {
         let id = er.u16()?;
         let data = er.vec_u16()?;
@@ -2760,11 +2765,19 @@ fn check_encrypted_extensions(body: &[u8]) -> MResult<EncryptedExtensions> {
             negotiated = parse_server_alpn(Some(data))?;
         } else if id == EXT_APPLICATION_SETTINGS || id == EXT_APPLICATION_SETTINGS_OLD {
             alps = Some(id);
+        } else if id == EXT_EARLY_DATA {
+            if !data.is_empty() {
+                return Err(MimicError::Protocol(
+                    "EncryptedExtensions.early_data 必须为空扩展".into(),
+                ));
+            }
+            early_data = true;
         }
     }
     Ok(EncryptedExtensions {
         alpn: negotiated,
         alps,
+        early_data,
     })
 }
 
@@ -2777,7 +2790,7 @@ async fn tls13_finish<S>(
     verifier: &WebPkiServerVerifier,
     suite: u16,
     ks: Tls13KeySchedule,
-    _resumed: bool,
+    resumed: bool,
     ticket_cache_key: String,
 ) -> MResult<MirrorStream<S>>
 where
@@ -2795,6 +2808,8 @@ where
     let mut negotiated_alpn: Option<Vec<u8>> = None;
     // 源站回了 ALPS 时记下其码点，用于回客户端 EncryptedExtensions。
     let mut alps_ack: Option<u16> = None;
+    // 源站是否接受了 0-RTT early_data。接受后必须在客户端 Finished 之前发 EndOfEarlyData。
+    let mut early_data_accepted = false;
 
     loop {
         let th_before = conn.transcript_hash(hash);
@@ -2809,6 +2824,14 @@ where
                 let ee = check_encrypted_extensions(&body)?;
                 negotiated_alpn = ee.alpn;
                 alps_ack = ee.alps;
+                if ee.early_data {
+                    if !resumed {
+                        return Err(MimicError::Protocol(
+                            "非恢复握手收到 early_data 接受应答".into(),
+                        ));
+                    }
+                    early_data_accepted = true;
+                }
             }
             // 源站要客户端证书：本端没有，按 RFC 8446 §4.4.2 发空 Certificate。
             HS_CERTIFICATE_REQUEST => want_client_cert = true,
@@ -2886,6 +2909,14 @@ where
     if want_client_cert {
         conn.write_handshake(HS_CERTIFICATE, &[0x00, 0x00, 0x00, 0x00])
             .await?;
+    }
+    if early_data_accepted {
+        // RFC 8446 §4.5：服务端接受 early_data 后，客户端在 Finished 之前发 EndOfEarlyData
+        // （空体，用 client_handshake_traffic_secret 加密），并计入后续 transcript。
+        conn.write_handshake(HS_END_OF_EARLY_DATA, &[]).await?;
+        zlog_info!(
+            "[hello] 源站接受 0-RTT early_data：host={server_name}，已发送 EndOfEarlyData（空早期数据）"
+        );
     }
     let th = conn.transcript_hash(hash);
     let client_finished = ks.finished(&ks.client_hs_secret, &th);
@@ -4437,5 +4468,55 @@ mod tests {
         assert!(take_cached_ticket(&key).is_none(), "取空后不再可用");
         store_cached_ticket(key.clone(), mk(10));
         assert!(take_cached_ticket(&key).is_none(), "低于过期余量的票据不可用");
+    }
+
+    #[test]
+    fn resumption_hello_with_early_data_offers_extension_before_psk() {
+        let raw = build_test_hello();
+        let spec = MirrorSpec::parse_record(&raw).expect("解析测试 ClientHello");
+        let shares = KeyShares::generate(&spec).expect("生成密钥共享").public().expect("公钥");
+        let ticket = CachedTicket {
+            psk: vec![0x5au8; 32],
+            ticket: vec![0x33u8; 64],
+            age_add: 0x1122_3344,
+            received: Instant::now(),
+            lifetime: 3600,
+            suite: 0x1301,
+            max_early_data: 14336,
+        };
+        let random = [0x78u8; 32];
+        let resumed = spec.build_resumption_handshake(&random, &shares, &ticket).expect("恢复 Hello");
+        let fresh = spec.build_handshake(&random, &shares, None);
+        // early_data 空扩展 4B + PSK 扩展 111B。
+        assert_eq!(resumed.len(), fresh.len() + 111 + 4);
+        let body = &resumed[4..];
+        let mut off = 2 + 32;
+        off += 1 + body[off] as usize;
+        off += 2 + u16::from_be_bytes([body[off], body[off + 1]]) as usize;
+        off += 1 + body[off] as usize;
+        let extensions_len = u16::from_be_bytes([body[off], body[off + 1]]) as usize;
+        let ext_start = off + 2;
+        let mut p = ext_start;
+        let mut ids: Vec<u16> = Vec::new();
+        while p < ext_start + extensions_len {
+            let id = u16::from_be_bytes([body[p], body[p + 1]]);
+            let len = u16::from_be_bytes([body[p + 2], body[p + 3]]) as usize;
+            ids.push(id);
+            p += 4 + len;
+        }
+        assert_eq!(ids.len(), spec.extensions.len() + 2);
+        assert_eq!(ids[ids.len() - 2], EXT_EARLY_DATA, "early_data 必须位于 PSK 之前");
+        assert_eq!(*ids.last().unwrap(), EXT_PRE_SHARED_KEY, "pre_shared_key 必须最后");
+    }
+
+    #[test]
+    fn encrypted_extensions_parses_early_data_acceptance() {
+        // u16 扩展总长=4 + early_data(0x002a) 空扩展
+        let ee = check_encrypted_extensions(&[0x00, 0x04, 0x00, 0x2a, 0x00, 0x00]).expect("解析 EE");
+        assert!(ee.early_data);
+        assert!(ee.alpn.is_none());
+        assert!(ee.alps.is_none());
+        // 非空 early_data 数据违反 RFC 8446（该扩展在此消息里必须为空）
+        assert!(check_encrypted_extensions(&[0x00, 0x05, 0x00, 0x2a, 0x00, 0x01, 0x00]).is_err());
     }
 }
