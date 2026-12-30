@@ -1,8 +1,34 @@
-# status=active | date=2026-12-27 | verified_at=2026-12-27 10:22 | depends=Cargo.toml#sha256:5e278c159e29cac2 | supersedes= | scope=ZEN-RS 版本更新日志（v0.2.0 起，最新发布 v0.4.6；发布流程见 docs/RELEASE_PROCESS.md）
+# status=active | date=2026-12-30 | verified_at=2026-12-30 10:54 | depends=Cargo.toml#sha256:26b3a29ebaa6d313 | supersedes= | scope=ZEN-RS 版本更新日志（v0.2.0 起，最新发布 v0.4.8；发布流程见 docs/RELEASE_PROCESS.md）
 
 # 更新日志（CHANGELOG）
 
 本文件记录 ZEN-RS 的版本更新。版本号三处一致：`Cargo.toml`（`[workspace.package] version`）↔ git tag `vX.Y.Z` ↔ GitHub Release tag；**每次发布 GitHub 必须同时上传该版本最新成品 exe 与 `SHA256SUMS.txt`**，具体步骤见 [`docs/RELEASE_PROCESS.md`](docs/RELEASE_PROCESS.md)。实测数字与口径详见 [`README.md`](README.md) 与 [`docs/COMPARISON_ZENDESKTOP.md`](docs/COMPARISON_ZENDESKTOP.md)。
+
+## v0.4.8 — 2026-12-30
+
+相对 **v0.4.7**（`10e46e9`）的补丁更新：修复 TLS 1.3 会话恢复被源站接受 0-RTT 时 `EndOfEarlyData` 用错加密密钥导致的连接失败（表现为运行一段时间后大量站点 502）。
+
+### 修复
+
+- **TLS 1.3 0-RTT `EndOfEarlyData` 密钥与消息顺序（`crates/zen-net/src/proxy/tls_mimic.rs`）**：
+  - `Tls13KeySchedule::early_cipher` 按 RFC 8446 §7.1 从 PSK 派生 client early traffic secret（`c e traffic`，transcript 为 ClientHello），用早期流量密钥加密并发送 `EndOfEarlyData`，随后恢复握手密钥写后续握手消息；发送顺序提前到 ALPS 客户端 EncryptedExtensions 与客户端证书/Finished 之前，与 BoringSSL / rustls 一致。
+  - 根因：v0.4.7 在源站接受 `early_data` 后，仍用服务器 Finished 后的握手密钥加密 `EndOfEarlyData`，且排在 ALPS 应答之后；源站按早期密钥解密失败返回 `bad_record_mac(20)` alert，导致该连接请求失败。日志统计 660 次相关失败全部紧随“出站会话恢复成功 + 源站接受 0-RTT”路径，全新握手不受影响。
+- **版本**：`Cargo.toml` `[workspace.package] version` 0.4.7 → **0.4.8**，`Cargo.lock` 5 个 `zen-*` 包同步；`--version` → `zen-plus-rs 0.4.8`。
+
+### 验证摘要
+
+- `tls_mimic` 单元测试：**23 passed / 0 failed**（`build.ps1 test -p zen-net --release --lib tls_mimic`）。
+- 真实源站会话恢复探针（`E:\zen-rs\fp-audit-20261230\probe_resume.py`，Python 3.12 TLS 1.3 会话复用经隔离代理访问 `dl.google.com:443/generate_204`）：
+  - v0.4.7 旧 exe：恢复连接 3/3 返回 **502 Bad Gateway**（日志“源站接受 0-RTT early_data：已发送 EndOfEarlyData”，随后上游请求失败 connection error）。
+  - v0.4.8 新 exe：恢复连接 **5/5 返回 204 No Content**，日志 6 次“已用早期流量密钥发送 EndOfEarlyData”，`bad_record_mac` 计数 **0**。
+- 全量 `zen-net --lib`：328 passed / 1 failed（失败为 `app::reload_tests::start_after_stop_reuses_engine_when_inputs_unchanged`，位于未改动的 `app.rs`；本次仅改动 `tls_mimic.rs`，未确认是否 v0.4.6 既有环境相关失败）/ 2 ignored。
+- 发布构建：隔离 target `E:\zen-target-release-v0.4.8`，`build.ps1 build --release` EXIT=0；成品 `zen-plus-rs-v0.4.8-windows-x64.exe` **21,582,336 字节**，SHA256 `bac668c7f2db8017608272923bbc4e2b85e833216086fb5512d3a27d033367bd`。
+
+### 已知限制
+
+- 真实 ECH 仍未实现（同 v0.4.7 限制）。
+- 0-RTT 仅发送空早期数据；恢复握手遇到 HRR 仍回退完整握手。
+- 未重跑 30 分钟/2 小时长稳；真实浏览器长轮（视频）未复跑。
 
 ## v0.4.7 — 2026-12-30
 

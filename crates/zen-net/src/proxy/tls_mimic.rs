@@ -2443,6 +2443,18 @@ impl Tls13KeySchedule {
     fn app_secret(&self, label: &[u8], transcript_hash: &[u8]) -> Vec<u8> {
         derive_secret(self.hash, &self.master_secret, label, transcript_hash)
     }
+
+    /// RFC 8446 §4.5：服务端接受 early_data 后，客户端 `EndOfEarlyData` 必须用
+    /// client_early_traffic_secret（标签 `c e traffic`，transcript=ClientHello）加密，
+    /// 而不是 client_handshake_traffic_secret。错用握手密钥时源站解密首条恢复请求即回
+    /// bad_record_mac(20)，表现为恢复连接全部 502、全新握手正常。
+    fn early_cipher(&self, psk: &[u8], client_hello_hash: &[u8]) -> MResult<RecordCipher> {
+        let zeros = self.hash.zero_filled();
+        let early_secret = hkdf_extract(self.hash, &zeros, psk);
+        let client_early_secret =
+            derive_secret(self.hash, &early_secret, b"c e traffic", client_hello_hash);
+        self.cipher(&client_early_secret)
+    }
 }
 
 /// HRR 之后的 transcript 前缀：`message_hash(ClientHello1)`（RFC 8446 §4.4.1）。
@@ -2679,6 +2691,15 @@ where
             &th_sh,
             psk_for_schedule.as_deref(),
         )?;
+        let early_cipher = if resumed {
+            let ticket = cached_ticket.as_ref().ok_or_else(|| {
+                MimicError::Protocol("会话恢复缺少源站票据，无法派生 early traffic secret".into())
+            })?;
+            let client_hello_hash = ks.hash.digest(&ch);
+            Some(ks.early_cipher(&ticket.psk, &client_hello_hash)?)
+        } else {
+            None
+        };
         conn.tls13 = true;
         let read = ks.cipher(&ks.server_hs_secret)?;
         let write = ks.cipher(&ks.client_hs_secret)?;
@@ -2697,6 +2718,7 @@ where
             sh.suite,
             ks,
             resumed,
+            early_cipher,
             cache_key,
         )
         .await
@@ -2791,6 +2813,7 @@ async fn tls13_finish<S>(
     suite: u16,
     ks: Tls13KeySchedule,
     resumed: bool,
+    early_cipher: Option<RecordCipher>,
     ticket_cache_key: String,
 ) -> MResult<MirrorStream<S>>
 where
@@ -2881,6 +2904,26 @@ where
     // 必须在写客户端 EncryptedExtensions / Certificate / Finished **之前**取。
     let th_app = conn.transcript_hash(hash);
 
+    if early_data_accepted {
+        // RFC 8446 §4.5：服务端接受 early_data 后，EndOfEarlyData 用客户端早期流量密钥加密，
+        // 且必须是客户端 flight 的第一条握手消息（BoringSSL tls13_client.cc 的状态顺序：
+        // state_send_end_of_early_data → state_send_client_encrypted_extensions → cert → Finished）。
+        // 本端未发早期数据记录，故早期密钥序号为 0；写完立即切回握手密钥（序号仍为 0）。
+        let early = early_cipher.ok_or_else(|| {
+            MimicError::Protocol("服务端接受 early_data 但本端缺少 client_early_traffic_secret".into())
+        })?;
+        let handshake_write = conn.out_cipher.take().ok_or_else(|| {
+            MimicError::Protocol("TLS1.3 写方向缺少握手密钥".into())
+        })?;
+        conn.out_cipher = Some(early);
+        let write_res = conn.write_handshake(HS_END_OF_EARLY_DATA, &[]).await;
+        conn.out_cipher = Some(handshake_write);
+        write_res?;
+        zlog_info!(
+            "[hello] 源站接受 0-RTT early_data：host={server_name}，已用早期流量密钥发送 EndOfEarlyData（空早期数据）"
+        );
+    }
+
     if let Some(codepoint) = alps_ack {
         // ALPS：只有客户端 ClientHello 提供过该码点，源站才允许应答；应答后客户端
         // 必须回一条客户端 EncryptedExtensions：u16 扩展总长 + [u16 码点 + u16 长度 + 数据]。
@@ -2909,14 +2952,6 @@ where
     if want_client_cert {
         conn.write_handshake(HS_CERTIFICATE, &[0x00, 0x00, 0x00, 0x00])
             .await?;
-    }
-    if early_data_accepted {
-        // RFC 8446 §4.5：服务端接受 early_data 后，客户端在 Finished 之前发 EndOfEarlyData
-        // （空体，用 client_handshake_traffic_secret 加密），并计入后续 transcript。
-        conn.write_handshake(HS_END_OF_EARLY_DATA, &[]).await?;
-        zlog_info!(
-            "[hello] 源站接受 0-RTT early_data：host={server_name}，已发送 EndOfEarlyData（空早期数据）"
-        );
     }
     let th = conn.transcript_hash(hash);
     let client_finished = ks.finished(&ks.client_hs_secret, &th);
