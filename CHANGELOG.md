@@ -1,4 +1,4 @@
-# status=active | date=2026-12-31 | verified_at=2026-12-31 15:51 | depends=Cargo.toml#sha256:3f65e41d66bd6812 | supersedes= | scope=ZEN-RS 版本更新日志（v0.2.0 起，最新发布 v0.4.10；发布流程见 docs/RELEASE_PROCESS.md）
+# status=active | date=2026-12-31 | verified_at=2026-12-31 16:57 | depends=Cargo.toml#sha256:3f65e41d66bd6812 | supersedes= | scope=ZEN-RS 版本更新日志（v0.2.0 起，最新发布 v0.4.10；发布流程见 docs/RELEASE_PROCESS.md）
 
 # 更新日志（CHANGELOG）
 
@@ -25,8 +25,14 @@
 - 构建与冒烟：隔离 target `E:\zen-rs\zen-target-release-v0.4.10`，`build.ps1 build --release` EXIT=0；产物 **21,588,992 字节**，SHA256 `c168adb544535c485774a16223f2cd9ec7c871a626787d31149948ff37d11e51`；`--version` → `zen-plus-rs 0.4.10` exit 0，`--help` exit 0，未知参数 exit 2。
 - 独立复验（另一只读代理审源码与日志，独立重跑测试）：**VERDICT: PASS**（`测试临时\v049_opt_20261231\v_verify_v0410.md`）；独立重跑 `tls_mimic` 36 passed / 0 failed；全量 lib 341 passed / 1 failed 经 v0.4.9 基线工作树复现同一失败，判为既有环境/基线问题。残余风险（不阻断，详见报告）：P-521/FFDHE 仅保留广告而本端不能生成，若源站 HRR 恰选这些组会 Unsupported 且当前重试不降级；既有 `poll_shutdown` 边界可能重复发 close_notify；读路径 drain 忽略 Pending 依赖标准 AsyncWrite 唤醒；0x11ec 的 HRR 与只读自动 flush 无专用单测（由日志旁证）。
 
+### 压力测试补记（2026-12-31）
+
+- 按项目专用 30 分钟隔离长稳流程补跑两轮（同已发布 exe，3,144 规则、每 2s 一请求、6 个公网 primary URL 轮转 + 回环、每 30s 采样、EWS 反证；采样/阈值未改）。**综合判定：未全绿**。首轮私有提交首→末 +9.36 MB＞8 MB 阈值（`priv_pass=false`），后半斜率 −4.43 MB/h、R²=0.132；次轮 +7.98 MB≤8 MB（仅低 0.02 MB）边界通过，峰值 27.33 MB@t=1710s、末点回落。两轮 p50 主口径漂移 −8.66%、+0.21% 通过，句柄非单调（198→207、204→213），请求成功 887/887、900/900、ERROR 0，EWS 工作集降 96.46%/98.70% 而私有提交零回落，收尾端口与进程清零。
+- 判定：无确认内存泄漏或本版回归证据；旧版 v0.4.9 既往两轮也在 8 MB 附近一过一不过，差异处启动/分配器驻留与外部网络波动混杂，不能归因代码，也不能宣称压力通过。30 分钟轻载不等于高并发/2 或 24 小时/真实浏览器/87 万规则；本轮流量未触发出站恢复、KeyUpdate 或 HRR，功能证据仍为单测与四模式独立源站互通。不据此改码、重建或重发已发布二进制；仅文档补记不升版本。原始数据与独立复算见 `测试临时\v0410_stress_20261231`、`v0410_stress_rerun1_20261231` 与叶子页 `STRESS_VERIFY_v0.4.10_20261231.md`。
+
 ### 已知限制
 
+- 专用长稳严格判据未全绿（一轮私有提交超阈；两轮合并非统计显著，长期斜率未证明）。
 - 真实 ECH 仍未实现（仅 GREASE ECH 保形，同前）；真实 ECH 流量须作为透传/排除 MITM 边界处理。
 - 本版仍有意不报价任何 0-RTT early_data，因此不会发送早期应用数据。
 - HTTP/3/QUIC 未实现；现有代理只走 TCP/TLS 与 h2/http1.1，不声称支持 H3。立项须满足 `docs/H3_DECISION.md` 四项门槛。
