@@ -1,4 +1,4 @@
-# status=active | date=2026-12-31 | verified_at=2026-12-31 15:10 | depends=Cargo.toml#sha256:9269e8189d4e40de | supersedes=旧分支未跟踪的 zen-plus-rs/AGENTS.md（v0.4.6 时代素材，版本与缺口清单已过期，不作为依据） | scope=ZEN-RS 协作/发布/版本/产物生成规范（事实真源见文内指针）
+# status=active | date=2026-12-31 | verified_at=2026-12-31 15:50 | depends=Cargo.toml#sha256:3f65e41d66bd6812 | supersedes=旧分支未跟踪的 zen-plus-rs/AGENTS.md（v0.4.6 时代素材，版本与缺口清单已过期，不作为依据） | scope=ZEN-RS 协作/发布/版本/产物生成规范（事实真源见文内指针）
 
 # AGENTS.md — ZEN-RS（Rust 项目协作与发布规范）
 
@@ -8,6 +8,7 @@
 
 - ZEN-RS 是 Windows 系统级去广告/隐私代理（Rust，`zen-gui` + `zen-net` + `zen-core`/`zen-rules`/`zen-filter`）；`zen-desktop` 为功能语义上游。
 - **指纹方向是「转发保真」**：解密后出站时尽可能保留入站浏览器原始样本的细节（TLS ClientHello、HTTP/2 设置与头序、HTTP/1 原始头字节、WebSocket 原始握手）。不是「把出站统一伪装成某个固定浏览器」；入站没有而代理自造（如无依据的空 `early_data`）、或入站有而代理丢失，都是缺口。内置静态 Chrome TLS 档案不是默认方向。
+- **HTTP/3 / QUIC 不在当前 TCP/TLS 中间人路径上**：不因协议存在或「以后可能用到」立项；只有同时满足真实场景流量证据、认证边界清晰、独立真实性基线与隔离落地四项门槛才评估，决策见 `docs/H3_DECISION.md`。
 - 事实优先级：本轮实测/代码与配置现值 ＞ 用户本轮明示 ＞ 带 `status=active` 头的文档 ＞ 历史/未跟踪文档/记忆。版本真源是 `Cargo.toml` 的 `[workspace.package] version`；发布流程见 `docs/RELEASE_PROCESS.md`；更新记录见 `CHANGELOG.md`；下载数字以 `README.md` 与固定发布目录的 `RELEASE_NOTES.md`/`SHA256SUMS.txt` 为准。
 - 开工前先核对基线：`git status --porcelain`（改动要能逐项解释）、`git describe --tags --always`、`git rev-parse HEAD`、`git log --oneline v<上一个版本>..HEAD`。处于落后分支、实验分支或带未提交脏改动的工作树，不得直接出成品；从最新 `master`/发布 tag 建干净分支或 worktree。
 - 构建/测试用 `cargo` 不在默认 PATH 时，走仓内 `build.ps1`（自带 MSVC/SDK 环境与 target 锁），不要手拼链接环境。
@@ -61,6 +62,8 @@
 - 指纹保真优先：出站 ClientHello 逐项镜像入站样本（扩展顺序/长度/ECH-GREASE 保形/ALPS/密钥共享等）；不得因重试降级指纹；重试重拨用同款镜像结构并强制完整握手，不得再次消耗源站票据。
 - 入站未提供的能力不由代理凭空报价：入站 rustls 不接受 early_data 时，出站恢复握手绝不添加空 `early_data(0x002a)`；源站任何 `early_data` 接受应答按协议错误处理。真实 ECH 仍是边界（仅 GREASE 保形）；透传/排除 MITM 的边界须如实写。
 - 会话恢复遇 HelloRetryRequest：同一连接构造 CH2，按 RFC 8446 重算 PSK binder（`message_hash(CH1) || HRR || Truncate(CH2)`），保留同哈希 PSK、不带 `early_data`、只发所要求单组 `key_share`、cookie 只一层长度前缀、CH2 记录版本 `0x0303`；哈希不一致才放弃 PSK 走完整 CH2。票据缓存键含主机名（小写）+端口+ALPN，单次使用，取出即删。
+- TLS 1.3 KeyUpdate：收到 `update_requested` 必须在下一批应用数据前用旧写密钥回 `update_not_requested` 再轮换写方向；只读方向按每条 KeyUpdate 推进接收密钥；`request_update` 仅允许 0/1，其余协议错误；只更新读方向是实现缺口。
+- `supported_groups` 是入站浏览器指纹的一部分：出站扩展的原始列表与顺序必须逐字节保留（含当前不能协商的 P-521、FFDHE 等）；只能裁剪本端自造 `key_share` 的生成清单，不得用「本端支持范围」改写入站广告。
 - 行为改动必须带单测（含反例/边界）与完整验证记录；`tls_mimic` 等模块测试通过不等于真机通过；真机结论必须给命令、样本数、日志行或哈希。已知基线失败（如 `app::reload_tests::start_after_stop_reuses_engine_when_inputs_unchanged`，自 v0.4.3 起既有）不得冒充本次引入，也不在本轮顺手修。
 - `third_party/` 是生产依赖的 vendored 补丁（`h2-0.4.21`、`hyper-1.13.1` 等），不要随手改/删；改动须单列来源与验证。
 

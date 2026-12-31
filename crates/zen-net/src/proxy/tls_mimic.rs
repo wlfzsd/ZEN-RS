@@ -706,34 +706,19 @@ impl MirrorSpec {
             .retain(|(id, _)| !matches!(*id, EXT_PRE_SHARED_KEY | EXT_EARLY_DATA));
     }
 
-    /// 只留本端能算密钥共享的组：X25519 / P-256 / P-384，外加 GREASE 占位。
+    /// 支持组保真：`supported_groups` 的原始载荷原样保留，不再按本端能力改动。
     ///
-    /// 依据: `uptls.go:172-214`（Go 的 `sanitizeSpecForGo`）。差异：ring 没有 P-521，
-    /// 所以 P-521 会被裁掉；Go 能算 P-521 因而保留。Chrome/Edge/Firefox 现在都不发
-    /// P-521，影响面只落在古老的定制品上，且只影响 JA3 的 curves 一段。
+    /// 该扩展是 JA3/JA4/peetprint 直接可见的指纹维度；P-521、FFDHE 等组即使 ring 0.17
+    /// 无法协商，也不能从广告列表里删掉（本端只对能算 ECDH 的组发 key_share，RFC 8446
+    /// §4.2.8 允许只对 supported_groups 的子集提供共享）。真正被服务端 HRR 选中本端
+    /// 算不出的组时，在 HRR 分支明确报 Unsupported，由上层重试，不静默改指纹。
     ///
+    /// 仅裁剪出站 key_share 的生成清单（本端没有对应私钥的组无法生成共享）。
     /// 若裁完一个可用组都不剩 → 返回 `Err(Unsupported)`，上层按"抓不到可用 spec"
     /// 回退本端默认 TLS（与 Go `extractMimicSpec` 返回 nil 同一条路径）。
     fn trim_groups(&mut self) -> MResult<()> {
-        let usable = |g: u16| -> bool {
-            matches!(g, GROUP_X25519 | GROUP_X25519_MLKEM768 | GROUP_P256 | GROUP_P384) || is_grease(g)
-        };
-
-        if !self.groups.is_empty() {
-            self.groups.retain(|g| usable(*g));
-            // 回写 supported_groups 的 payload（保持客户端顺序）。
-            let mut payload = Vec::with_capacity(2 + self.groups.len() * 2);
-            payload.extend(((self.groups.len() * 2) as u16).to_be_bytes());
-            for g in &self.groups {
-                payload.extend(g.to_be_bytes());
-            }
-            for (id, data) in self.extensions.iter_mut() {
-                if *id == EXT_SUPPORTED_GROUPS {
-                    *data = payload.clone();
-                    break;
-                }
-            }
-        }
+        let usable = |g: u16| -> bool { group_is_computable(g) || is_grease(g) };
+        // 保留 self.groups 与 EXT_SUPPORTED_GROUPS 原始载荷（字节级镜像，不重写长度/顺序）。
 
         // GREASE 组保留（与 Go `uptls.go:184` 的 `usable()` 对齐：isGREASE 也算可用），
         // 出站 key_share 里会对应生成 1 字节填充——实测这 5 字节是"与 Go 出站逐字节同构"
@@ -2085,6 +2070,14 @@ impl KeyShares {
     }
 }
 
+/// 本端确实能生成临时共享并完成协商的组；GREASE 只是占位、不算可协商组。
+fn group_is_computable(group: u16) -> bool {
+    matches!(
+        group,
+        GROUP_X25519 | GROUP_X25519_MLKEM768 | GROUP_P256 | GROUP_P384
+    )
+}
+
 fn group_agreement_alg(group: u16) -> Option<&'static ring::agreement::Algorithm> {
     match group {
         GROUP_X25519 => Some(&ring::agreement::X25519),
@@ -2332,16 +2325,38 @@ fn outbound_ticket_cache() -> &'static Mutex<HashMap<String, Vec<CachedTicket>>>
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 取出一张可用票据（单次使用：取出即删除，握手失败也不会被反复重试）。
-fn take_cached_ticket(key: &str) -> Option<CachedTicket> {
+#[derive(Default)]
+struct TicketTakeReport {
+    /// 取出后该 host 余量。
+    remaining: usize,
+    /// 本次清理掉的已过期/到期余量不足票据数。
+    expired_removed: usize,
+}
+
+/// 取出一张可用票据（单次使用：取出即删除，握手失败也不会被反复重试），并返回缓存观测值。
+/// 空列表同时从 map 移除，避免已耗尽的 host 占用 128 项容量。
+fn take_cached_ticket_detailed(key: &str) -> (Option<CachedTicket>, TicketTakeReport) {
     let mut map = match outbound_ticket_cache().lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
     let now = Instant::now();
-    let list = map.get_mut(key)?;
+    let Some(list) = map.get_mut(key) else {
+        return (None, TicketTakeReport::default());
+    };
+    let before = list.len();
     list.retain(|t| t.usable(now));
-    list.pop()
+    let expired_removed = before - list.len();
+    let ticket = list.pop();
+    let remaining = list.len();
+    if list.is_empty() {
+        map.remove(key);
+    }
+    (ticket, TicketTakeReport { remaining, expired_removed })
+}
+
+fn take_cached_ticket(key: &str) -> Option<CachedTicket> {
+    take_cached_ticket_detailed(key).0
 }
 
 fn store_cached_ticket(key: String, ticket: CachedTicket) {
@@ -2588,13 +2603,19 @@ where
     let cache_key = ticket_cache_key(server_name, port, spec);
     // 单次使用：取出即从缓存删除；若远端拒绝票据/握手失败，下一次重试自动退回完整握手。
     // 只在入站浏览器本身带 PSK（真实恢复）时出站才尝试恢复；入站全新则出站也全新。
-    let cached_ticket = if spec.saw_psk {
-        take_cached_ticket(&cache_key)
+    let (cached_ticket, take_report) = if spec.saw_psk {
+        take_cached_ticket_detailed(&cache_key)
     } else {
-        None
+        (None, TicketTakeReport::default())
     };
-    if spec.saw_psk && cached_ticket.is_none() {
-        zlog_info!("[hello] 入站为恢复握手但源站票据缓存无可用项 host={server_name} port={port}，出站退回完整握手");
+    match (&cached_ticket, spec.saw_psk) {
+        (Some(ticket), _) => {
+            zlog_info!("[hello] 源站票据缓存命中 host={server_name} port={port} ticket_len={} remaining={} expired_removed={}", ticket.ticket.len(), take_report.remaining, take_report.expired_removed);
+        }
+        (None, true) => {
+            zlog_info!("[hello] 入站为恢复握手但源站票据缓存无可用项 host={server_name} port={port} remaining=0 expired_removed={}，出站退回完整握手", take_report.expired_removed);
+        }
+        (None, false) => {}
     }
     let mut psk_offered = false;
     let publics = shares.public()?;
@@ -2696,7 +2717,9 @@ where
                         "HelloRetryRequest 所选组 0x{g:04x} 已在 ClientHello1 的 key_share 中发送"
                     )));
                 }
-                if group_agreement_alg(g).is_none() {
+                // 混合组 0x11ec 不走 group_agreement_alg，但 KeyShares::generate_group/agree 已支持；
+                // HRR 校验必须与生成能力同表，否则会误拒服务端对已广告混合组的 CH2 请求。
+                if !group_is_computable(g) {
                     return Err(MimicError::Unsupported(format!(
                         "HelloRetryRequest 要求本端不支持的组 0x{g:04x}"
                     )));
@@ -3399,6 +3422,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MirrorStream<S> {
                             return Poll::Ready(Err(e));
                         }
                         self.stage = ReadStage::Header;
+                        // KeyUpdate 应答可能刚排入写队列；读侧轮询也立即尝试送出。
+                        if self.wire_pos < self.wire_out.len() {
+                            if let Poll::Ready(Err(e)) = self.poll_drain_writes(cx) {
+                                return Poll::Ready(Err(e));
+                            }
+                        }
                     }
                 }
                 ReadStage::Body => {
@@ -3428,6 +3457,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MirrorStream<S> {
                         return Poll::Ready(Err(e));
                     }
                     self.stage = ReadStage::Header;
+                    // 源站要求 KeyUpdate 时本端可能暂时没有应用数据要写；不能把应答
+                    // 扣在 wire_out 里等下一次 poll_write，读路径这里顺带把它发出去。
+                    if self.wire_pos < self.wire_out.len() {
+                        if let Poll::Ready(Err(e)) = self.poll_drain_writes(cx) {
+                            return Poll::Ready(Err(e));
+                        }
+                    }
                 }
             }
         }
@@ -3485,17 +3521,52 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MirrorStream<S> {
         Ok((inner, plain[..pos].to_vec()))
     }
 
-    /// 处理 post-handshake 握手消息：NewSessionTicket 解析并缓存 PSK，KeyUpdate 换读密钥。
+    /// 按 RFC 8446 §7.2 推进一代 traffic secret（标签 traffic upd，空上下文）。
+    fn next_traffic_secret(&self, secret: &[u8]) -> Vec<u8> {
+        hkdf_expand_label(self.hash, secret, b"traffic upd", &[], self.hash.len())
+    }
+
+    fn cipher_for_traffic_secret(&self, secret: &[u8]) -> MResult<RecordCipher> {
+        let key = hkdf_expand_label(self.hash, secret, b"key", &[], self.kind.key_len());
+        let iv = hkdf_expand_label(self.hash, secret, b"iv", &[], 12);
+        RecordCipher::new(self.kind, &key, &iv, false, AadMode::Tls13)
+    }
+
+    /// 收到对端 KeyUpdate：立刻把接收密钥推进一代。
+    fn advance_read_traffic(&mut self) -> MResult<()> {
+        let next = self.next_traffic_secret(&self.read_secret);
+        let cipher = self.cipher_for_traffic_secret(&next)?;
+        self.read_secret = next;
+        self.conn.in_cipher = Some(cipher);
+        Ok(())
+    }
+
+    /// 应答 update_requested：RFC 8446 §4.6.3 要求自己的 KeyUpdate 用旧写密钥加密，
+    /// 且其后所有应用流量切到下一代写密钥；request_update 回 update_not_requested(0)。
+    fn send_key_update_reply(&mut self) -> MResult<()> {
+        let msg = [HS_KEY_UPDATE, 0, 0, 1, 0];
+        let record = self.encrypt_record(RECORD_HANDSHAKE, &msg)?;
+        self.wire_out.extend_from_slice(&record);
+        let next = self.next_traffic_secret(&self.write_secret);
+        let cipher = self.cipher_for_traffic_secret(&next)?;
+        self.write_secret = next;
+        self.conn.out_cipher = Some(cipher);
+        zlog_info!("[hello] 已应答源站 KeyUpdate：旧写密钥回 update_not_requested 并轮换写密钥");
+        Ok(())
+    }
+
+    /// 处理 post-handshake 握手消息：NewSessionTicket 解析并缓存 PSK，KeyUpdate 双向轮换。
     fn process_post_handshake(&mut self) -> MResult<()> {
+        let mut reply_needed = false;
         loop {
             if self.hs_buf.len() < 4 {
-                return Ok(());
+                break;
             }
             let len = ((self.hs_buf[1] as usize) << 16)
                 | ((self.hs_buf[2] as usize) << 8)
                 | self.hs_buf[3] as usize;
             if self.hs_buf.len() < 4 + len {
-                return Ok(());
+                break;
             }
             let typ = self.hs_buf[0];
             let body = self.hs_buf[4..4 + len].to_vec();
@@ -3503,33 +3574,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MirrorStream<S> {
             match typ {
                 HS_NEW_SESSION_TICKET => self.handle_new_session_ticket(&body)?,
                 HS_KEY_UPDATE => {
+                    if !self.tls13 {
+                        return Err(MimicError::Protocol("TLS1.2 连接收到 KeyUpdate".into()));
+                    }
                     if body.len() != 1 {
                         return Err(MimicError::Protocol("KeyUpdate 长度非法".into()));
                     }
-                    if self.tls13 {
-                        self.read_secret = hkdf_expand_label(
-                            self.hash,
-                            &self.read_secret,
-                            b"traffic upd",
-                            &[],
-                            self.hash.len(),
-                        );
-                        let key = hkdf_expand_label(
-                            self.hash,
-                            &self.read_secret,
-                            b"key",
-                            &[],
-                            self.kind.key_len(),
-                        );
-                        let iv = hkdf_expand_label(self.hash, &self.read_secret, b"iv", &[], 12);
-                        self.conn.in_cipher =
-                            Some(RecordCipher::new(self.kind, &key, &iv, false, AadMode::Tls13)?);
+                    match body[0] {
+                        0 => {}
+                        1 => reply_needed = true,
+                        other => {
+                            return Err(MimicError::Protocol(format!(
+                                "KeyUpdate request_update 非法: {other}"
+                            )));
+                        }
                     }
+                    self.advance_read_traffic()?;
                 }
                 // 其余 post-handshake 消息（CertificateRequest 等）本端不处理。
                 _ => {}
             }
         }
+        // 连续收到的多个 update_requested 只应答一次（RFC 8446 §4.6.3 允许合并应答）；
+        // 对端每发一个 KeyUpdate 都已各自切了一代发送密钥，本端读密钥在上面逐条推进。
+        if reply_needed {
+            self.send_key_update_reply()?;
+        }
+        Ok(())
     }
 
     /// 解析 TLS1.3 NewSessionTicket（RFC 8446 §4.6.1）并派生 PSK：
@@ -3783,6 +3854,14 @@ mod tests {
 
     /// 同上，但 SNI 可指定：真实网络用例要让 SNI 等于拨号目标（证书校验按 `server_name`）。
     fn build_test_hello_for(sni_host: &str) -> Vec<u8> {
+        build_test_hello_with_sni_groups(
+            sni_host,
+            &[0x0a0a, GROUP_X25519, GROUP_P256, GROUP_P384],
+        )
+    }
+
+    /// SNI 与 supported_groups 列表可指定；其余结构同 Chrome 形态测试 hello。
+    fn build_test_hello_with_sni_groups(sni_host: &str, groups: &[u16]) -> Vec<u8> {
         let mut body = Vec::new();
         body.extend_from_slice(&[0x03, 0x03]); // legacy_version
         body.extend_from_slice(&[0x11u8; 32]); // random
@@ -3812,10 +3891,9 @@ mod tests {
         exts.extend(ext(EXT_SERVER_NAME, &sni));
         exts.extend(ext(EXT_EXTENDED_MASTER_SECRET, &[]));
         exts.extend(ext(0xff01, &[0x00])); // renegotiation_info
-        let groups: [u16; 4] = [0x0a0a, GROUP_X25519, GROUP_P256, GROUP_P384];
         let mut sg = Vec::new();
         sg.extend(((groups.len() * 2) as u16).to_be_bytes());
-        for g in groups {
+        for g in groups.iter().copied() {
             sg.extend(g.to_be_bytes());
         }
         exts.extend(ext(EXT_SUPPORTED_GROUPS, &sg));
@@ -4981,6 +5059,35 @@ mod tests {
         mac(&finished_key, &hash_bytes(&transcript))
     }
 
+    /// 独立 traffic upd 预言机：只用 ring HMAC 手写 HkdfLabel 并算单块 HKDF-Expand，
+    /// 不复用生产 hkdf_expand_label/派生逻辑（RFC 8446 §7.1/§7.2）。
+    fn independent_traffic_update(hash: Hash, secret: &[u8]) -> Vec<u8> {
+        let hmac_alg: ring::hmac::Algorithm = match hash {
+            Hash::Sha256 => ring::hmac::HMAC_SHA256,
+            Hash::Sha384 => ring::hmac::HMAC_SHA384,
+        };
+        let hlen = hash.len();
+        let mut info = Vec::new();
+        info.extend((hlen as u16).to_be_bytes());
+        let label = b"traffic upd";
+        info.push((6 + label.len()) as u8);
+        info.extend_from_slice(b"tls13 ");
+        info.extend_from_slice(label);
+        info.push(0); // 空上下文
+        info.push(1); // HKDF-Expand 的 T(1) 计数器
+        ring::hmac::sign(&ring::hmac::Key::new(hmac_alg, secret), &info)
+            .as_ref()
+            .to_vec()
+    }
+
+    /// 仅用来扮演对端发包/收包的记录层，密钥派生与生产同源；被验证的密钥轮换本身
+    /// 由独立预言机核对，真实互通由 rustls 源站端到端覆盖。
+    fn test_cipher_for_secret(hash: Hash, kind: AeadKind, secret: &[u8]) -> RecordCipher {
+        let key = hkdf_expand_label(hash, secret, b"key", &[], kind.key_len());
+        let iv = hkdf_expand_label(hash, secret, b"iv", &[], 12);
+        RecordCipher::new(kind, &key, &iv, false, AadMode::Tls13).expect("测试记录密钥")
+    }
+
     fn build_test_server_hello(
         spec: &MirrorSpec,
         suite: u16,
@@ -5337,5 +5444,193 @@ mod tests {
         let hrr = assemble_test_hrr(&spec, 0x1301, &exts);
         let msg = expect_hrr_rejected(hrr, &format!("hrr-bad-{pid}-cookie.example"), 8465).await;
         assert!(msg.contains("尾随字节"), "尾随 cookie 字节必须被拒绝: {msg:?}");
+    }
+
+    /// supported_groups 是 JA3/JA4 直接可见维度：入站广告 P-521/FFDHE 时，重建的
+    /// ClientHello 必须逐字节保留原扩展载荷，只在本端能生成共享的组上少发 key_share。
+    #[test]
+    fn supported_groups_preserved_verbatim_and_only_keyshare_generation_trimmed() {
+        let groups = [
+            0x0a0a, 0x0019, GROUP_X25519, 0x0100, GROUP_P256, 0x0101, GROUP_P384,
+            GROUP_X25519_MLKEM768,
+        ];
+        let record = build_test_hello_with_sni_groups("groups.example", &groups);
+        let spec = MirrorSpec::parse_record(&record).expect("解析带 P-521/FFDHE 的 hello");
+        assert_eq!(spec.groups(), &groups[..], "supported_groups 语义列表不得被裁剪");
+        let mut raw_sg = Vec::new();
+        raw_sg.extend(((groups.len() * 2) as u16).to_be_bytes());
+        for g in groups {
+            raw_sg.extend(g.to_be_bytes());
+        }
+        let payload = spec
+            .extensions()
+            .iter()
+            .find(|(id, _)| *id == EXT_SUPPORTED_GROUPS)
+            .map(|(_, d)| d.clone())
+            .expect("supported_groups 扩展应保留");
+        assert_eq!(payload, raw_sg, "扩展原始载荷必须逐字节等于入站样本");
+        assert_eq!(
+            spec.keyshare_groups(),
+            &[GROUP_X25519, GROUP_P256],
+            "出站只为入站 key_share 中本端能算的组生成共享"
+        );
+        let shares = KeyShares::generate(&spec).expect("仍能生成共享");
+        let publics = shares.public().expect("公钥");
+        let ch = spec.build_handshake(&[0x44; 32], &publics, None);
+        let exts = parse_test_exts(&ch);
+        let rebuilt_sg = exts
+            .iter()
+            .find(|(id, _)| *id == EXT_SUPPORTED_GROUPS)
+            .map(|(_, d)| d.clone())
+            .expect("重建 CH 必带 supported_groups");
+        assert_eq!(rebuilt_sg, raw_sg, "重建 ClientHello 的 supported_groups 必须原样输出");
+        let ks = exts
+            .iter()
+            .find(|(id, _)| *id == EXT_KEY_SHARE)
+            .map(|(_, d)| d.clone())
+            .expect("key_share");
+        assert_eq!(u16::from_be_bytes([ks[0], ks[1]]) as usize, ks.len() - 2);
+        let mut off = 2;
+        let mut got = Vec::new();
+        while off < ks.len() {
+            let g = u16::from_be_bytes([ks[off], ks[off + 1]]);
+            let n = u16::from_be_bytes([ks[off + 2], ks[off + 3]]) as usize;
+            got.push((g, n));
+            off += 4 + n;
+        }
+        assert_eq!(
+            got.iter().map(|(g, _)| *g).collect::<Vec<_>>(),
+            vec![GROUP_X25519, GROUP_P256]
+        );
+        assert!(!got.iter().any(|(g, _)| *g == 0x0019 || *g == 0x0100));
+    }
+
+    fn test_mirror_stream_for_key_update(
+        hash: Hash,
+        kind: AeadKind,
+        read_secret: Vec<u8>,
+        write_secret: Vec<u8>,
+        server_io: tokio::io::DuplexStream,
+    ) -> MirrorStream<tokio::io::DuplexStream> {
+        let read_cipher = test_cipher_for_secret(hash, kind, &read_secret);
+        let write_cipher = test_cipher_for_secret(hash, kind, &write_secret);
+        let mut conn = Conn::new(server_io);
+        conn.tls13 = true;
+        conn.set_ciphers(Some(read_cipher), Some(write_cipher));
+        MirrorStream::new(conn, true, hash, kind, read_secret, write_secret, None, None)
+    }
+
+    /// 收到 update_requested(1) 后：读密钥立即推进；用旧写密钥回一条
+    /// update_not_requested(0)，随后写密钥只推进一代，新流量用新一代密钥。
+    #[tokio::test]
+    async fn key_update_reply_rotates_both_directions_and_uses_old_write_key() {
+        let (hash, kind) = tls13_suite(0x1301).unwrap();
+        let read0 = vec![0x11u8; hash.len()];
+        let write0 = vec![0x22u8; hash.len()];
+        let (_client_io, server_io) = tokio::io::duplex(4096);
+        let mut ms = test_mirror_stream_for_key_update(hash, kind, read0.clone(), write0.clone(), server_io);
+        // 同一个记录里到达两条 KeyUpdate：先要求应答，再 update_not_requested。
+        ms.hs_buf.extend_from_slice(&[HS_KEY_UPDATE, 0, 0, 1, 1]);
+        ms.hs_buf.extend_from_slice(&[HS_KEY_UPDATE, 0, 0, 1, 0]);
+        ms.process_post_handshake().expect("处理两条 KeyUpdate");
+        let read1 = independent_traffic_update(hash, &read0);
+        let read2 = independent_traffic_update(hash, &read1);
+        assert_eq!(ms.read_secret, read2, "两条入站 KeyUpdate 各推进一代读密钥");
+        let write1 = independent_traffic_update(hash, &write0);
+        assert_eq!(ms.write_secret, write1, "只应答一次，写密钥只推进一代");
+        assert!(!ms.wire_out.is_empty(), "应答记录应已排队");
+        assert_eq!(ms.wire_pos, 0);
+        let rec = ms.wire_out.clone();
+        assert_eq!(rec[0], RECORD_APPLICATION_DATA);
+        assert_eq!(&rec[1..3], &[0x03, 0x03]);
+        let body_len = u16::from_be_bytes([rec[3], rec[4]]) as usize;
+        assert_eq!(rec.len(), 5 + body_len);
+        // 应答必须用旧写密钥加密，明文为 KeyUpdate(update_not_requested)，内层类型 handshake。
+        let mut old_write = test_cipher_for_secret(hash, kind, &write0);
+        let opened = old_write.open(RECORD_APPLICATION_DATA, &rec[5..]).expect("旧写密钥可解应答");
+        let pos = opened.iter().rposition(|b| *b != 0).expect("内层类型");
+        assert_eq!(opened[pos], RECORD_HANDSHAKE);
+        assert_eq!(&opened[..pos], &[HS_KEY_UPDATE, 0, 0, 1, 0]);
+        // 读方向：用独立预言机推两代得到的密钥加密服务端新流量，本端应能解出应用数据。
+        let mut server_new = test_cipher_for_secret(hash, kind, &read2);
+        let mut inner = b"after-ku".to_vec();
+        inner.push(RECORD_APPLICATION_DATA);
+        let body = server_new.seal(RECORD_APPLICATION_DATA, &inner).unwrap();
+        let (typ, plain) = ms.decrypt(RECORD_APPLICATION_DATA, &body).expect("新一代读密钥解密");
+        assert_eq!(typ, RECORD_APPLICATION_DATA);
+        assert_eq!(plain, b"after-ku");
+        // 写方向：后续应用记录用新一代写密钥（seq 从 0 起），对端新密钥可解。
+        let new_rec = ms.encrypt_record(RECORD_APPLICATION_DATA, b"hello-new").expect("新写密钥加密");
+        let mut client_new = test_cipher_for_secret(hash, kind, &write1);
+        let opened_new = client_new.open(RECORD_APPLICATION_DATA, &new_rec[5..]).expect("对端新密钥解密");
+        let pos = opened_new.iter().rposition(|b| *b != 0).expect("内层类型");
+        assert_eq!(opened_new[pos], RECORD_APPLICATION_DATA);
+        assert_eq!(&opened_new[..pos], b"hello-new");
+    }
+
+    #[tokio::test]
+    async fn key_update_without_request_only_rotates_read_direction() {
+        let (hash, kind) = tls13_suite(0x1302).unwrap();
+        let read0 = vec![0x33u8; hash.len()];
+        let write0 = vec![0x44u8; hash.len()];
+        let (_client_io, server_io) = tokio::io::duplex(4096);
+        let mut ms = test_mirror_stream_for_key_update(hash, kind, read0.clone(), write0.clone(), server_io);
+        ms.hs_buf.extend_from_slice(&[HS_KEY_UPDATE, 0, 0, 1, 0]);
+        ms.process_post_handshake().expect("update_not_requested");
+        let read1 = independent_traffic_update(hash, &read0);
+        assert_eq!(ms.read_secret, read1, "SHA384 读密钥也须推进");
+        assert_eq!(ms.read_secret.len(), 48);
+        assert_eq!(ms.write_secret, write0, "未请求应答时写密钥不得改变");
+        assert!(ms.wire_out.is_empty(), "未请求应答时不得发 KeyUpdate");
+        let rec = ms.encrypt_record(RECORD_APPLICATION_DATA, b"old-write").expect("继续用旧写密钥");
+        let mut client_old = test_cipher_for_secret(hash, kind, &write0);
+        let opened = client_old.open(RECORD_APPLICATION_DATA, &rec[5..]).expect("旧写密钥仍有效");
+        let pos = opened.iter().rposition(|b| *b != 0).expect("内层类型");
+        assert_eq!(&opened[..pos], b"old-write");
+    }
+
+    #[tokio::test]
+    async fn key_update_rejects_invalid_request_value_and_leaves_keys_untouched() {
+        let (hash, kind) = tls13_suite(0x1301).unwrap();
+        let read0 = vec![0x55u8; hash.len()];
+        let write0 = vec![0x66u8; hash.len()];
+        let (_client_io, server_io) = tokio::io::duplex(4096);
+        let mut ms = test_mirror_stream_for_key_update(hash, kind, read0.clone(), write0.clone(), server_io);
+        ms.hs_buf.extend_from_slice(&[HS_KEY_UPDATE, 0, 0, 1, 2]);
+        let err = ms.process_post_handshake().expect_err("request_update=2 必须报错");
+        assert!(err.to_string().contains("request_update 非法"), "错误应指出非法取值: {err}");
+        assert_eq!(ms.read_secret, read0, "非法消息不得推进读密钥");
+        assert_eq!(ms.write_secret, write0, "非法消息不得推进写密钥");
+        assert!(ms.wire_out.is_empty());
+    }
+
+    #[test]
+    fn ticket_cache_take_reports_remaining_and_expired_removal() {
+        let key = format!("cache-report-{}.example\n443", std::process::id());
+        let mk = |id: u8, lifetime: u32| CachedTicket {
+            psk: vec![1u8; 32],
+            ticket: vec![id; 16],
+            age_add: 7,
+            received: Instant::now(),
+            lifetime,
+            suite: 0x1301,
+            max_early_data: 0,
+        };
+        store_cached_ticket(key.clone(), mk(1, 3600));
+        store_cached_ticket(key.clone(), mk(2, 3600));
+        let (t1, r1) = take_cached_ticket_detailed(&key);
+        assert_eq!(t1.expect("应命中后进票据").ticket[0], 2);
+        assert_eq!(r1.remaining, 1);
+        assert_eq!(r1.expired_removed, 0);
+        store_cached_ticket(key.clone(), mk(9, 10));
+        let (t2, r2) = take_cached_ticket_detailed(&key);
+        assert_eq!(t2.expect("应命中未过期票据").ticket[0], 1);
+        assert_eq!(r2.expired_removed, 1, "到期余量不足的票据应计入清理数");
+        assert_eq!(r2.remaining, 0);
+        assert!(!outbound_ticket_cache().lock().unwrap().contains_key(&key), "空列表应回收键");
+        let (t3, r3) = take_cached_ticket_detailed(&key);
+        assert!(t3.is_none());
+        assert_eq!(r3.remaining, 0);
+        assert_eq!(r3.expired_removed, 0);
     }
 }

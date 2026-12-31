@@ -1,8 +1,39 @@
-# status=active | date=2026-12-31 | verified_at=2026-12-31 13:45 | depends=Cargo.toml#sha256:9269e8189d4e40de | supersedes= | scope=ZEN-RS 版本更新日志（v0.2.0 起，最新发布 v0.4.9；发布流程见 docs/RELEASE_PROCESS.md）
+# status=active | date=2026-12-31 | verified_at=2026-12-31 15:51 | depends=Cargo.toml#sha256:3f65e41d66bd6812 | supersedes= | scope=ZEN-RS 版本更新日志（v0.2.0 起，最新发布 v0.4.10；发布流程见 docs/RELEASE_PROCESS.md）
 
 # 更新日志（CHANGELOG）
 
 本文件记录 ZEN-RS 的版本更新。版本号三处一致：`Cargo.toml`（`[workspace.package] version`）↔ git tag `vX.Y.Z` ↔ GitHub Release tag；**每次发布 GitHub 必须同时上传该版本最新成品 exe 与 `SHA256SUMS.txt`**，具体步骤见 [`docs/RELEASE_PROCESS.md`](docs/RELEASE_PROCESS.md)。实测数字与口径详见 [`README.md`](README.md) 与 [`docs/COMPARISON_ZENDESKTOP.md`](docs/COMPARISON_ZENDESKTOP.md)。
+
+## v0.4.10 — 2026-12-31
+
+相对 **v0.4.9**（`ae1c24a`，含纯文档的压测规范提交）的补丁更新：按「转发保真」目标验证并优化上一版列出的重要项——KeyUpdate 写方向、`supported_groups` 广告保真、票据命中可观测性；补齐独立 TLS 源站强制 HRR 互通证据；HTTP/3/QUIC 本版不实现，落盘真实场景与真实性验证门槛。
+
+### 修复与改进
+
+- **TLS 1.3 KeyUpdate 双向完整处理（`crates/zen-net/src/proxy/tls_mimic.rs`）**：v0.4.9 收到 KeyUpdate 只轮换读密钥，不应答 `update_requested`、不轮换写方向，源站在密钥更新后无法解密后续请求。现在按 RFC 8446 §4.6.3：每条 KeyUpdate 都用 `traffic upd` 推进接收流量密钥并重建读解密器；`request_update=1` 时在下一批应用数据前用**旧写密钥**回一条 `KeyUpdate(update_not_requested)`，随后才推进写流量密钥、替换写加密器并保证已排队记录先发；`request_update=0` 只推进读方向；非 TLS1.3 收到 KeyUpdate、长度非 1、`request_update` 非 0/1 一律协议错误；同一批多条请求只回一条，已排队写入保留。新增日志 `已应答源站 KeyUpdate：旧写密钥回 update_not_requested 并轮换写密钥`。
+- **`supported_groups` 广告逐字节保留（`tls_mimic.rs`）**：v0.4.9 的 `trim_groups` 会把出站 ClientHello 的 `supported_groups` 扩展改写成仅本端可生成的组，删掉 P-521、FFDHE 及未知组，造成入站有而代理丢失。现在入站原始 groups 顺序与 `supported_groups` 扩展载荷完全不动；仅裁剪本端要生成 `key_share` 的候选清单（X25519、混合组 `0x11ec`、P-256、P-384、GREASE），全不可生成时仍只在原始列表内选可生成真实组，没有可生成组仍报 Unsupported。HRR 请求组改用同一可计算集合校验（不再只认三条曲线）。
+- **票据缓存命中可观测（`tls_mimic.rs`）**：`take_cached_ticket_detailed` 统计取出后剩余票据数与清理掉的过期票据数；恢复尝试前记录命中/无可用项及 `remaining`、`expired_removed`，失败/成功/放弃日志继续保留主机名与端口。缓存行为（每 host 最多 4 张、LIFO、单次使用、取出即删、失败不归还、仅 TLS1.3）未改变。
+- **HTTP/3 / QUIC 决策（`docs/H3_DECISION.md`）**：本版不实现拦截、转发或指纹模拟；写明当前仅 TCP/TLS 中间人与 h2/http1.1 路径，以及真实场景流量证据、认证边界、独立真实性基线、隔离落地四项立项门槛。用户 2026-12-31 指出 H3 使用场景不清楚、需要真实性验证。
+- **项目规范**：根 `AGENTS.md` 刷新版本依赖与 `verified_at`，补充 H3 门槛指针、KeyUpdate 双向红线、`supported_groups` 原样保留红线；版本号铁律不变（末段整数 +1，即 +0.0.1）。
+- **版本**：`Cargo.toml` `[workspace.package] version` 0.4.9 → **0.4.10**，`Cargo.lock` 5 个 `zen-*` 包同步；`--version` → `zen-plus-rs 0.4.10`。
+
+### 验证摘要
+
+- `tls_mimic` 单元测试：**36 passed / 0 failed**（`build.ps1 test -p zen-net --lib tls_mimic`，日志 `test_tls_mimic_v0410_b.log`）；新增 5 项：supported_groups 原样保留与 key_share 生成裁剪、KeyUpdate 双请求应答且旧写密钥加密/两方向各自轮换、SHA-384 无请求只轮换读方向、非法 `request_update` 报错且密钥不动、票据取出统计/过期清理/空键回收。旧的 31 项（含 HRR 完整成功路径、独立 binder 预言机）全部仍过。
+- 全量 `zen-net --lib`：**341 passed / 0 failed / 2 ignored / 1 filtered out**；唯一 filtered 为既有基线失败 `app::reload_tests::start_after_stop_reuses_engine_when_inputs_unchanged`（未改 `app.rs`），2 ignored 为真实根库/注册表手动用例。
+- **独立 rustls 源站真实互通**（新增示例 `crates/zen-net/examples/fidelity_origin.rs`；候选代理隔离运行，进程级只信任源站临时 CA；Python 探针经代理沙箱 CA 入站；四模式各 3 轮）：`normal`、`hrr`、`keyupdate`、`hrr-keyupdate` 全部 **12/12 请求 HTTP 200/OK**；每个模式源站日志均为首连 `FullWithHelloRetryRequest`、后两连 `Resumed`（rustls 0.23.49 ring 默认先 P-384，本机正常模式也实际触发 HRR）；四模式共 **8 次恢复连接全部在 HRR 后同连接重算 PSK binder 成功**（每模式 `resume_success=2`、`hrr_rebind=2`）；`keyupdate` 与 `hrr-keyupdate` 共 6 条连接各 `updates=2 resp=OK`，每模式 `keyupdate_reply=6`（每连接 2 次应答，两模式合计 12 次）；所有模式 `bad_record_mac=0`、`error_lines=0`、`declined=0`、`full_fallback=0`、`early_data_accept=0`、`end_of_early_data=0`。
+- 构建与冒烟：隔离 target `E:\zen-rs\zen-target-release-v0.4.10`，`build.ps1 build --release` EXIT=0；产物 **21,588,992 字节**，SHA256 `c168adb544535c485774a16223f2cd9ec7c871a626787d31149948ff37d11e51`；`--version` → `zen-plus-rs 0.4.10` exit 0，`--help` exit 0，未知参数 exit 2。
+- 独立复验（另一只读代理审源码与日志，独立重跑测试）：**VERDICT: PASS**（`测试临时\v049_opt_20261231\v_verify_v0410.md`）；独立重跑 `tls_mimic` 36 passed / 0 failed；全量 lib 341 passed / 1 failed 经 v0.4.9 基线工作树复现同一失败，判为既有环境/基线问题。残余风险（不阻断，详见报告）：P-521/FFDHE 仅保留广告而本端不能生成，若源站 HRR 恰选这些组会 Unsupported 且当前重试不降级；既有 `poll_shutdown` 边界可能重复发 close_notify；读路径 drain 忽略 Pending 依赖标准 AsyncWrite 唤醒；0x11ec 的 HRR 与只读自动 flush 无专用单测（由日志旁证）。
+
+### 已知限制
+
+- 真实 ECH 仍未实现（仅 GREASE ECH 保形，同前）；真实 ECH 流量须作为透传/排除 MITM 边界处理。
+- 本版仍有意不报价任何 0-RTT early_data，因此不会发送早期应用数据。
+- HTTP/3/QUIC 未实现；现有代理只走 TCP/TLS 与 h2/http1.1，不声称支持 H3。立项须满足 `docs/H3_DECISION.md` 四项门槛。
+- `supported_groups` 广告已原样保留，但本端可生成密钥共享的曲线仍受 ring 后端限制（X25519、P-256、P-384 与混合组 `0x11ec`）；P-521/FFDHE 等会保真出现在列表中但本端不生成对应 key_share；若没有可生成真实组仍 Unsupported；HRR 请求组仅上述可计算集合可用。
+- 票据缓存仍为进程内内存、单次使用、取出即删、失败不归还，每 host 最多 4 张；入站/出站票据状态独立是 MITM 固有边界；可插拔存储/路由策略留给独立库提炼阶段评估，本版只增可观测性。
+- 已知残余兼容性代价：`supported_groups` 原样保留后，P-521/FFDHE 等本端 ring 不能生成的组也照实广告；源站若在 HRR 点名这些组，本端只能报 Unsupported，当前 `tls_retry` 用同款 spec 重试仍会失败，后续应实现对应共享或在失败重拨时降级裁剪。
+- 其余未在本版处理：真实 0-RTT、TLS1.2 恢复、TCP/IP 源栈指纹、记录层长度分布/填充、客户端证书、TLS1.2 套件覆盖、票据跨进程持久化、可插拔票据存储/路由策略；真实浏览器整轮长测未重跑。
 
 ## v0.4.9 — 2026-12-31
 

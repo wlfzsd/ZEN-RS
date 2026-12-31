@@ -24,7 +24,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.4.9"
+version = "0.4.10"
 edition = "2021"
 # 既有 MIT 上游/衍生代码 + wlfzsd 原创增量（2026-12-20 起）的 MITNC-1.0；范围见 README「License」。
 license = "MIT AND LicenseRef-MITNC-1.0"
