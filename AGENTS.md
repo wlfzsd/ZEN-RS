@@ -1,4 +1,4 @@
-# status=active | date=2026-12-31 | verified_at=2026-12-31 13:45 | depends=Cargo.toml#sha256:9269e8189d4e40de | supersedes=旧分支未跟踪的 zen-plus-rs/AGENTS.md（v0.4.6 时代素材，版本与缺口清单已过期，不作为依据） | scope=ZEN-RS 协作/发布/版本/产物生成规范（事实真源见文内指针）
+# status=active | date=2026-12-31 | verified_at=2026-12-31 15:10 | depends=Cargo.toml#sha256:9269e8189d4e40de | supersedes=旧分支未跟踪的 zen-plus-rs/AGENTS.md（v0.4.6 时代素材，版本与缺口清单已过期，不作为依据） | scope=ZEN-RS 协作/发布/版本/产物生成规范（事实真源见文内指针）
 
 # AGENTS.md — ZEN-RS（Rust 项目协作与发布规范）
 
@@ -33,6 +33,7 @@
 - 提交/发布：`git add` 逐项列明文件，禁 `git add -A`；本仓库 `.git/info/exclude` 的 `/*` 会忽略新根文件，`AGENTS.md` 首次入库需 `git add -f AGENTS.md`。发布提交与 annotated tag `vX.Y.Z` 必须落到 `master` 指向的提交；只推 `master` 与 `refs/tags/vX.Y.Z`，不推临时工作分支。
 - 推 GitHub 必须整套执行 `docs/RELEASE_PROCESS.md`：版本三处一致 + 创建 published（非 draft/prerelease）GitHub Release + 上传成品 exe 与 `SHA256SUMS.txt` 两个资产 + Release 说明含更新内容/资产大小/SHA256/升级回退/已知限制/发布 commit + 推送后 `git ls-remote` 与下载回算校验。凭据只在内存/环境变量，绝不写入日志、报告、命令行或提交。若未获授权、无凭据或网络不允许：只完成本地成品与固定目录产物，**不 push、不建半成品 Release**，如实记录。
 - 发布后核对：三处版本一致、资产 2 个且大小/digest 匹配、下载件 SHA256 与本地一致、`--version` 正确、旧版运行中 exe 哈希未变、本地 `master`/tag 与远端一致。
+- **压力测试（用户令，2026-12-31 补充）**：成品交付前（或发布收口发现漏跑时立即补跑）必须按项目专用压力测试流程做隔离长稳实测，不得用单测、构建冒烟或旧版本历史结果代替。装置沿用项目最新一轮专用长稳流程（2026-12-13 同款装置，历史报告只参考方法、不引用旧版本数值：30 分钟轻载长稳，3,144 条规则沙箱、直连无上游、每 2 秒一请求、每 30 秒采内存/句柄/线程、末了 `EmptyWorkingSet` 反证）；启动必须带 `--headless --debug-instance --data-dir <隔离>\data --ca-dir <隔离>\ca --port <约定测试端口>`，脚本与原始 CSV/JSON/日志放独立任务临时目录，绝不干扰主实例。判据与原始数值以当轮报告为准；单项未过必须如实写 `FAIL` 或明确未过项，并做复跑/对照定界，不得只报成功项。交付报告统一写叶子页 `E:\zen-rs\reports\leaf\STRESS_VERIFY_v<X.Y.Z>_<YYYYMMDD>.md`；纯文档补记不升版本，发现产品缺陷才按修复/复验/新 patch 版本流程处理。
 
 ## 4. 文档、叶子页与生成产物规范（用户令：同类目、同文件名格式）
 
