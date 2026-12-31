@@ -664,10 +664,11 @@ impl ProxyCtx {
         &self,
         stream: BoxedStream,
         host: &str,
+        port: u16,
     ) -> StdResult<OutboundTls> {
         let started = std::time::Instant::now();
         let timeout = self.opts.timeouts.tls_handshake;
-        let outbound = self.tls_connect_with_timeout(stream, host, timeout).await;
+        let outbound = self.tls_connect_with_timeout(stream, host, port, timeout).await;
         // 诊断旁路（默认关）：代理日志原本没有 TLS 阶段耗时，"慢在哪一段"无法从外部测量。
         // 只多一次 env 判定，不改变任何时序与结果。
         if egress::timing_enabled() {
@@ -697,6 +698,7 @@ impl ProxyCtx {
         &self,
         stream: BoxedStream,
         host: &str,
+        port: u16,
         timeout: std::time::Duration,
     ) -> StdResult<OutboundTls> {
         // 对齐 Go `uptls.go:258-267 dialUpstreamMimicTLS`：入站 ClientHello 抓到指纹时
@@ -718,7 +720,7 @@ impl ProxyCtx {
                 spec.cipher_suites().len(),
                 offer
             );
-            match tokio::time::timeout(timeout, tls_mimic::connect(stream, &spec, host)).await {
+            match tokio::time::timeout(timeout, tls_mimic::connect(stream, &spec, host, port)).await {
                 Ok(Ok(stream)) => return Ok(OutboundTls::Mirror(Box::new(stream))),
                 Ok(Err(e)) => {
                     return Err(Box::new(egress::StageError::with_source(
@@ -837,7 +839,7 @@ impl ProxyCtx {
             )) as BoxErr);
         }
         let retry_budget = retry_cap.min(total_left);
-        zlog_warn!("镜像 TLS 握手 {host} 首次失败，准备同款 Chrome 镜像 ClientHello 重拨重试 1 次: {first}");
+        zlog_warn!("镜像 TLS 握手 {host} 首次失败，准备同款镜像 ClientHello（强制完整握手）重拨重试 1 次: {first}");
         // 重试必须重拨：失败握手已把旧字节流写脏，不能在同一条流上重来。
         // 重拨与重试握手都吃同一份剩余预算：超了就按超时如实报错，不叠加新预算。
         let redial_started = std::time::Instant::now();
@@ -885,9 +887,11 @@ impl ProxyCtx {
         };
         let handshake_budget = retry_budget.saturating_sub(redial_started.elapsed());
         let retry_started = std::time::Instant::now();
+        // 重拨是新的连接：不复用入站恢复语义，强制走完整握手，避免再次消耗源站票据。
+        let retry_spec = Arc::new(spec.for_fresh_retry());
         let retry_result = tls_mimic::with_spec(
-            Some(spec),
-            self.tls_connect_with_timeout(stream, host, handshake_budget),
+            Some(retry_spec),
+            self.tls_connect_with_timeout(stream, host, port, handshake_budget),
         )
         .await;
         // 诊断旁路（默认关）：重试握手单独计时，用来区分"首握慢"与"重试慢"。
@@ -1915,7 +1919,7 @@ async fn forward(
                     // 首次镜像握手失败时，`tls_retry` 会重拨 + 换保守 ClientHello 再试 1 次；
                     // 非镜像失败原样返回（不重试）。两次都失败才走下面的透明列表 + 502。
                     let handshake_started = std::time::Instant::now();
-                    match ctx.tls_connect(stream, &host).await {
+                    match ctx.tls_connect(stream, &host, port).await {
                         Ok(tls) => Ok(tls),
                         Err(first) => {
                             ctx.tls_retry(&host, port, direct, first, handshake_started.elapsed())
@@ -2621,7 +2625,7 @@ async fn h2_retry_after_rst(
     header_timeout: std::time::Duration,
 ) -> StdResult<Response<RespBody>> {
     let stream = dial_for_retry(ctx, host, port, direct).await?;
-    let tls = ctx.tls_connect(stream, host).await?;
+    let tls = ctx.tls_connect(stream, host, port).await?;
     let io: tls_mimic::MirrorStream<BoxedStream> = match tls {
         OutboundTls::Mirror(stream) if stream.alpn_protocol() == Some(b"h2") => *stream,
         other => {
@@ -2686,7 +2690,7 @@ async fn h1_egress_forced(
         spec.as_ref(),
         &[b"http/1.1"],
     ));
-    let tls = tls_mimic::with_spec(Some(h1_spec), ctx.tls_connect(stream, host)).await?;
+    let tls = tls_mimic::with_spec(Some(h1_spec), ctx.tls_connect(stream, host, port)).await?;
     zlog_debug!(
         "h1 诊断通道到 {host}:{port} 的镜像握手完成（ALPN={:?}）",
         match &tls {

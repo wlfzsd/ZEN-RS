@@ -1127,7 +1127,7 @@ async fn preflight_origin_tls(
             .dial_target(host, port)
             .await
             .map_err(|e| format!("拨号源站失败: {e}"))?;
-        let stream = server::tls_mimic::connect(stream, &probe_spec, host)
+        let stream = server::tls_mimic::connect(stream, &probe_spec, host, port)
             .await
             .map_err(|e| format!("镜像 TLS 预检握手失败: {e}"))?;
         let selected = stream.alpn_protocol().map(|p| p.to_vec());

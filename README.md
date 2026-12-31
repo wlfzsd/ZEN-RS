@@ -90,22 +90,22 @@ Rust 单进程 + 自带 egui 界面，**不依赖 WebView2 / Edge**；zen-deskto
 
 ### 下载和开始用
 
-**最新版 v0.4.8（2026-12-30）**：[Releases](https://github.com/wlfzsd/ZEN-RS/releases/tag/v0.4.8)
+**最新版 v0.4.9（2026-12-31）**：[Releases](https://github.com/wlfzsd/ZEN-RS/releases/tag/v0.4.9)
 
-- 下载 `zen-plus-rs-v0.4.8-windows-x64.exe`（**21,582,336 字节**）；SHA256：`bac668c7f2db8017608272923bbc4e2b85e833216086fb5512d3a27d033367bd`（`SHA256SUMS.txt` 同页）。v0.4.8 在 v0.4.7（Chrome 159 指纹对齐、TLS 1.3 会话恢复）基础上修复源站接受 0-RTT early_data 时 `EndOfEarlyData` 密钥与顺序错误（此前长时间使用后部分站点间隔 502）；真实 ECH 仍未实现，详见更新日志与已知限制。
+- 下载 `zen-plus-rs-v0.4.9-windows-x64.exe`（**21,583,872 字节**）；SHA256：`91328557e2cede1273eff562c0c285001bcceec4b74f0cf7c245806bfa13eb83`（`SHA256SUMS.txt` 同页）。v0.4.9 按「转发保真」修复 TLS 1.3 会话恢复：不再自造空 `early_data`/`EndOfEarlyData`；收到 HelloRetryRequest 时同一连接续用 PSK 并重算 binder；票据缓存键含端口、失败重试不再耗票。真实 ECH 仍未实现（仅 GREASE ECH 保形），详见更新日志与已知限制。
 - 直接运行，首次按界面提示信任 CA；无安装器，不静默改系统设置。
 - 升级：**先退出旧版**，再打开新 exe；配置与数据沿用 `%AppData%\Zen`、`%LocalAppData%\Zen`。
 - 开机自启：`--autostart on | off | status`（写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `Zen` 值，`off` 撤销）。
 - 想同时开调试实例：`--debug-instance --data-dir <独立目录> --port 0`（跳过单实例互斥，不抢主程序焦点；配置/CA 请另配 `ZEN_PLUS_CONFIG_DIR` 与 `--ca-dir`）。
 - 自更新：内置检查 + 下载 + SHA256 校验 + 暂存，**不自动替换**正在运行的 exe；是否替换由你决定。
-- 旧版本（v0.4.6 / v0.4.5 / v0.4.3 / v0.4.1 / v0.4.0 / v0.3.0 / v0.2.0）资产保留在 Releases 页面供回退。
+- 旧版本（v0.4.8 / v0.4.7 / v0.4.6 / v0.4.5 / v0.4.3 / v0.4.1 / v0.4.0 / v0.3.0 / v0.2.0）资产保留在 Releases 页面供回退。
 
 ```powershell
 # 运行
-.\zen-plus-rs-v0.4.8-windows-x64.exe
+.\zen-plus-rs-v0.4.9-windows-x64.exe
 
 # 校验下载（应显示同一 SHA256）
-Get-FileHash -Algorithm SHA256 .\zen-plus-rs-v0.4.8-windows-x64.exe
+Get-FileHash -Algorithm SHA256 .\zen-plus-rs-v0.4.9-windows-x64.exe
 ```
 
 ### 自己编译（Windows）
@@ -127,7 +127,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 test --workspace --fea
 
 ### 版本策略
 
-ZEN-RS 使用自己的版本线（当前 **v0.4.8**），每个版本都在 Release 中写明更新内容，并同时上传最新成品 exe 与 `SHA256SUMS.txt`；版本号由构建写入程序（`--version` 可查）。对比基线版本写在本 README 与发布说明里。纯文档修订随 master 更新，不升版本、不发新 Release。
+ZEN-RS 使用自己的版本线（当前 **v0.4.9**），每个版本都在 Release 中写明更新内容，并同时上传最新成品 exe 与 `SHA256SUMS.txt`；版本号由构建写入程序（`--version` 可查）。对比基线版本写在本 README 与发布说明里。纯文档修订随 master 更新，不升版本、不发新 Release。
 
 ### License
 
@@ -222,19 +222,19 @@ Headless engine comparison, not the full GUI app; only 33k full_x and idle were 
 
 ### Download & get started
 
-**Latest v0.4.6 (2026-12-27)**: [Releases](https://github.com/wlfzsd/ZEN-RS/releases/tag/v0.4.6)
+**Latest v0.4.9 (2026-12-31)**: [Releases](https://github.com/wlfzsd/ZEN-RS/releases/tag/v0.4.9)
 
-- Grab `zen-plus-rs-v0.4.6-windows-x64.exe` (**21,447,680 bytes**); SHA256 `8cc9425dcbb5f69871648f694ad31d862a2203f51901f2492051bab4288eb80d` (and `SHA256SUMS.txt` on the same page). v0.4.6 fixes premature HTTP/2 431 rejections on inbound requests with large but valid header lists by matching the Go server's default limit (1,048,896 bytes).
+- Grab `zen-plus-rs-v0.4.9-windows-x64.exe` (**21,583,872 bytes**); SHA256 `91328557e2cede1273eff562c0c285001bcceec4b74f0cf7c245806bfa13eb83` (and `SHA256SUMS.txt` on the same page). v0.4.9 aligns TLS 1.3 resumption with the forwarding-fidelity goal: no fabricated empty `early_data`/`EndOfEarlyData`; a HelloRetryRequest keeps the PSK on the same connection and rebinds CH2; ticket-cache keys include the port and failed retries never consume another ticket. Real ECH remains unimplemented (GREASE ECH shape preservation only); see the changelog and known limitations.
 - Single runnable exe, no installer. Follow the UI prompt to trust the CA on first use; nothing silently changes system settings.
 - Upgrade: **exit the old version first**, then launch the new exe; config/data live in `%AppData%\Zen` / `%LocalAppData%\Zen`.
 - Autostart: `--autostart on | off | status` (writes the real `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `Zen`; `off` removes it).
 - Isolated test instance: `--debug-instance --data-dir <dir> --port 0` (skips the single-instance lock and never steals focus from your main window; also set `ZEN_PLUS_CONFIG_DIR` and `--ca-dir` for full isolation).
 - Self-update: checks, downloads, verifies SHA256 and stages the file — **never replaces the running exe on its own**.
-- Older assets (v0.4.5 / v0.4.3 / v0.4.1 / v0.4.0 / v0.3.0 / v0.2.0) stay on the Releases page for rollback.
+- Older assets (v0.4.8 / v0.4.7 / v0.4.6 / v0.4.5 / v0.4.3 / v0.4.1 / v0.4.0 / v0.3.0 / v0.2.0) stay on the Releases page for rollback.
 
 ```powershell
-.\zen-plus-rs-v0.4.6-windows-x64.exe
-Get-FileHash -Algorithm SHA256 .\zen-plus-rs-v0.4.6-windows-x64.exe
+.\zen-plus-rs-v0.4.9-windows-x64.exe
+Get-FileHash -Algorithm SHA256 .\zen-plus-rs-v0.4.9-windows-x64.exe
 ```
 
 ### Build from source (Windows)
@@ -256,7 +256,7 @@ For non-ASCII workspace paths, set an ASCII `CARGO_TARGET_DIR` first (see [docs/
 
 ### Versioning
 
-ZEN-RS keeps its own release line (currently **v0.4.6**). Every release lists its changes and ships the latest built exe plus `SHA256SUMS.txt`; the version is compiled into the binary (`--version`). The baseline version used for comparison is stated in this README and in the release notes. Docs-only revisions ride on `master` without a version bump or a new release.
+ZEN-RS keeps its own release line (currently **v0.4.9**). Every release lists its changes and ships the latest built exe plus `SHA256SUMS.txt`; the version is compiled into the binary (`--version`). The baseline version used for comparison is stated in this README and in the release notes. Docs-only revisions ride on `master` without a version bump or a new release.
 
 ### License
 

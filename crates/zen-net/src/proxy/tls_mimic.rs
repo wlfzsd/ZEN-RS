@@ -76,7 +76,6 @@ const RECORD_APPLICATION_DATA: u8 = 0x17;
  const HS_CLIENT_HELLO: u8 = 0x01;
  const HS_SERVER_HELLO: u8 = 0x02;
  const HS_NEW_SESSION_TICKET: u8 = 0x04;
-const HS_END_OF_EARLY_DATA: u8 = 0x05;
  const HS_ENCRYPTED_EXTENSIONS: u8 = 0x08;
 const HS_CERTIFICATE: u8 = 0x0b;
 const HS_SERVER_KEY_EXCHANGE: u8 = 0x0c;
@@ -842,6 +841,14 @@ impl MirrorSpec {
         out
     }
 
+    /// 失败后重拨重试用：只清掉入站恢复标记，使重试不再取下一张源站票据、
+    /// 固定走完整握手；其余镜像字段（扩展序、ALPN、套件、GREASE）原样保留。
+    pub(crate) fn for_fresh_retry(&self) -> Self {
+        let mut out = self.clone();
+        out.saw_psk = false;
+        out
+    }
+
     pub(crate) fn record_version(&self) -> u16 {
         self.record_version
     }
@@ -938,15 +945,32 @@ impl MirrorSpec {
     /// 真实 Chrome 159 恢复握手抓包（2026-12-30，resume-capture6/conn2、conn3，本地
     /// OpenSSL 1.3 服务器回 2 张 ticket）：扩展数 19→20，唯一新增项是末尾 0x0029；
     /// 其余扩展（ALPS/ECH-GREASE/keyshare 含 0x11ec+X25519/session_id 32B）保持原样。
-    /// 0-RTT 的 `early_data` 只在票据带 `max_early_data_size` 时出现，位于 PSK 之前。
-    /// 本端发送空早期数据（0 字节 0-RTT 记录）：服务端接受时会在 EncryptedExtensions
-    /// 回 `early_data`，客户端随后按 RFC 8446 §4.5 补发 EndOfEarlyData；
-    /// 不接受的源站直接忽略该扩展，仍可走 1-RTT 恢复。
+    /// **绝不报价 `early_data`**：入站 rustls 未配置 `max_early_data_size`（浏览器→代理
+    /// 的恢复握手不带 0x2a），且本端也不转发任何 0-RTT 应用数据；出站自造空 early_data
+    /// 会多出 0x2a 并触发 EndOfEarlyData，偏离镜像保真。只保留 1-RTT PSK 恢复。
     pub(crate) fn build_resumption_handshake(
         &self,
         random: &[u8; 32],
         shares: &[(u16, Vec<u8>)],
         ticket: &CachedTicket,
+    ) -> MResult<Vec<u8>> {
+        self.build_resumption_handshake_with(random, shares, ticket, None, None, &[])
+    }
+
+    /// 会话恢复 ClientHello（可用于首次 CH1，也可用于 HelloRetryRequest 之后的 CH2）。
+    ///
+    /// - `cookie` / `share_groups` 与 [`Self::build_handshake_with`] 同义；HRR 后按需带 cookie、
+    ///   只放 HRR 要求的单组 key_share；cookie-only HRR 时两者均为 `None`（沿用 CH1 的 shares）；
+    /// - `binder_prefix`：CH1 传空；CH2 传 `message_hash(ClientHello1) || HelloRetryRequest 原文`，
+    ///   按 RFC 8446 §4.2.11.2 计算 `HMAC(finished_key, Hash(prefix || Truncate(CH)))`。
+    pub(crate) fn build_resumption_handshake_with(
+        &self,
+        random: &[u8; 32],
+        shares: &[(u16, Vec<u8>)],
+        ticket: &CachedTicket,
+        cookie: Option<&[u8]>,
+        share_groups: Option<&[u16]>,
+        binder_prefix: &[u8],
     ) -> MResult<Vec<u8>> {
         let (hash, _) = tls13_suite(ticket.suite)?;
         let age = ticket.obfuscated_age_ms(Instant::now());
@@ -960,30 +984,10 @@ impl MirrorSpec {
         psk_payload.extend(((1 + hash.len()) as u16).to_be_bytes());
         psk_payload.push(hash.len() as u8);
         psk_payload.extend(std::iter::repeat(0u8).take(hash.len()));
-        let mut extra_exts: Vec<(u16, Vec<u8>)> = Vec::new();
-        if ticket.max_early_data > 0 {
-            extra_exts.push((EXT_EARLY_DATA, Vec::new()));
-        }
-        extra_exts.push((EXT_PRE_SHARED_KEY, psk_payload));
-        let mut hs = self.build_handshake_core(random, shares, None, None, &extra_exts);
-        // binder = Finished(binder_key, Transcript-Hash(Truncate(CH)))
-        // 截断口径（rustls-0.23.49 src/client/tls13.rs fill_in_psk_binder /
-        // msgs/handshake.rs encoding_for_binder_signing）：去掉末尾 binders 向量整体
-        // （2 字节列表长度 + 1 字节 binder 长度 + hash.len() 字节 binder），握手头长度保持完整 CH 长度。
-        let binder_tail = 2 + 1 + hash.len();
-        if hs.len() < binder_tail + 4 {
-            return Err(MimicError::Crypto("ClientHello 过短，无法计算 PSK binder".into()));
-        }
-        let truncated = &hs[..hs.len() - binder_tail];
-        let zeros = hash.zero_filled();
-        let early_secret = hkdf_extract(hash, &zeros, &ticket.psk);
-        let empty_hash = hash.digest(&[]);
-        let binder_key = derive_secret(hash, &early_secret, b"res binder", &empty_hash);
-        let finished_key = hkdf_expand_label(hash, &binder_key, b"finished", &[], hash.len());
-        let th = hash.digest(truncated);
-        let binder = hmac(hash, &finished_key, &th);
-        let start = hs.len() - hash.len();
-        hs[start..].copy_from_slice(&binder);
+        // PSK 恒为最后一个扩展；不追加 early_data（见 build_resumption_handshake 文档）。
+        let extra_exts: Vec<(u16, Vec<u8>)> = vec![(EXT_PRE_SHARED_KEY, psk_payload)];
+        let mut hs = self.build_handshake_core(random, shares, cookie, share_groups, &extra_exts);
+        fill_psk_binder(&mut hs, hash, &ticket.psk, binder_prefix)?;
         Ok(hs)
     }
 
@@ -2288,7 +2292,7 @@ const TICKET_CACHE_MAX_PER_HOST: usize = 4;
 const TICKET_EXPIRY_SKEW_SECS: u32 = 30;
 
 #[derive(Clone, Debug)]
-struct CachedTicket {
+pub(crate) struct CachedTicket {
     psk: Vec<u8>,
     ticket: Vec<u8>,
     age_add: u32,
@@ -2313,14 +2317,14 @@ impl CachedTicket {
     }
 }
 
-/// 出站票据缓存键＝源站主机名（小写）+ 入站镜像 ALPN 列表（票据绑定 ALPN 协商结果）。
-fn ticket_cache_key(server_name: &str, spec: &MirrorSpec) -> String {
+/// 出站票据缓存键＝源站主机名（小写）+ 端口 + 入站镜像 ALPN 列表（票据绑定 ALPN 协商结果）。
+fn ticket_cache_key(server_name: &str, port: u16, spec: &MirrorSpec) -> String {
     let mut alpn = Vec::new();
     for proto in &spec.alpn {
         alpn.extend((proto.len() as u16).to_be_bytes());
         alpn.extend(proto);
     }
-    format!("{}\n{}", server_name.to_ascii_lowercase(), hex(&alpn))
+    format!("{}\n{}\n{}", server_name.to_ascii_lowercase(), port, hex(&alpn))
 }
 
 fn outbound_ticket_cache() -> &'static Mutex<HashMap<String, Vec<CachedTicket>>> {
@@ -2444,17 +2448,6 @@ impl Tls13KeySchedule {
         derive_secret(self.hash, &self.master_secret, label, transcript_hash)
     }
 
-    /// RFC 8446 §4.5：服务端接受 early_data 后，客户端 `EndOfEarlyData` 必须用
-    /// client_early_traffic_secret（标签 `c e traffic`，transcript=ClientHello）加密，
-    /// 而不是 client_handshake_traffic_secret。错用握手密钥时源站解密首条恢复请求即回
-    /// bad_record_mac(20)，表现为恢复连接全部 502、全新握手正常。
-    fn early_cipher(&self, psk: &[u8], client_hello_hash: &[u8]) -> MResult<RecordCipher> {
-        let zeros = self.hash.zero_filled();
-        let early_secret = hkdf_extract(self.hash, &zeros, psk);
-        let client_early_secret =
-            derive_secret(self.hash, &early_secret, b"c e traffic", client_hello_hash);
-        self.cipher(&client_early_secret)
-    }
 }
 
 /// HRR 之后的 transcript 前缀：`message_hash(ClientHello1)`（RFC 8446 §4.4.1）。
@@ -2466,6 +2459,39 @@ fn build_message_hash(hash: Hash, handshake: &[u8]) -> Vec<u8> {
     out.extend((digest.len() as u16).to_be_bytes());
     out.extend(digest);
     out
+}
+
+/// RFC 8446 §4.2.11.2：`binder = HMAC(finished_key, Hash(transcript_prefix || Truncate(CH)))`。
+/// `transcript_prefix` = CH1 时为空；HRR 后的 CH2 为 `message_hash(CH1) || HRR 原文`。
+fn compute_psk_binder(
+    hash: Hash,
+    psk: &[u8],
+    transcript_prefix: &[u8],
+    truncated_hello: &[u8],
+) -> Vec<u8> {
+    let zeros = hash.zero_filled();
+    let early_secret = hkdf_extract(hash, &zeros, psk);
+    let empty_hash = hash.digest(&[]);
+    let binder_key = derive_secret(hash, &early_secret, b"res binder", &empty_hash);
+    let finished_key = hkdf_expand_label(hash, &binder_key, b"finished", &[], hash.len());
+    let mut input = Vec::with_capacity(transcript_prefix.len() + truncated_hello.len());
+    input.extend_from_slice(transcript_prefix);
+    input.extend_from_slice(truncated_hello);
+    hmac(hash, &finished_key, &hash.digest(&input))
+}
+
+/// 就地把单 identity／单 binder 的 ClientHello 末尾全零占位替换为真实 binder。
+/// 截断口径：去掉末尾 binders 向量整体（2B 列表长度 + 1B binder 长度 + hash.len() 字节 binder），
+/// 握手头里的整条 CH 长度保持不变。
+fn fill_psk_binder(hs: &mut [u8], hash: Hash, psk: &[u8], transcript_prefix: &[u8]) -> MResult<()> {
+    let binder_tail = 2 + 1 + hash.len();
+    if hs.len() < binder_tail + 4 {
+        return Err(MimicError::Crypto("ClientHello 过短，无法计算 PSK binder".into()));
+    }
+    let split = hs.len() - binder_tail;
+    let binder = compute_psk_binder(hash, psk, transcript_prefix, &hs[..split]);
+    hs[split + 3..].copy_from_slice(&binder);
+    Ok(())
 }
 
 fn random_32() -> MResult<[u8; 32]> {
@@ -2510,7 +2536,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     /// 写一条已带 4 字节握手头的消息（HRR 后的 ClientHello2），并记进 transcript。
     async fn write_handshake_raw(&mut self, msg: &[u8]) -> MResult<()> {
         for chunk in msg.chunks(16384) {
-            self.write_record(RECORD_HANDSHAKE, chunk).await?;
+            // RFC 8446 §5.1：除初始 ClientHello 外，TLS1.3 明文记录 legacy_record_version=0x0303。
+            self.write_cleartext_record(RECORD_HANDSHAKE, 0x0303, chunk).await?;
         }
         self.transcript.extend_from_slice(msg);
         Ok(())
@@ -2549,6 +2576,7 @@ pub(crate) async fn connect<S>(
     io: S,
     spec: &MirrorSpec,
     server_name: &str,
+    port: u16,
 ) -> MResult<MirrorStream<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -2557,7 +2585,7 @@ where
     let mut conn = Conn::new(io);
     let random = random_32()?;
     let mut shares = KeyShares::generate(spec)?;
-    let cache_key = ticket_cache_key(server_name, spec);
+    let cache_key = ticket_cache_key(server_name, port, spec);
     // 单次使用：取出即从缓存删除；若远端拒绝票据/握手失败，下一次重试自动退回完整握手。
     // 只在入站浏览器本身带 PSK（真实恢复）时出站才尝试恢复；入站全新则出站也全新。
     let cached_ticket = if spec.saw_psk {
@@ -2566,14 +2594,16 @@ where
         None
     };
     if spec.saw_psk && cached_ticket.is_none() {
-        zlog_info!("[hello] 入站为恢复握手但源站票据缓存无可用项 host={server_name}，出站退回完整握手");
+        zlog_info!("[hello] 入站为恢复握手但源站票据缓存无可用项 host={server_name} port={port}，出站退回完整握手");
     }
+    let mut psk_offered = false;
     let publics = shares.public()?;
     let mut ch = match &cached_ticket {
         Some(ticket) => match spec.build_resumption_handshake(&random, &publics, ticket) {
             Ok(hs) => {
+                psk_offered = true;
                 zlog_info!(
-                    "[hello] 出站尝试 TLS1.3 会话恢复 host={server_name} ticket_len={}",
+                    "[hello] 出站尝试 TLS1.3 会话恢复 host={server_name} port={port} ticket_len={}",
                     ticket.ticket.len()
                 );
                 hs
@@ -2589,6 +2619,7 @@ where
     conn.write_record(RECORD_HANDSHAKE, &ch).await?;
 
     let mut hrr_count = 0u8;
+    let mut hrr_suite: Option<u16> = None;
     let sh = loop {
         let (typ, body) = conn.read_handshake().await?;
         if typ != HS_SERVER_HELLO {
@@ -2606,44 +2637,161 @@ where
         if hrr_count > 1 {
             return Err(MimicError::Protocol("收到第二次 HelloRetryRequest".into()));
         }
-        // 带 PSK 的 ClientHello 收到 HRR 时需要按 HRR 后的 transcript 重算 binder；
-        // 本端不在此路径冒险复用一张已取出的票据：直接失败交给 tls_retry 重拨完整握手。
-        if cached_ticket.is_some() {
-            return Err(MimicError::Protocol(
-                "会话恢复 ClientHello 收到 HelloRetryRequest，退回完整握手重试".into(),
-            ));
-        }
-        let group = {
-            let data = sh
-                .ext(EXT_KEY_SHARE)
-                .ok_or_else(|| MimicError::Protocol("HelloRetryRequest 缺 key_share".into()))?;
-            if data.len() < 2 {
-                return Err(MimicError::Protocol(
-                    "HelloRetryRequest key_share 过短".into(),
-                ));
-            }
-            u16::from_be_bytes([data[0], data[1]])
-        };
-        if group_agreement_alg(group).is_none() {
-            return Err(MimicError::Unsupported(format!(
-                "HelloRetryRequest 要求本端不支持的组 0x{group:04x}"
+        if sh.supported_version() != Some(0x0304) {
+            return Err(MimicError::Protocol(format!(
+                "HelloRetryRequest 的 supported_versions 非 TLS1.3（0x{:04x}）",
+                sh.supported_version().unwrap_or(0)
             )));
         }
-        let cookie = sh.ext(EXT_COOKIE).map(|d| d.to_vec());
+        if sh.session_id != spec.session_id {
+            return Err(MimicError::Protocol(
+                "HelloRetryRequest 未回显 ClientHello1 的 session_id".into(),
+            ));
+        }
+        if !spec.cipher_suites().contains(&sh.suite) {
+            return Err(MimicError::Protocol(format!(
+                "HelloRetryRequest 所选套件 0x{:04x} 不在 ClientHello1 报价内",
+                sh.suite
+            )));
+        }
         let (hrr_hash, _) = tls13_suite(sh.suite)?;
+        // cookie 扩展体是 u16 长度前缀 + 原始 cookie；传给构建器的是去掉前缀的原始值，
+        // build_handshake_core 会自行补 u16 长度，避免双重前缀。
+        let cookie: Option<Vec<u8>> = match sh.ext(EXT_COOKIE) {
+            None => None,
+            Some(data) => {
+                let mut cr = Reader::new(data);
+                let c = cr.vec_u16()?.to_vec();
+                if cr.remaining() != 0 {
+                    return Err(MimicError::Protocol(
+                        "HelloRetryRequest cookie 扩展存在尾随字节".into(),
+                    ));
+                }
+                if c.is_empty() {
+                    return Err(MimicError::Protocol("HelloRetryRequest cookie 为空".into()));
+                }
+                Some(c)
+            }
+        };
+        let requested_group: Option<u16> = match sh.ext(EXT_KEY_SHARE) {
+            None => None,
+            Some(data) => {
+                // RFC 8446 §4.2.8：KeyShareHelloRetryRequest 为 struct { NamedGroup selected_group; }，
+                // 扩展体恰好 2 字节组号，没有 key_exchange 长度字段。
+                if data.len() != 2 {
+                    return Err(MimicError::Protocol(format!(
+                        "HelloRetryRequest key_share 长度非法: {}", data.len()
+                    )));
+                }
+                let g = u16::from_be_bytes([data[0], data[1]]);
+                // RFC 8446 §4.2.8 两项 MUST：所选组必须在 CH1 的 supported_groups 内，
+                // 且不得是 CH1 的 key_share 已发送过的组（无 cookie 例外）。
+                if !spec.groups().contains(&g) {
+                    return Err(MimicError::Protocol(format!(
+                        "HelloRetryRequest 所选组 0x{g:04x} 不在 ClientHello1 的 supported_groups 内"
+                    )));
+                }
+                if spec.keyshare_groups().contains(&g) {
+                    return Err(MimicError::Protocol(format!(
+                        "HelloRetryRequest 所选组 0x{g:04x} 已在 ClientHello1 的 key_share 中发送"
+                    )));
+                }
+                if group_agreement_alg(g).is_none() {
+                    return Err(MimicError::Unsupported(format!(
+                        "HelloRetryRequest 要求本端不支持的组 0x{g:04x}"
+                    )));
+                }
+                Some(g)
+            }
+        };
+        if requested_group.is_none() && cookie.is_none() {
+            return Err(MimicError::Protocol(
+                "HelloRetryRequest 既未要求新 key_share 也未带 cookie".into(),
+            ));
+        }
         // transcript = message_hash(ClientHello1) || HelloRetryRequest
         let hrr_raw = conn.transcript[ch.len()..].to_vec();
-        conn.transcript = build_message_hash(hrr_hash, &ch);
-        conn.transcript.extend_from_slice(&hrr_raw);
+        let mut prefix = build_message_hash(hrr_hash, &ch);
+        prefix.extend_from_slice(&hrr_raw);
+        conn.transcript = prefix;
+        hrr_suite = Some(sh.suite);
 
-        shares = KeyShares::generate_group(group)?;
+        let share_groups_vec: Option<Vec<u16>> = requested_group.map(|g| vec![g]);
+        if let Some(g) = requested_group {
+            shares = KeyShares::generate_group(g)?;
+        }
         let publics = shares.public()?;
-        ch = spec.build_handshake_with(&random, &publics, cookie.as_deref(), Some(&[group]));
+        // RFC 8446 §4.1.4：HRR 后仅保留与所选套件哈希一致的 PSK；同哈希时在
+        // 同一连接上按 message_hash(CH1) || HRR || Truncate(CH2) 重算 binder，
+        // CH2 不再携带 early_data（§4.2.10），只改 key_share／cookie／PSK 尾部。
+        let psk_matches_hrr = match &cached_ticket {
+            Some(ticket) => tls13_suite(ticket.suite)?.0 == hrr_hash,
+            None => false,
+        };
+        if let Some(ticket) = cached_ticket.as_ref().filter(|_| psk_matches_hrr) {
+            match spec.build_resumption_handshake_with(
+                &random,
+                &publics,
+                ticket,
+                cookie.as_deref(),
+                share_groups_vec.as_deref(),
+                &conn.transcript,
+            ) {
+                Ok(hs) => {
+                    psk_offered = true;
+                    zlog_info!(
+                        "[hello] 会话恢复 ClientHello 收到 HelloRetryRequest：同连接按 PSK 重算 binder host={server_name} port={port} group={:?} cookie_len={}",
+                        requested_group,
+                        cookie.as_ref().map(|c| c.len()).unwrap_or(0)
+                    );
+                    ch = hs;
+                }
+                Err(e) => {
+                    psk_offered = false;
+                    zlog_info!(
+                        "[hello] HRR 后构造 PSK ClientHello2 失败，改为完整握手 CH2 host={server_name} port={port}: {e}"
+                    );
+                    ch = spec.build_handshake_with(
+                        &random,
+                        &publics,
+                        cookie.as_deref(),
+                        share_groups_vec.as_deref(),
+                    );
+                }
+            }
+        } else {
+            if cached_ticket.is_some() && !psk_matches_hrr {
+                zlog_info!(
+                    "[hello] HRR 所选套件哈希与票据套件不一致，CH2 放弃 PSK 改完整握手 host={server_name} port={port} hrr_suite=0x{:04x}",
+                    sh.suite
+                );
+            }
+            psk_offered = false;
+            ch = spec.build_handshake_with(
+                &random,
+                &publics,
+                cookie.as_deref(),
+                share_groups_vec.as_deref(),
+            );
+        }
         conn.write_handshake_raw(&ch).await?;
     };
 
     let is_tls13 = sh.supported_version() == Some(0x0304);
+    if hrr_suite.is_some() && !is_tls13 {
+        return Err(MimicError::Protocol(
+            "HelloRetryRequest 后 ServerHello 未协商 TLS1.3".into(),
+        ));
+    }
     if is_tls13 {
+        if let Some(expected) = hrr_suite {
+            if sh.suite != expected {
+                return Err(MimicError::Protocol(format!(
+                    "ServerHello 套件 0x{:04x} 与 HelloRetryRequest 所选 0x{expected:04x} 不一致",
+                    sh.suite
+                )));
+            }
+        }
         let ks_data = sh
             .ext(EXT_KEY_SHARE)
             .ok_or_else(|| MimicError::Protocol("TLS1.3 ServerHello 缺 key_share".into()))?;
@@ -2660,6 +2808,11 @@ where
         let (hash, _) = tls13_suite(sh.suite)?;
         let th_sh = conn.transcript_hash(hash);
         let resumed = sh.ext(EXT_PRE_SHARED_KEY).is_some();
+        if resumed && !psk_offered {
+            return Err(MimicError::Protocol(
+                "源站选择了本端未提供的 PSK identity".into(),
+            ));
+        }
         let psk_for_schedule = if resumed {
             let selected = sh
                 .ext(EXT_PRE_SHARED_KEY)
@@ -2685,28 +2838,25 @@ where
         } else {
             None
         };
+        if psk_offered && !resumed {
+            zlog_info!(
+                "[hello] 源站未接受出站 PSK（declined），按完整握手继续 host={server_name} port={port} suite=0x{:04x}",
+                sh.suite
+            );
+        }
         let ks = Tls13KeySchedule::new_with_psk(
             sh.suite,
             &shared,
             &th_sh,
             psk_for_schedule.as_deref(),
         )?;
-        let early_cipher = if resumed {
-            let ticket = cached_ticket.as_ref().ok_or_else(|| {
-                MimicError::Protocol("会话恢复缺少源站票据，无法派生 early traffic secret".into())
-            })?;
-            let client_hello_hash = ks.hash.digest(&ch);
-            Some(ks.early_cipher(&ticket.psk, &client_hello_hash)?)
-        } else {
-            None
-        };
         conn.tls13 = true;
         let read = ks.cipher(&ks.server_hs_secret)?;
         let write = ks.cipher(&ks.client_hs_secret)?;
         conn.set_ciphers(Some(read), Some(write));
         if resumed {
             zlog_info!(
-                "[hello] 出站 TLS1.3 会话恢复成功 host={server_name} suite=0x{:04x}",
+                "[hello] 出站 TLS1.3 会话恢复成功 host={server_name} port={port} suite=0x{:04x}",
                 sh.suite
             );
         }
@@ -2717,8 +2867,6 @@ where
             &verifier,
             sh.suite,
             ks,
-            resumed,
-            early_cipher,
             cache_key,
         )
         .await
@@ -2759,8 +2907,6 @@ struct EncryptedExtensions {
     alpn: Option<Vec<u8>>,
     /// 源站是否回了 application_settings（ALPS）及其使用的扩展码点。
     alps: Option<u16>,
-    /// 源站是否接受了 0-RTT early_data（回空扩展 0x002a）。
-    early_data: bool,
 }
 
 /// 解析 TLS 1.3 EncryptedExtensions：ALPN 与 ALPS 应答。
@@ -2779,7 +2925,6 @@ fn check_encrypted_extensions(body: &[u8]) -> MResult<EncryptedExtensions> {
     let mut er = Reader::new(raw);
     let mut negotiated = None;
     let mut alps = None;
-    let mut early_data = false;
     while er.remaining() > 0 {
         let id = er.u16()?;
         let data = er.vec_u16()?;
@@ -2788,18 +2933,15 @@ fn check_encrypted_extensions(body: &[u8]) -> MResult<EncryptedExtensions> {
         } else if id == EXT_APPLICATION_SETTINGS || id == EXT_APPLICATION_SETTINGS_OLD {
             alps = Some(id);
         } else if id == EXT_EARLY_DATA {
-            if !data.is_empty() {
-                return Err(MimicError::Protocol(
-                    "EncryptedExtensions.early_data 必须为空扩展".into(),
-                ));
-            }
-            early_data = true;
+            // 本端从不报价 early_data，源站无权回接受应答（无论空或非空）。
+            return Err(MimicError::Protocol(
+                "源站返回 early_data 接受应答，但本端未提供 0-RTT early_data".into(),
+            ));
         }
     }
     Ok(EncryptedExtensions {
         alpn: negotiated,
         alps,
-        early_data,
     })
 }
 
@@ -2812,8 +2954,6 @@ async fn tls13_finish<S>(
     verifier: &WebPkiServerVerifier,
     suite: u16,
     ks: Tls13KeySchedule,
-    resumed: bool,
-    early_cipher: Option<RecordCipher>,
     ticket_cache_key: String,
 ) -> MResult<MirrorStream<S>>
 where
@@ -2831,8 +2971,6 @@ where
     let mut negotiated_alpn: Option<Vec<u8>> = None;
     // 源站回了 ALPS 时记下其码点，用于回客户端 EncryptedExtensions。
     let mut alps_ack: Option<u16> = None;
-    // 源站是否接受了 0-RTT early_data。接受后必须在客户端 Finished 之前发 EndOfEarlyData。
-    let mut early_data_accepted = false;
 
     loop {
         let th_before = conn.transcript_hash(hash);
@@ -2847,14 +2985,6 @@ where
                 let ee = check_encrypted_extensions(&body)?;
                 negotiated_alpn = ee.alpn;
                 alps_ack = ee.alps;
-                if ee.early_data {
-                    if !resumed {
-                        return Err(MimicError::Protocol(
-                            "非恢复握手收到 early_data 接受应答".into(),
-                        ));
-                    }
-                    early_data_accepted = true;
-                }
             }
             // 源站要客户端证书：本端没有，按 RFC 8446 §4.4.2 发空 Certificate。
             HS_CERTIFICATE_REQUEST => want_client_cert = true,
@@ -2903,26 +3033,6 @@ where
     // `[sender]_application_traffic_secret_0` 用 ServerFinished 处的 transcript hash）。
     // 必须在写客户端 EncryptedExtensions / Certificate / Finished **之前**取。
     let th_app = conn.transcript_hash(hash);
-
-    if early_data_accepted {
-        // RFC 8446 §4.5：服务端接受 early_data 后，EndOfEarlyData 用客户端早期流量密钥加密，
-        // 且必须是客户端 flight 的第一条握手消息（BoringSSL tls13_client.cc 的状态顺序：
-        // state_send_end_of_early_data → state_send_client_encrypted_extensions → cert → Finished）。
-        // 本端未发早期数据记录，故早期密钥序号为 0；写完立即切回握手密钥（序号仍为 0）。
-        let early = early_cipher.ok_or_else(|| {
-            MimicError::Protocol("服务端接受 early_data 但本端缺少 client_early_traffic_secret".into())
-        })?;
-        let handshake_write = conn.out_cipher.take().ok_or_else(|| {
-            MimicError::Protocol("TLS1.3 写方向缺少握手密钥".into())
-        })?;
-        conn.out_cipher = Some(early);
-        let write_res = conn.write_handshake(HS_END_OF_EARLY_DATA, &[]).await;
-        conn.out_cipher = Some(handshake_write);
-        write_res?;
-        zlog_info!(
-            "[hello] 源站接受 0-RTT early_data：host={server_name}，已用早期流量密钥发送 EndOfEarlyData（空早期数据）"
-        );
-    }
 
     if let Some(codepoint) = alps_ack {
         // ALPS：只有客户端 ClientHello 提供过该码点，源站才允许应答；应答后客户端
@@ -4016,7 +4126,7 @@ mod tests {
         let _ = tcp.set_nodelay(true);
         let mut stream = tokio::time::timeout(
             std::time::Duration::from_secs(20),
-            connect(tcp, &spec, "tls.peet.ws"),
+            connect(tcp, &spec, "tls.peet.ws", 443),
         )
         .await
         .expect("镜像握手超时")
@@ -4506,7 +4616,7 @@ mod tests {
     }
 
     #[test]
-    fn resumption_hello_with_early_data_offers_extension_before_psk() {
+    fn resumption_hello_never_offers_early_data_even_if_ticket_allows() {
         let raw = build_test_hello();
         let spec = MirrorSpec::parse_record(&raw).expect("解析测试 ClientHello");
         let shares = KeyShares::generate(&spec).expect("生成密钥共享").public().expect("公钥");
@@ -4522,8 +4632,9 @@ mod tests {
         let random = [0x78u8; 32];
         let resumed = spec.build_resumption_handshake(&random, &shares, &ticket).expect("恢复 Hello");
         let fresh = spec.build_handshake(&random, &shares, None);
-        // early_data 空扩展 4B + PSK 扩展 111B。
-        assert_eq!(resumed.len(), fresh.len() + 111 + 4);
+        // 入站 rustls 未配置 max_early_data_size，出站绝不报价 early_data：
+        // 即使源站票据允许 0-RTT，也只多尾部 PSK 扩展 111B，不含 0x002a。
+        assert_eq!(resumed.len(), fresh.len() + 111);
         let body = &resumed[4..];
         let mut off = 2 + 32;
         off += 1 + body[off] as usize;
@@ -4539,19 +4650,692 @@ mod tests {
             ids.push(id);
             p += 4 + len;
         }
-        assert_eq!(ids.len(), spec.extensions.len() + 2);
-        assert_eq!(ids[ids.len() - 2], EXT_EARLY_DATA, "early_data 必须位于 PSK 之前");
+        assert_eq!(ids.len(), spec.extensions.len() + 1);
+        assert!(!ids.contains(&EXT_EARLY_DATA), "不得报价 early_data(0x002a)");
         assert_eq!(*ids.last().unwrap(), EXT_PRE_SHARED_KEY, "pre_shared_key 必须最后");
     }
 
     #[test]
-    fn encrypted_extensions_parses_early_data_acceptance() {
-        // u16 扩展总长=4 + early_data(0x002a) 空扩展
-        let ee = check_encrypted_extensions(&[0x00, 0x04, 0x00, 0x2a, 0x00, 0x00]).expect("解析 EE");
-        assert!(ee.early_data);
+    fn encrypted_extensions_rejects_early_data_acceptance() {
+        // 本端从未报价 early_data：源站回空 / 非空 0x002a 都必须协议错误。
+        assert!(check_encrypted_extensions(&[0x00, 0x04, 0x00, 0x2a, 0x00, 0x00]).is_err());
+        assert!(check_encrypted_extensions(&[0x00, 0x05, 0x00, 0x2a, 0x00, 0x01, 0x00]).is_err());
+        // 无扩展（空列表）正常解析。
+        let ee = check_encrypted_extensions(&[0x00, 0x00]).expect("解析空 EE");
         assert!(ee.alpn.is_none());
         assert!(ee.alps.is_none());
-        // 非空 early_data 数据违反 RFC 8446（该扩展在此消息里必须为空）
-        assert!(check_encrypted_extensions(&[0x00, 0x05, 0x00, 0x2a, 0x00, 0x01, 0x00]).is_err());
+    }
+    fn parse_test_exts(hs: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        let body = &hs[4..];
+        let mut off = 34usize;
+        off += 1 + body[off] as usize;
+        off += 2 + u16::from_be_bytes([body[off], body[off + 1]]) as usize;
+        off += 1 + body[off] as usize;
+        let ext_len = u16::from_be_bytes([body[off], body[off + 1]]) as usize;
+        let mut p = off + 2;
+        let end = p + ext_len;
+        let mut out = Vec::new();
+        while p < end {
+            let id = u16::from_be_bytes([body[p], body[p + 1]]);
+            let len = u16::from_be_bytes([body[p + 2], body[p + 3]]) as usize;
+            out.push((id, body[p + 4..p + 4 + len].to_vec()));
+            p += 4 + len;
+        }
+        assert_eq!(p, end, "扩展区必须恰好解析完");
+        out
+    }
+
+    fn test_handshake_msg(typ: u8, body: &[u8]) -> Vec<u8> {
+        let n = body.len();
+        let mut msg = vec![typ, (n >> 16) as u8, (n >> 8) as u8, n as u8];
+        msg.extend_from_slice(body);
+        msg
+    }
+
+    fn assemble_test_hrr(spec: &MirrorSpec, suite: u16, exts: &[Vec<u8>]) -> Vec<u8> {
+        let ext_bytes = exts.concat();
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&HRR_RANDOM);
+        body.push(spec.session_id.len() as u8);
+        body.extend_from_slice(&spec.session_id);
+        body.extend(suite.to_be_bytes());
+        body.push(0);
+        body.extend((ext_bytes.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext_bytes);
+        test_handshake_msg(HS_SERVER_HELLO, &body)
+    }
+
+    /// 可注入任意 key_share 载荷的 HRR 构造器，供正向向量与畸形拒绝用例共用。
+    fn build_test_hrr_with_ks_payload(
+        spec: &MirrorSpec,
+        suite: u16,
+        ks_payload: Option<&[u8]>,
+        cookie: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut exts = Vec::new();
+        exts.push(ext(EXT_SUPPORTED_VERSIONS, &0x0304u16.to_be_bytes()));
+        if let Some(p) = ks_payload {
+            exts.push(ext(EXT_KEY_SHARE, p));
+        }
+        if let Some(c) = cookie {
+            let mut ck = Vec::with_capacity(2 + c.len());
+            ck.extend((c.len() as u16).to_be_bytes());
+            ck.extend_from_slice(c);
+            exts.push(ext(EXT_COOKIE, &ck));
+        }
+        assemble_test_hrr(spec, suite, &exts)
+    }
+
+    fn build_test_hrr(spec: &MirrorSpec, suite: u16, group: Option<u16>, cookie: Option<&[u8]>) -> Vec<u8> {
+        // RFC 8446 §4.2.8：KeyShareHelloRetryRequest 只有 2 字节 NamedGroup。
+        let gs = group.map(|g| g.to_be_bytes().to_vec());
+        build_test_hrr_with_ks_payload(spec, suite, gs.as_deref(), cookie)
+    }
+
+    async fn read_plain_test_record<S>(s: &mut S) -> (u16, Vec<u8>)
+    where
+        S: tokio::io::AsyncRead + Unpin,
+    {
+        let mut h = [0u8; 5];
+        s.read_exact(&mut h).await.expect("读取记录头失败");
+        assert_eq!(h[0], RECORD_HANDSHAKE, "只接受握手记录");
+        let ver = u16::from_be_bytes([h[1], h[2]]);
+        let len = u16::from_be_bytes([h[3], h[4]]) as usize;
+        let mut p = vec![0u8; len];
+        s.read_exact(&mut p).await.expect("读取记录负载失败");
+        (ver, p)
+    }
+
+    async fn write_plain_test_record<S>(s: &mut S, version: u16, payload: &[u8])
+    where
+        S: tokio::io::AsyncWrite + Unpin,
+    {
+        let mut out = Vec::with_capacity(5 + payload.len());
+        out.push(RECORD_HANDSHAKE);
+        out.extend(version.to_be_bytes());
+        out.extend((payload.len() as u16).to_be_bytes());
+        out.extend_from_slice(payload);
+        s.write_all(&out).await.expect("写记录失败");
+        s.flush().await.expect("flush 失败");
+    }
+
+    #[test]
+    fn compute_psk_binder_binds_transcript_prefix_and_supports_sha384() {
+        let psk = [0x5au8; 32];
+        let hello = vec![0x11u8; 180];
+        for hash in [Hash::Sha256, Hash::Sha384] {
+            let empty = compute_psk_binder(hash, &psk, &[], &hello);
+            assert_eq!(empty.len(), hash.len());
+            assert!(empty.iter().any(|b| *b != 0));
+            let mut prefix = vec![0xabu8; 7];
+            let bound = compute_psk_binder(hash, &psk, &prefix, &hello);
+            assert_ne!(empty, bound, "非空 HRR 前缀必须改变 binder");
+            prefix[0] ^= 1;
+            assert_ne!(bound, compute_psk_binder(hash, &psk, &prefix, &hello));
+            // fill_psk_binder 只改末尾 hash.len() 字节 binder，截断口径是去掉 2+1+hash.len()。
+            let mut hs = Vec::new();
+            hs.extend_from_slice(&hello);
+            hs.extend_from_slice(&[0u8; 2 + 1]);
+            hs.extend_from_slice(&vec![0u8; hash.len()]);
+            let orig_len = hs.len();
+            fill_psk_binder(&mut hs, hash, &psk, &[]).expect("填 binder");
+            assert_eq!(hs.len(), orig_len);
+            assert_eq!(&hs[..hello.len()], &hello[..], "binder 之外不得改动");
+            assert_eq!(&hs[hello.len() + 3..], empty.as_slice());
+        }
+    }
+
+    #[test]
+    fn ticket_cache_key_includes_port_and_fresh_retry_clears_psk_only() {
+        let raw = build_test_hello();
+        let spec = MirrorSpec::parse_record(&raw).expect("解析测试 ClientHello");
+        assert!(spec.saw_psk);
+        let a = ticket_cache_key("Example.COM", 443, &spec);
+        assert_eq!(a, ticket_cache_key("example.com", 443, &spec));
+        assert_ne!(a, ticket_cache_key("example.com", 8443, &spec), "端口不同不得共用票据缓存键");
+        let retry = spec.for_fresh_retry();
+        assert!(!retry.saw_psk, "重试分支必须强制完整握手");
+        assert!(spec.saw_psk, "原 spec 不得被改动");
+        assert_eq!(
+            retry.extensions().iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            spec.extensions().iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            "除恢复标记外镜像指纹结构不变"
+        );
+        assert_eq!(retry.ja3_string(true), spec.ja3_string(true));
+    }
+
+    #[tokio::test]
+    async fn connect_reuses_psk_across_hrr_and_rebinds_same_connection() {
+        let raw = build_test_hello();
+        let spec = MirrorSpec::parse_record(&raw).expect("解析测试 ClientHello");
+        assert!(spec.saw_psk);
+        let host = format!("hrr-rebind-{}.example", std::process::id());
+        let port = 8443u16;
+        let psk = vec![0x5au8; 32];
+        let ticket_bytes = vec![0x33u8; 64];
+        let max_early_data = 14336u32;
+        let ticket = CachedTicket {
+            psk: psk.clone(),
+            ticket: ticket_bytes.clone(),
+            age_add: 0x1122_3344,
+            received: Instant::now(),
+            lifetime: 3600,
+            suite: 0x1301,
+            max_early_data,
+        };
+        let key = ticket_cache_key(&host, port, &spec);
+        store_cached_ticket(key.clone(), ticket);
+        let cookie = vec![0xdeu8, 0xad, 0xbe, 0xef, 0x01, 0x02];
+        let hrr = build_test_hrr(&spec, 0x1301, Some(GROUP_P384), Some(&cookie));
+        let (client, mut server) = tokio::io::duplex(128 * 1024);
+        let spec_for_server = spec.clone();
+        let hrr_for_server = hrr.clone();
+        let server_task = tokio::spawn(async move {
+            let (v1, ch1) = read_plain_test_record(&mut server).await;
+            write_plain_test_record(&mut server, 0x0303, &hrr_for_server).await;
+            let (v2, ch2) = read_plain_test_record(&mut server).await;
+            drop(server);
+            (v1, ch1, v2, ch2, spec_for_server)
+        });
+        let result = connect(client, &spec, &host, port).await;
+        assert!(result.is_err(), "mock 在 CH2 后挂断，connect 应报错而不是静默成功");
+        let (v1, ch1, v2, ch2, _spec_srv) = server_task.await.expect("mock 任务不应 panic");
+        assert_eq!(v1, 0x0301, "初始 ClientHello 记录版本保持 0x0301");
+        assert_eq!(v2, 0x0303, "HRR 后的 ClientHello2 记录版本须为 0x0303");
+        assert!(take_cached_ticket(&key).is_none());
+
+        let e1 = parse_test_exts(&ch1);
+        assert!(!e1.iter().any(|(id, _)| *id == EXT_EARLY_DATA), "CH1 不得报价 early_data");
+        assert_eq!(e1.last().unwrap().0, EXT_PRE_SHARED_KEY, "CH1 PSK 必须最后");
+        let e2 = parse_test_exts(&ch2);
+        assert!(!e2.iter().any(|(id, _)| *id == EXT_EARLY_DATA), "CH2 不得报价 early_data");
+        assert_eq!(e2.last().unwrap().0, EXT_PRE_SHARED_KEY, "CH2 同哈希 HRR 后 PSK 仍保留且最后");
+        assert_eq!(e2.len(), spec.extensions().len() + 2, "CH2 = 镜像扩展 + cookie + PSK");
+
+        let get = |exts: &[(u16, Vec<u8>)], id: u16| -> Option<Vec<u8>> {
+            exts.iter().find(|(i, _)| *i == id).map(|(_, d)| d.clone())
+        };
+        let ck = get(&e2, EXT_COOKIE).expect("CH2 必须带 cookie");
+        let mut want_ck = (cookie.len() as u16).to_be_bytes().to_vec();
+        want_ck.extend_from_slice(&cookie);
+        assert_eq!(ck, want_ck, "cookie 必须只有一层 u16 长度前缀");
+        let ks2 = get(&e2, EXT_KEY_SHARE).expect("CH2 必须带 key_share");
+        assert_eq!(u16::from_be_bytes([ks2[2], ks2[3]]), GROUP_P384);
+        assert_eq!(ks2.len(), 2 + 2 + 2 + 97, "HRR 后只发送所要求的单个 P-384 共享");
+        assert_eq!(ks2[0..2], ((ks2.len() - 2) as u16).to_be_bytes());
+        assert_ne!(get(&e1, EXT_KEY_SHARE).unwrap(), ks2);
+
+        // Random / legacy_session_id 与 CH1 相同；除 key_share/cookie/PSK 尾部外逐字节保形。
+        assert_eq!(&ch1[6..38], &ch2[6..38], "random 必须沿用 CH1");
+        assert_eq!(&ch1[38..71], &ch2[38..71], "session_id 必须沿用 CH1");
+        for (id, d) in &e1 {
+            if *id == EXT_KEY_SHARE || *id == EXT_COOKIE || *id == EXT_PRE_SHARED_KEY {
+                continue;
+            }
+            assert_eq!(get(&e2, *id).as_ref(), Some(d), "扩展 0x{id:04x} 必须原样保形");
+        }
+        let ech1 = get(&e1, EXT_ECH).expect("测试 Hello 带 ECH");
+        let ech2 = get(&e2, EXT_ECH).expect("CH2 带 ECH");
+        assert_eq!(ech1, ech2, "同 random 下 GREASE ECH 逐字节不变");
+        assert!(ch1.windows(ticket_bytes.len()).any(|w| w == ticket_bytes.as_slice()));
+        assert!(ch2.windows(ticket_bytes.len()).any(|w| w == ticket_bytes.as_slice()), "CH2 复用同一票据 identity");
+
+        // 独立重算：message_hash(SHA256, CH1) || HRR 原文 || Truncate(CH2)，HMAC 校验末尾 32B binder。
+        let mut prefix = build_message_hash(Hash::Sha256, &ch1);
+        prefix.extend_from_slice(&hrr);
+        let split = ch2.len() - 35;
+        assert_eq!(&ch2[split..split + 2], &[0x00, 0x21], "单 binder 列表长度 1+32=33");
+        assert_eq!(ch2[split + 2], 32);
+        let expected = compute_psk_binder(Hash::Sha256, &psk, &prefix, &ch2[..split]);
+        assert_eq!(&ch2[ch2.len() - 32..], expected.as_slice(), "HRR 后 binder 必须覆盖 CH1+HRR");
+        assert!(expected.iter().any(|b| *b != 0));
+    }
+
+    #[tokio::test]
+    async fn connect_drops_psk_when_hrr_suite_hash_differs() {
+        let raw = build_test_hello();
+        let spec = MirrorSpec::parse_record(&raw).expect("解析测试 ClientHello");
+        let host = format!("hrr-hash-{}.example", std::process::id());
+        let port = 8444u16;
+        let ticket = CachedTicket {
+            psk: vec![0x6bu8; 32],
+            ticket: vec![0x44u8; 64],
+            age_add: 9,
+            received: Instant::now(),
+            lifetime: 3600,
+            suite: 0x1301,
+            max_early_data: 14336,
+        };
+        let key = ticket_cache_key(&host, port, &spec);
+        store_cached_ticket(key.clone(), ticket);
+        let cookie = vec![0x01u8, 0x03, 0x05, 0x07];
+        // SHA256 票据遇到 SHA384 套件(0x1302)的 HRR：RFC 8446 §4.1.4 要求 CH2 不得带该 PSK。
+        let hrr = build_test_hrr(&spec, 0x1302, Some(GROUP_P384), Some(&cookie));
+        let (client, mut server) = tokio::io::duplex(128 * 1024);
+        let server_task = tokio::spawn(async move {
+            let (_v1, ch1) = read_plain_test_record(&mut server).await;
+            write_plain_test_record(&mut server, 0x0303, &hrr).await;
+            let (v2, ch2) = read_plain_test_record(&mut server).await;
+            drop(server);
+            (ch1, v2, ch2)
+        });
+        let result = connect(client, &spec, &host, port).await;
+        assert!(result.is_err());
+        let (ch1, v2, ch2) = server_task.await.expect("mock 任务不应 panic");
+        assert_eq!(v2, 0x0303);
+        let e1 = parse_test_exts(&ch1);
+        assert_eq!(e1.last().unwrap().0, EXT_PRE_SHARED_KEY, "CH1 仍尝试恢复");
+        let e2 = parse_test_exts(&ch2);
+        assert!(!e2.iter().any(|(id, _)| *id == EXT_PRE_SHARED_KEY), "CH2 不得带哈希不匹配的 PSK");
+        assert!(!e2.iter().any(|(id, _)| *id == EXT_EARLY_DATA));
+        let ck = e2.iter().find(|(id, _)| *id == EXT_COOKIE).map(|(_, d)| d.clone()).expect("CH2 带 cookie");
+        assert_eq!(&ck[..2], &(cookie.len() as u16).to_be_bytes());
+        assert_eq!(&ck[2..], cookie.as_slice());
+        let ks2 = e2.iter().find(|(id, _)| *id == EXT_KEY_SHARE).map(|(_, d)| d.clone()).expect("CH2 带 key_share");
+        assert_eq!(ks2.len(), 2 + 2 + 2 + 97);
+        assert_eq!(u16::from_be_bytes([ks2[2], ks2[3]]), GROUP_P384);
+        assert!(take_cached_ticket(&key).is_none(), "票据单次使用，不回存");
+    }
+
+    /// 独立 binder 预言机：只用 ring 的摘要/HMAC 原语重算 RFC 8446 §4.2.11.2，
+    /// 不复用生产的 HKDF/derive_secret/compute_psk_binder，避免同实现自证。
+    fn independent_binder(
+        hash: Hash,
+        psk: &[u8],
+        transcript_prefix: &[u8],
+        truncated_hello: &[u8],
+    ) -> Vec<u8> {
+        let digest_alg: &'static ring::digest::Algorithm = match hash {
+            Hash::Sha256 => &ring::digest::SHA256,
+            Hash::Sha384 => &ring::digest::SHA384,
+        };
+        let hmac_alg: ring::hmac::Algorithm = match hash {
+            Hash::Sha256 => ring::hmac::HMAC_SHA256,
+            Hash::Sha384 => ring::hmac::HMAC_SHA384,
+        };
+        let hash_bytes = |data: &[u8]| ring::digest::digest(digest_alg, data).as_ref().to_vec();
+        let mac = |key: &[u8], data: &[u8]| {
+            ring::hmac::sign(&ring::hmac::Key::new(hmac_alg, key), data).as_ref().to_vec()
+        };
+        // HKDF-Extract(salt=Hash.length 个 0, IKM=PSK)。
+        let hlen = hash_bytes(&[]).len();
+        let zeros = vec![0u8; hlen];
+        let early_secret = mac(&zeros, psk);
+        // HKDF-Expand-Label，输出长度恰为 Hash.length ⇒ 只需 HKDF-Expand 的 T(1) 块。
+        let expand_label = |secret: &[u8], label: &[u8], context: &[u8]| -> Vec<u8> {
+            let mut info = Vec::new();
+            info.extend((hlen as u16).to_be_bytes());
+            info.push((6 + label.len()) as u8);
+            info.extend_from_slice(b"tls13 ");
+            info.extend_from_slice(label);
+            info.push(context.len() as u8);
+            info.extend_from_slice(context);
+            info.push(1u8);
+            mac(secret, &info)
+        };
+        let binder_key = expand_label(&early_secret, b"res binder", &hash_bytes(&[]));
+        let finished_key = expand_label(&binder_key, b"finished", &[]);
+        let mut transcript = transcript_prefix.to_vec();
+        transcript.extend_from_slice(truncated_hello);
+        mac(&finished_key, &hash_bytes(&transcript))
+    }
+
+    fn build_test_server_hello(
+        spec: &MirrorSpec,
+        suite: u16,
+        server_group: u16,
+        server_pub: &[u8],
+    ) -> Vec<u8> {
+        let mut exts = Vec::new();
+        exts.extend(ext(EXT_SUPPORTED_VERSIONS, &0x0304u16.to_be_bytes()));
+        let mut ks = Vec::with_capacity(4 + server_pub.len());
+        ks.extend(server_group.to_be_bytes());
+        ks.extend((server_pub.len() as u16).to_be_bytes());
+        ks.extend_from_slice(server_pub);
+        exts.extend(ext(EXT_KEY_SHARE, &ks));
+        exts.extend(ext(EXT_PRE_SHARED_KEY, &0u16.to_be_bytes()));
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0x77u8; 32]);
+        body.push(spec.session_id.len() as u8);
+        body.extend_from_slice(&spec.session_id);
+        body.extend(suite.to_be_bytes());
+        body.push(0);
+        body.extend((exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+        test_handshake_msg(HS_SERVER_HELLO, &body)
+    }
+
+    /// 完整成功路径：HRR → 同连接 PSK CH2 → 最终 ServerHello → 加密 EE/Finished →
+    /// 客户端 Finished → 应用数据 ping/pong。mock 仅充当协议对端，全部密钥由 ring 原语
+    /// 独立派生，并用独立 binder 预言机核对 CH1/CH2。
+    async fn hrr_full_handshake_case(
+        suite: u16,
+        hrr_group: Option<u16>,
+        cookie: Option<Vec<u8>>,
+        server_group: u16,
+        host: String,
+        port: u16,
+    ) {
+        let raw = build_test_hello();
+        let spec = MirrorSpec::parse_record(&raw).expect("解析测试 ClientHello");
+        assert!(spec.saw_psk);
+        let (hash, _) = tls13_suite(suite).expect("测试套件必须是 TLS1.3");
+        let hlen = hash.len();
+        let psk = vec![0x5au8; hlen];
+        let ticket_bytes = vec![0x33u8; 64];
+        let key = ticket_cache_key(&host, port, &spec);
+        store_cached_ticket(
+            key.clone(),
+            CachedTicket {
+                psk: psk.clone(),
+                ticket: ticket_bytes.clone(),
+                age_add: 0x1122_3344,
+                received: Instant::now(),
+                lifetime: 3600,
+                suite,
+                max_early_data: 14336,
+            },
+        );
+        let hrr = build_test_hrr(&spec, suite, hrr_group, cookie.as_deref());
+        let (client, mut server) = tokio::io::duplex(256 * 1024);
+        let hrr_for_server = hrr.clone();
+        let spec_for_server = spec.clone();
+        let psk_for_server = psk.clone();
+        let server_task = tokio::spawn(async move {
+            let (v1, ch1) = read_plain_test_record(&mut server).await;
+            assert_eq!(v1, 0x0301, "CH1 记录版本必须保持 0x0301");
+            // 先独立核对 CH1 binder（无 HRR 前缀）。
+            let split1 = ch1.len() - (2 + 1 + hlen);
+            assert_eq!(ch1[split1 + 2] as usize, hlen);
+            let want_ch1 = independent_binder(hash, &psk_for_server, &[], &ch1[..split1]);
+            assert_eq!(&ch1[split1 + 3..], want_ch1.as_slice(), "独立预言机：CH1 binder");
+            write_plain_test_record(&mut server, 0x0303, &hrr_for_server).await;
+            let (v2, ch2) = read_plain_test_record(&mut server).await;
+            assert_eq!(v2, 0x0303, "CH2 记录版本必须为 0x0303");
+            let e2 = parse_test_exts(&ch2);
+            assert!(!e2.iter().any(|(id, _)| *id == EXT_EARLY_DATA));
+            assert_eq!(e2.last().map(|(id, _)| *id), Some(EXT_PRE_SHARED_KEY));
+            // 服务器视角 transcript 前缀与独立 binder 校验。
+            let mut prefix = build_message_hash(hash, &ch1);
+            prefix.extend_from_slice(&hrr_for_server);
+            let split2 = ch2.len() - (2 + 1 + hlen);
+            assert_eq!(ch2[split2 + 2] as usize, hlen);
+            let want_ch2 = independent_binder(hash, &psk_for_server, &prefix, &ch2[..split2]);
+            assert_eq!(&ch2[split2 + 3..], want_ch2.as_slice(), "独立预言机：HRR 后 CH2 binder");
+            assert_eq!(u16::from_be_bytes([ch2[split2], ch2[split2 + 1]]) as usize, 1 + hlen);
+            // 从 CH2 取出客户端所选组的临时公钥，生成服务端临时密钥并协商共享密钥。
+            let ks2 = e2
+                .iter()
+                .find(|(id, _)| *id == EXT_KEY_SHARE)
+                .map(|(_, d)| d.clone())
+                .expect("CH2 必须带 key_share");
+            assert_eq!(u16::from_be_bytes([ks2[0], ks2[1]]) as usize + 2, ks2.len());
+            let mut p = 2usize;
+            let mut client_pub: Option<Vec<u8>> = None;
+            while p < ks2.len() {
+                assert!(p + 4 <= ks2.len(), "key_share 条目头被截断");
+                let g = u16::from_be_bytes([ks2[p], ks2[p + 1]]);
+                let n = u16::from_be_bytes([ks2[p + 2], ks2[p + 3]]) as usize;
+                assert!(p + 4 + n <= ks2.len(), "key_share 公钥长度越界");
+                if g == server_group {
+                    client_pub = Some(ks2[p + 4..p + 4 + n].to_vec());
+                }
+                p += 4 + n;
+            }
+            assert_eq!(p, ks2.len(), "key_share 列表必须恰好解析完");
+            let client_pub = client_pub.expect("CH2 必须含服务端所选组的密钥共享");
+            let alg = group_agreement_alg(server_group).expect("测试组须有 ECDH 算法");
+            let server_priv =
+                ring::agreement::EphemeralPrivateKey::generate(alg, &ring::rand::SystemRandom::new())
+                    .expect("生成服务端临时密钥");
+            let server_pub = server_priv
+                .compute_public_key()
+                .expect("计算服务端临时公钥")
+                .as_ref()
+                .to_vec();
+            let shared = ring::agreement::agree_ephemeral(
+                server_priv,
+                &ring::agreement::UnparsedPublicKey::new(alg, &client_pub),
+                |secret| secret.to_vec(),
+            )
+            .expect("服务端 ECDH 协商");
+            let sh_msg = build_test_server_hello(&spec_for_server, suite, server_group, &server_pub);
+            let mut th_input = prefix.clone();
+            th_input.extend_from_slice(&ch2);
+            th_input.extend_from_slice(&sh_msg);
+            let th_sh = hash.digest(&th_input);
+            let ks = Tls13KeySchedule::new_with_psk(suite, &shared, &th_sh, Some(psk_for_server.as_slice()))
+                .expect("服务端派生握手密钥");
+            // 最终 ServerHello 是明文握手记录；mock 之前漏发它会让客户端先读到加密记录。
+            write_plain_test_record(&mut server, 0x0303, &sh_msg).await;
+            let mut sconn = Conn::new(server);
+            sconn.tls13 = true;
+            sconn.transcript = prefix.clone();
+            sconn.transcript.extend_from_slice(&ch2);
+            sconn.transcript.extend_from_slice(&sh_msg);
+            let c_hs = ks.cipher(&ks.client_hs_secret).expect("客户端握手密钥");
+            let s_hs = ks.cipher(&ks.server_hs_secret).expect("服务端握手密钥");
+            sconn.set_ciphers(Some(c_hs), Some(s_hs));
+            sconn
+                .write_handshake(HS_ENCRYPTED_EXTENSIONS, &[0x00, 0x00])
+                .await
+                .expect("发送加密 EncryptedExtensions");
+            let th_before_sfin = sconn.transcript_hash(hash);
+            let server_finished = ks.finished(&ks.server_hs_secret, &th_before_sfin);
+            sconn
+                .write_handshake(HS_FINISHED, &server_finished)
+                .await
+                .expect("发送服务端 Finished");
+            let th_app = sconn.transcript_hash(hash);
+            let (ctyp, cfin) = sconn.read_handshake().await.expect("读取客户端 Finished");
+            assert_eq!(ctyp, HS_FINISHED, "客户端在 EE 后应发 Finished");
+            assert_eq!(
+                cfin,
+                ks.finished(&ks.client_hs_secret, &th_app),
+                "客户端 Finished 必须验证通过（服务端密钥 + transcript 一致）"
+            );
+            let c_ap = ks.app_secret(b"c ap traffic", &th_app);
+            let s_ap = ks.app_secret(b"s ap traffic", &th_app);
+            sconn.set_ciphers(
+                Some(ks.cipher(&c_ap).expect("客户端应用密钥")),
+                Some(ks.cipher(&s_ap).expect("服务端应用密钥")),
+            );
+            sconn
+                .write_record(RECORD_APPLICATION_DATA, b"pong")
+                .await
+                .expect("服务端写应用数据 pong");
+            let (rtyp, rpayload) = sconn.read_record().await.expect("服务端读客户端应用数据");
+            assert_eq!(rtyp, RECORD_APPLICATION_DATA, "应用数据内层类型");
+            assert_eq!(rpayload, b"ping", "服务端应用数据解密内容");
+            drop(sconn);
+            (v1, ch1, v2, ch2)
+        });
+        let mut stream = connect(client, &spec, &host, port)
+            .await
+            .expect("HRR 后应完成同一连接上的 PSK 恢复握手");
+        stream.write_all(b"ping").await.expect("客户端写 ping");
+        stream.flush().await.expect("flush ping");
+        let mut pong = [0u8; 4];
+        stream.read_exact(&mut pong).await.expect("客户端读 pong");
+        assert_eq!(&pong, b"pong", "握手后应用数据双向可读");
+        let (v1, ch1, v2, ch2) = server_task.await.expect("mock 服务端任务不应 panic");
+        assert_eq!((v1, v2), (0x0301, 0x0303));
+        assert!(take_cached_ticket(&key).is_none(), "同一票据只取出一次、不回存");
+
+        let e1 = parse_test_exts(&ch1);
+        let e2 = parse_test_exts(&ch2);
+        assert!(e1.iter().all(|(id, _)| *id != EXT_EARLY_DATA));
+        assert!(e2.iter().all(|(id, _)| *id != EXT_EARLY_DATA), "HRR 后也不得报价 early_data");
+        assert_eq!(e1.last().map(|(id, _)| *id), Some(EXT_PRE_SHARED_KEY));
+        assert_eq!(e2.last().map(|(id, _)| *id), Some(EXT_PRE_SHARED_KEY));
+        assert_eq!(e2.len(), spec.extensions().len() + 1 + usize::from(cookie.is_some()));
+        let get = |exts: &[(u16, Vec<u8>)], id: u16| -> Option<Vec<u8>> {
+            exts.iter().find(|(i, _)| *i == id).map(|(_, d)| d.clone())
+        };
+        assert_eq!(&ch1[6..38], &ch2[6..38], "CH2 沿用 CH1 random");
+        assert_eq!(&ch1[38..71], &ch2[38..71], "CH2 沿用 CH1 session_id");
+        assert!(ch2.windows(ticket_bytes.len()).any(|w| w == ticket_bytes.as_slice()));
+        let ech1 = get(&e1, EXT_ECH).expect("CH1 带 GREASE ECH");
+        let ech2 = get(&e2, EXT_ECH).expect("CH2 带 GREASE ECH");
+        assert_eq!(ech1, ech2, "同 random 下 GREASE ECH 逐字节保形");
+        let ks1 = get(&e1, EXT_KEY_SHARE).expect("CH1 key_share");
+        let ks2 = get(&e2, EXT_KEY_SHARE).expect("CH2 key_share");
+        match hrr_group {
+            Some(g) => {
+                let pub_len = match g {
+                    GROUP_P256 => 65usize,
+                    GROUP_P384 => 97usize,
+                    GROUP_X25519 => 32usize,
+                    other => panic!("未预期的测试组 0x{other:04x}"),
+                };
+                assert_eq!(ks2.len(), 2 + 2 + 2 + pub_len, "HRR 后只发所要求的单组共享");
+                assert_eq!(u16::from_be_bytes([ks2[2], ks2[3]]), g);
+                assert_eq!(u16::from_be_bytes([ks2[4], ks2[5]]) as usize, pub_len);
+                assert_ne!(ks1, ks2, "重新生成的单组共享与 CH1 不同");
+            }
+            None => {
+                assert_eq!(ks2, ks1, "cookie-only HRR 不更换/不裁剪原密钥共享");
+            }
+        }
+        match &cookie {
+            Some(c) => {
+                let ck = get(&e2, EXT_COOKIE).expect("CH2 带 cookie");
+                let mut want = (c.len() as u16).to_be_bytes().to_vec();
+                want.extend_from_slice(c);
+                assert_eq!(ck, want, "cookie 必须恰好一层 u16 长度前缀且内容一致");
+            }
+            None => assert!(get(&e2, EXT_COOKIE).is_none(), "无 cookie 的 HRR 不得自造 cookie"),
+        }
+        for (id, data) in &e1 {
+            if [EXT_KEY_SHARE, EXT_COOKIE, EXT_PRE_SHARED_KEY].contains(id) {
+                continue;
+            }
+            assert_eq!(get(&e2, *id).as_ref(), Some(data), "扩展 0x{id:04x} 必须原样保形");
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_completes_cookie_and_key_share_hrr_with_resumed_handshake() {
+        let pid = std::process::id();
+        hrr_full_handshake_case(
+            0x1301,
+            // P-384 在 CH1 的 supported_groups 内、但未出现在 CH1 的 key_share 中，才是合法 HRR 目标。
+            Some(GROUP_P384),
+            Some(vec![0xde, 0xad, 0xbe, 0xef, 0x01, 0x02]),
+            GROUP_P384,
+            format!("hrr-fullp384c-{pid}.example"),
+            8451,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn connect_completes_cookie_only_hrr_with_sha384_resumption() {
+        let pid = std::process::id();
+        hrr_full_handshake_case(
+            0x1302,
+            None,
+            Some(vec![0xca, 0xfe, 0xba, 0xbe]),
+            GROUP_P256,
+            format!("hrr-full384-{pid}.example"),
+            8452,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn connect_completes_key_share_only_hrr_with_p384_resumption() {
+        let pid = std::process::id();
+        hrr_full_handshake_case(
+            0x1301,
+            Some(GROUP_P384),
+            None,
+            GROUP_P384,
+            format!("hrr-fullp384-{pid}.example"),
+            8453,
+        )
+        .await;
+    }
+
+    async fn expect_hrr_rejected(hrr: Vec<u8>, host: &str, port: u16) -> String {
+        let raw = build_test_hello();
+        let spec = MirrorSpec::parse_record(&raw).expect("解析测试 ClientHello");
+        let (client, mut server) = tokio::io::duplex(128 * 1024);
+        let server_task = tokio::spawn(async move {
+            let _ = read_plain_test_record(&mut server).await;
+            write_plain_test_record(&mut server, 0x0303, &hrr).await;
+            drop(server);
+        });
+        let result = connect(client, &spec, host, port).await;
+        let _ = server_task.await;
+        let err = result.err().expect("畸形 HRR 必须被协议层拒绝，而不是继续握手");
+        err.to_string()
+    }
+
+    #[tokio::test]
+    async fn hrr_rejects_malformed_key_share_and_trailing_cookie_bytes() {
+        let raw = build_test_hello();
+        let spec = MirrorSpec::parse_record(&raw).expect("解析测试 ClientHello");
+        let pid = std::process::id();
+        let cookie = vec![0x0a, 0x0b, 0x0c];
+        // RFC 8446 §4.2.8：合法 HRR key_share 恰好 2 字节；1/3/4/5 字节（含旧误用的 4 字节形态）均畸形。
+        let bad1 = [0x00u8];
+        let bad3 = [0x00u8, 0x17, 0x00];
+        let bad4 = [0x00u8, 0x17, 0x00, 0x00];
+        let bad5 = [0x00u8, 0x17, 0x00, 0x01, 0xaa];
+        let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+            (
+                "len1",
+                build_test_hrr_with_ks_payload(&spec, 0x1301, Some(&bad1), Some(&cookie)),
+                "长度非法",
+            ),
+            (
+                "len3",
+                build_test_hrr_with_ks_payload(&spec, 0x1301, Some(&bad3), Some(&cookie)),
+                "长度非法",
+            ),
+            (
+                "len4-legacy-format",
+                build_test_hrr_with_ks_payload(&spec, 0x1301, Some(&bad4), Some(&cookie)),
+                "长度非法",
+            ),
+            (
+                "len5",
+                build_test_hrr_with_ks_payload(&spec, 0x1301, Some(&bad5), Some(&cookie)),
+                "长度非法",
+            ),
+            (
+                "not-in-supported-groups",
+                build_test_hrr(&spec, 0x1301, Some(0x0019), Some(&cookie)),
+                "不在 ClientHello1 的 supported_groups 内",
+            ),
+            (
+                "already-sent-even-with-cookie",
+                build_test_hrr(&spec, 0x1301, Some(GROUP_P256), Some(&cookie)),
+                "已在 ClientHello1 的 key_share 中发送",
+            ),
+        ];
+        for (i, (name, hrr, frag)) in cases.into_iter().enumerate() {
+            let msg = expect_hrr_rejected(
+                hrr,
+                &format!("hrr-bad-{pid}-{i}.example"),
+                8460 + i as u16,
+            )
+            .await;
+            assert!(msg.contains(frag), "case {name}: 错误 {msg:?} 应包含 {frag:?}");
+        }
+        let mut ck = Vec::new();
+        ck.extend((cookie.len() as u16).to_be_bytes());
+        ck.extend_from_slice(&cookie);
+        ck.push(0xff);
+        let exts = vec![
+            ext(EXT_SUPPORTED_VERSIONS, &0x0304u16.to_be_bytes()),
+            ext(EXT_COOKIE, &ck),
+        ];
+        let hrr = assemble_test_hrr(&spec, 0x1301, &exts);
+        let msg = expect_hrr_rejected(hrr, &format!("hrr-bad-{pid}-cookie.example"), 8465).await;
+        assert!(msg.contains("尾随字节"), "尾随 cookie 字节必须被拒绝: {msg:?}");
     }
 }

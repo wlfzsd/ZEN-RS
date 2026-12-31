@@ -1,8 +1,36 @@
-# status=active | date=2026-12-30 | verified_at=2026-12-30 10:54 | depends=Cargo.toml#sha256:26b3a29ebaa6d313 | supersedes= | scope=ZEN-RS 版本更新日志（v0.2.0 起，最新发布 v0.4.8；发布流程见 docs/RELEASE_PROCESS.md）
+# status=active | date=2026-12-31 | verified_at=2026-12-31 13:45 | depends=Cargo.toml#sha256:9269e8189d4e40de | supersedes= | scope=ZEN-RS 版本更新日志（v0.2.0 起，最新发布 v0.4.9；发布流程见 docs/RELEASE_PROCESS.md）
 
 # 更新日志（CHANGELOG）
 
 本文件记录 ZEN-RS 的版本更新。版本号三处一致：`Cargo.toml`（`[workspace.package] version`）↔ git tag `vX.Y.Z` ↔ GitHub Release tag；**每次发布 GitHub 必须同时上传该版本最新成品 exe 与 `SHA256SUMS.txt`**，具体步骤见 [`docs/RELEASE_PROCESS.md`](docs/RELEASE_PROCESS.md)。实测数字与口径详见 [`README.md`](README.md) 与 [`docs/COMPARISON_ZENDESKTOP.md`](docs/COMPARISON_ZENDESKTOP.md)。
+
+## v0.4.9 — 2026-12-31
+
+相对 **v0.4.8**（`a298c39`）的补丁更新：按「转发代理保真」目标修复 TLS 1.3 会话恢复的三项保真/稳健性缺口——不再凭空报价空 0-RTT、HRR 同连接续用 PSK、票据缓存按端口隔离且失败重试强制完整握手。
+
+### 修复与改进
+
+- **不再出站报价空 `early_data(0x002a)`（`crates/zen-net/src/proxy/tls_mimic.rs`）**：入站 rustls 服务端未开启 early_data（未设 `max_early_data_size`，入站浏览器不会带 0x002a）；v0.4.7/v0.4.8 在源站票据 `max_early_data>0` 时仍自造空 early_data、派生早期流量密钥并等待/发送 `EndOfEarlyData`，属于入站没有而代理自造。现恢复 ClientHello 只追加 `pre_shared_key`（始终最后）；删除 `early_cipher` 与 `EndOfEarlyData` 发送分支；EncryptedExtensions 出现 `early_data` 一律判协议错误；`max_early_data` 仅保留作票据缓存/日志诊断字段。
+- **HRR 后同一连接续用 PSK 并重算 binder（`tls_mimic.rs`、`server.rs`）**：删除「恢复握手收到 HelloRetryRequest 即报错并重拨」；CH2 沿用 CH1 random/session_id，按 HRR 请求更新单组 key_share（cookie-only 保持原密钥共享），cookie 只写一层长度前缀，记录层版本 0x0303；按 RFC 8446 §4.2.11.2 以 `message_hash(CH1) || HRR 原文 || Truncate(CH2)` 重算 binder（SHA-256/SHA-384）。新增 HRR 严格校验：supported_versions 必须 TLS1.3、session_id 回显、套件在 CH1 报价内、key_share 恰为 2 字节 NamedGroup 且所选组必须在 CH1 的 supported_groups 内、不得是 CH1 的 key_share 已发送过的组（无 cookie 例外）、cookie 无尾随字节；PSK 套件哈希与 HRR 套件不一致时 CH2 放弃 PSK 走完整握手；PSK CH2 构造失败时同连接退回完整 CH2；最终 ServerHello 套件必须与 HRR 一致，源站选 PSK 但本端未报价则报错。日志补 `declined`（源站未接受出站 PSK）分支。
+- **票据缓存键含端口，失败重试强制完整握手（`tls_mimic.rs`、`server.rs`、`mitm.rs`、`websocket.rs`）**：出站票据缓存键由「主机名+ALPN」改为「主机名（小写）+端口+ALPN」，避免同主机不同端口串票；`tls_retry` 的失败重拨使用 `MirrorSpec::for_fresh_retry()`（只清 `saw_psk`），重试仍为同款镜像 ClientHello 但不再取票/报价 PSK，避免二次消耗票据；恢复尝试/成功/未命中日志带端口。
+- **项目规范**：新增根 `AGENTS.md`，固化版本号末段整数 +1、固定发布落点/命名、文档与叶子页唯一类目 `E:\zen-rs\reports\leaf\<主题>_<YYYYMMDD>.md`、隔离测试与保真红线。
+- **版本**：`Cargo.toml` `[workspace.package] version` 0.4.8 → **0.4.9**，`Cargo.lock` 5 个 `zen-*` 包同步；`--version` → `zen-plus-rs 0.4.9`。
+
+### 验证摘要
+
+- `tls_mimic` 单元测试：**31 passed / 0 failed**（`build.ps1 test -p zen-net --lib tls_mimic`）；含恢复 Hello 永不报价 early_data（即使票据 `max_early_data=14336`）、EE 拒绝 early_data、独立 ring 原语 binder 预言机、三条 HRR 完整成功路径（SHA256 cookie+key_share P-384、SHA384 cookie-only、SHA256 key_share-only P-384；覆盖最终 ServerHello、加密 EncryptedExtensions/Finished、应用数据双向）、畸形 HRR 拒绝（key_share 1/3/4/5 字节、非 supported_groups 组、CH1 已发送组即使带 cookie 也拒绝、cookie 尾随字节）、票据键含端口与 fresh-retry。
+- 全量 `zen-net --lib`：**336 passed / 0 failed / 2 ignored / 1 filtered out**；跳过的 1 项为既有基线失败 `app::reload_tests::start_after_stop_reuses_engine_when_inputs_unchanged`（单跑仍 left:3 right:1，位于未改动 `app.rs`）；2 ignored 为真实根库/注册表手动用例。
+- 最终成品隔离真机（`--headless --debug-instance --data-dir … --ca-dir … --port 0`，探针 `probe_resume.py dl.google.com /generate_204`）：5 轮×2 连接（首连全新、次连恢复）**两连接均 204，共 10/10 响应 204**；每轮入站 `reused=True`；日志 5 次「出站 TLS1.3 会话恢复成功」，`源站接受 0-RTT early_data`=0、`EndOfEarlyData`=0、`bad_record_mac`=0、`declined`=0、`[ERROR]`=0。真实源站未触发 HRR，HRR 结论来自确定性 mock 单测。
+- 构建与冒烟：隔离 target `E:\zen-rs\zen-target-release-v0.4.9`，`build.ps1 build --release` EXIT=0；产物 `zen-plus-rs-v0.4.9-windows-x64.exe` **21,583,872 字节**，SHA256 `91328557e2cede1273eff562c0c285001bcceec4b74f0cf7c245806bfa13eb83`；`--version` → `zen-plus-rs 0.4.9` exit 0，`--help` exit 0，未知参数 exit 2。
+- 独立复验（另一只读代理审 diff、源码、测试并独立重跑）：**verdict=PASS**；残余风险：HRR 全链路仅 duplex mock，mock 服务端复用生产密钥调度/记录层，未做真实源站 HRR 与 RFC 8448 固定向量；PSK CH2 构造失败回退仅静态审查；哈希不一致后仅验证到 CH2 发出。
+
+### 已知限制
+
+- 真实 ECH 仍未实现（仅 GREASE ECH 保形，同 v0.4.7/v0.4.8）；真实 ECH 流量须作为透传/排除 MITM 边界处理。
+- 本版有意不报价任何 0-RTT early_data，因此不会发送早期应用数据；这是为避免自造入站不存在的指纹，并非回退。
+- HRR 请求本端 ECDH 不支持的组（如混合组 0x11ec 或不支持的曲线）仍返回 Unsupported，并由上层 `tls_retry` 以完整握手重拨；真实源站触发 HRR 的场景未在真机复现。
+- 票据缓存仍为进程内内存、单次使用、取出即删、失败不归还，每 host 最多 4 张；入站/出站票据状态相互独立是 MITM 固有边界。
+- 其余透传/覆盖边界未在本版处理：真实 0-RTT、TLS1.2 恢复、HTTP/3/QUIC、TCP/IP 源栈指纹、KeyUpdate 写方向、`supported_groups` 裁剪、客户端证书等；未重跑长稳与真实浏览器整轮长测。
 
 ## v0.4.8 — 2026-12-30
 

@@ -127,7 +127,7 @@ pub(crate) async fn handle(
     let stream: BoxedStream = if target.secure {
         // 与 forward 的 https 分支一致：镜像握手失败后重拨 + 用同款 Chrome 镜像 ClientHello 重试 1 次。
         let handshake_started = std::time::Instant::now();
-        let tls = match ctx.tls_connect(stream, &target.host).await {
+        let tls = match ctx.tls_connect(stream, &target.host, target.port).await {
             Ok(tls) => Ok(tls),
             Err(first) => {
                 ctx.tls_retry(
