@@ -13,8 +13,10 @@
 //! - ALPS（`application_settings`）默认保留，旧码点 0x4469 改写为 0x44cd；源站回 ALPS 时
 //!   按 RFC 发送客户端 EncryptedExtensions（HTTP/2 空设置）——Google/YouTube 与 Chrome 实测通过；
 //! - PSK / early_data 丢弃；ECH 保留并改写为 GREASE 式载荷（对齐 Go utls 实测行为）；
-//! - 曲线/keyshare 保留 X25519 / X25519MLKEM768(4588) / P-256 / P-384 与 GREASE
-//!   （P-521、X25519MLKEM768 等裁剪）；4588 的密钥共享按 RFC 10024 生成 1216 字节。
+//! - 曲线：入站 supported_groups 原样保留（P-521、FFDHE 等不裁剪）；出站只为入站 key_share 中
+//!   本端能计算的组生成共享：X25519 / X25519MLKEM768(4588，RFC 10024) /
+//!   X25519Kyber768Draft00(0x6399，draft-tls-westerbaan-xyber768d00-03) / P-256 / P-384 与 GREASE。
+//!   两种混合组的客户端共享均为 1216 字节，但服务端共享与共享密钥的拼接顺序相反。
 //!
 //! rustls 做不到这件事：它的扩展集合由强类型 `ClientExtensions` 固定
 //! （rustls-0.23.48 `src/msgs/handshake.rs:879-982`），顺序只能按 `order_seed`
@@ -116,6 +118,10 @@ const GROUP_P384: u16 = 0x0018;
 const GROUP_X25519: u16 = 0x001d;
 /// X25519MLKEM768（RFC 10024；Chrome 158 默认首个非 GREASE 组）：0x11ec。
 const GROUP_X25519_MLKEM768: u16 = 0x11ec;
+/// X25519Kyber768Draft00（draft-tls-westerbaan-xyber768d00-03；旧版 Chromium 仍在广告）：
+/// 0x6399。与 0x11ec 不同，它是 X25519 临时公钥与草案版 Kyber768 的混合，线格式顺序见
+/// `ShareKey::HybridKyberDraft00` 与 `agree`。
+const GROUP_X25519_KYBER768_DRAFT00: u16 = 0x6399;
 
 // TLS 1.3 套件
 const TLS13_AES_128_GCM_SHA256: u16 = 0x1301;
@@ -731,7 +737,7 @@ impl MirrorSpec {
                 .groups
                 .iter()
                 .copied()
-                .find(|g| matches!(*g, GROUP_X25519 | GROUP_X25519_MLKEM768 | GROUP_P256 | GROUP_P384))
+                .find(|g| group_is_computable(*g))
             {
                 self.keyshare_groups.push(group);
             }
@@ -1970,6 +1976,13 @@ enum ShareKey {
         mlkem_public: Vec<u8>,
         x25519: ring::agreement::EphemeralPrivateKey,
     },
+    /// X25519Kyber768Draft00（draft-tls-westerbaan-xyber768d00-03，组号 0x6399）：
+    /// X25519 临时私钥＋草案版 Kyber768 密钥对（NIST 第三轮 Kyber 参考实现的安全修补分支）。
+    /// 注意线格式顺序与 RFC 10024 的 0x11ec 相反：客户端共享公钥在前，Kyber 在后。
+    HybridKyberDraft00 {
+        kyber: Box<safe_pqc_kyber::Keypair>,
+        x25519: ring::agreement::EphemeralPrivateKey,
+    },
     /// GREASE 占位：只有 1 字节随机填充。
     Grease(Vec<u8>),
 }
@@ -2002,6 +2015,24 @@ impl KeyShares {
             return Ok(ShareKey::Hybrid {
                 mlkem_decap: Box::new(mlkem_decap),
                 mlkem_public,
+                x25519,
+            });
+        }
+        if group == GROUP_X25519_KYBER768_DRAFT00 {
+            // 草案 §3：密钥对确定性派生自 64 字节种子（前 32 字节 d、后 32 字节 z）。
+            // 种子取自 ring 的系统随机源；derive 只接受恰 64 字节，失败路径仅长度不符。
+            let mut seed = [0u8; 64];
+            rng.fill(&mut seed)
+                .map_err(|_| MimicError::Crypto("生成 Kyber768Draft00 密钥种子失败".into()))?;
+            let kyber = safe_pqc_kyber::derive(&seed)
+                .map_err(|_| MimicError::Crypto("派生 Kyber768Draft00 密钥对失败".into()))?;
+            let x25519 = ring::agreement::EphemeralPrivateKey::generate(
+                &ring::agreement::X25519,
+                rng,
+            )
+            .map_err(|_| MimicError::Crypto("生成 X25519 临时密钥失败".into()))?;
+            return Ok(ShareKey::HybridKyberDraft00 {
+                kyber: Box::new(kyber),
                 x25519,
             });
         }
@@ -2049,6 +2080,17 @@ impl KeyShares {
                     pubkey.extend_from_slice(x_pub.as_ref());
                     out.push((*group, pubkey));
                 }
+                ShareKey::HybridKyberDraft00 { kyber, x25519 } => {
+                    // 草案 §3：客户端共享 = X25519 临时公钥(32) || Kyber768 公钥(1184)。
+                    let x_pub = x25519
+                        .compute_public_key()
+                        .map_err(|_| MimicError::Crypto("计算 X25519 公钥失败".into()))?;
+                    let kyber_pub: &[u8] = &kyber.public;
+                    let mut pubkey = Vec::with_capacity(x_pub.as_ref().len() + kyber_pub.len());
+                    pubkey.extend_from_slice(x_pub.as_ref());
+                    pubkey.extend_from_slice(kyber_pub);
+                    out.push((*group, pubkey));
+                }
                 ShareKey::Grease(fill) => out.push((*group, fill.clone())),
             }
         }
@@ -2074,7 +2116,7 @@ impl KeyShares {
 fn group_is_computable(group: u16) -> bool {
     matches!(
         group,
-        GROUP_X25519 | GROUP_X25519_MLKEM768 | GROUP_P256 | GROUP_P384
+        GROUP_X25519 | GROUP_X25519_MLKEM768 | GROUP_X25519_KYBER768_DRAFT00 | GROUP_P256 | GROUP_P384
     )
 }
 
@@ -2092,6 +2134,30 @@ fn agree(
     group: u16,
     peer_public: &[u8],
 ) -> MResult<Vec<u8>> {
+    if let ShareKey::HybridKyberDraft00 { kyber, x25519 } = private {
+        // 草案 §3：服务端共享 = X25519 公钥(32) || Kyber768 密文(1088)，共 1120 字节；
+        // 共享密钥 = X25519 共享密钥(32) || Kyber 共享密钥(32)，共 64 字节。
+        // 顺序与 RFC 10024（0x11ec）相反：这里 X25519 在前。
+        const KYBER768_DRAFT00_CT_LEN: usize = 1088;
+        if peer_public.len() != 32 + KYBER768_DRAFT00_CT_LEN {
+            return Err(MimicError::Crypto(format!(
+                "X25519Kyber768Draft00 服务端共享长度 {} 非法（应为 {}）",
+                peer_public.len(),
+                32 + KYBER768_DRAFT00_CT_LEN
+            )));
+        }
+        let (x_peer, ct) = peer_public.split_at(32);
+        // decapsulate 长度已预先校验；坏密文走隐式拒绝（返回与真实共享不同的 32 字节），不会 panic。
+        let kyber_ss = safe_pqc_kyber::decapsulate(ct, &kyber.secret)
+            .map_err(|_| MimicError::Crypto("X25519Kyber768Draft00 解封装失败".into()))?;
+        let x_peer = ring::agreement::UnparsedPublicKey::new(&ring::agreement::X25519, x_peer);
+        let x_ss = ring::agreement::agree_ephemeral(x25519, &x_peer, |secret| secret.to_vec())
+            .map_err(|_| MimicError::Crypto("X25519 协商失败（X25519Kyber768Draft00）".into()))?;
+        let mut shared = Vec::with_capacity(64);
+        shared.extend_from_slice(&x_ss);
+        shared.extend_from_slice(&kyber_ss);
+        return Ok(shared);
+    }
     if let ShareKey::Hybrid {
         mlkem_decap,
         x25519,
@@ -2126,7 +2192,7 @@ fn agree(
         .ok_or_else(|| MimicError::Unsupported(format!("密钥共享组 0x{group:04x} 无可用算法")))?;
     let key = match private {
         ShareKey::Ecdh(key) => key,
-        ShareKey::Grease(_) | ShareKey::Hybrid { .. } => {
+        ShareKey::Grease(_) | ShareKey::Hybrid { .. } | ShareKey::HybridKyberDraft00 { .. } => {
             return Err(MimicError::Crypto(format!(
                 "组 0x{group:04x} 没有可用的 ECDH 私钥"
             )))
@@ -2717,7 +2783,7 @@ where
                         "HelloRetryRequest 所选组 0x{g:04x} 已在 ClientHello1 的 key_share 中发送"
                     )));
                 }
-                // 混合组 0x11ec 不走 group_agreement_alg，但 KeyShares::generate_group/agree 已支持；
+                // 混合组 0x11ec / 0x6399 不走 group_agreement_alg，但 KeyShares::generate_group/agree 已支持；
                 // HRR 校验必须与生成能力同表，否则会误拒服务端对已广告混合组的 CH2 请求。
                 if !group_is_computable(g) {
                     return Err(MimicError::Unsupported(format!(
@@ -2731,6 +2797,12 @@ where
             return Err(MimicError::Protocol(
                 "HelloRetryRequest 既未要求新 key_share 也未带 cookie".into(),
             ));
+        }
+        if let Some(g) = requested_group {
+            zlog_info!(
+                "[hello] 收到 HelloRetryRequest host={server_name} port={port} 要求新 key_share 组=0x{g:04x} has_cookie={}",
+                cookie.is_some()
+            );
         }
         // transcript = message_hash(ClientHello1) || HelloRetryRequest
         let hrr_raw = conn.transcript[ch.len()..].to_vec();
@@ -2822,6 +2894,10 @@ where
         let group = r.u16()?;
         let n = r.u16()? as usize;
         let peer_public = r.bytes(n)?.to_vec();
+        zlog_info!(
+            "[hello] 出站 TLS1.3 ServerHello 选定 key_share 组 host={server_name} port={port} group=0x{group:04x} after_hrr={}",
+            hrr_suite.is_some()
+        );
         let private = shares.take(group).ok_or_else(|| {
             MimicError::Protocol(format!(
                 "服务端选了本端未发送密钥共享的组 0x{group:04x}"
@@ -3862,6 +3938,20 @@ mod tests {
 
     /// SNI 与 supported_groups 列表可指定；其余结构同 Chrome 形态测试 hello。
     fn build_test_hello_with_sni_groups(sni_host: &str, groups: &[u16]) -> Vec<u8> {
+        build_test_hello_with_sni_groups_and_keyshares(
+            sni_host,
+            groups,
+            &[(GROUP_X25519, 32usize), (GROUP_P256, 65usize)],
+        )
+    }
+
+    /// SNI、supported_groups 与入站 key_share 条目列表（组号, 声称长度）均可指定；
+    /// 默认 key_share 仍是 X25519(32)+P-256(65)，既有用例字节不变。
+    fn build_test_hello_with_sni_groups_and_keyshares(
+        sni_host: &str,
+        groups: &[u16],
+        keyshares: &[(u16, usize)],
+    ) -> Vec<u8> {
         let mut body = Vec::new();
         body.extend_from_slice(&[0x03, 0x03]); // legacy_version
         body.extend_from_slice(&[0x11u8; 32]); // random
@@ -3913,7 +4003,7 @@ mod tests {
         exts.extend(ext(EXT_SUPPORTED_VERSIONS, &[0x04, 0x03, 0x04, 0x03, 0x03]));
         exts.extend(ext(0x002d, &[0x01, 0x01]));
         let mut ks_inner = Vec::new();
-        for (g, len) in [(GROUP_X25519, 32usize), (GROUP_P256, 65usize)] {
+        for (g, len) in keyshares.iter().copied() {
             ks_inner.extend(g.to_be_bytes());
             ks_inner.extend((len as u16).to_be_bytes());
             ks_inner.extend(std::iter::repeat(0x33u8).take(len));
@@ -4256,6 +4346,168 @@ mod tests {
             observed, local_hash,
             "服务端看到的 JA3 与本地算出的不一致（说明重放被改写）"
         );
+    }
+
+    /// 真实网络端到端（**默认跳过**）：`ZEN_MIMIC_LIVE_NSTBROWSER=1 cargo test -p zen-net --lib
+    /// tls_mimic::tests::live_nstbrowser_xyber768d00 -- --nocapture`。
+    ///
+    /// 另需三个环境变量指向“真实 Chrome ClientHello 模板 / 最小改写记录”的二进制文件：
+    /// - `ZEN_MIMIC_LIVE_CHROME_BASELINE`：原始模板（0x11ec 内联共享，用于回归确认既有 ML-KEM 路径）；
+    /// - `ZEN_MIMIC_LIVE_CHROME_HRR`：supported_groups 把 0x11ec 换成 0x6399，并移除
+    ///   0x11ec 的 key_share（CH1 只带 X25519/GREASE，迫使源站 HRR 点名 0x6399）；
+    /// - `ZEN_MIMIC_LIVE_CHROME_DIRECT`：supported_groups 与 key_share 的组号都换成 0x6399
+    ///   （CH1 直接内联 1216 字节共享）。
+    ///
+    /// 为什么不用 build_test_hello 合成模板：其扩展载荷是简化的（sigalgs 只有 2 项、旧 ALPS
+    /// 假载荷、ECH 占位 3 字节），Cloudflare 会直接拒绝，不能作为真机样本。用真实浏览器模板
+    /// 才能验证：本端重建的 ClientHello 经源站校验，三种模式都由源站实际选中目标组完成握手。
+    /// 成功要求本端算出的共享密钥与真实源站一致（加密 Finished 校验通过）。
+    #[tokio::test]
+    async fn live_nstbrowser_xyber768d00_direct_and_hrr_handshake() {
+        if std::env::var("ZEN_MIMIC_LIVE_NSTBROWSER").is_err() {
+            eprintln!("跳过真实网络用例：设置 ZEN_MIMIC_LIVE_NSTBROWSER=1 才跑");
+            return;
+        }
+        let host = "app.nstbrowser.io";
+        let prev_log_level = zen_core::log::max_level_name();
+        zen_core::log::set_max_level("debug");
+        let baseline_path = std::env::var("ZEN_MIMIC_LIVE_CHROME_BASELINE")
+            .expect("需设置 ZEN_MIMIC_LIVE_CHROME_BASELINE 指向原始模板记录文件");
+        let hrr_path = std::env::var("ZEN_MIMIC_LIVE_CHROME_HRR")
+            .expect("需设置 ZEN_MIMIC_LIVE_CHROME_HRR 指向 HRR 模板记录文件");
+        let direct_path = std::env::var("ZEN_MIMIC_LIVE_CHROME_DIRECT")
+            .expect("需设置 ZEN_MIMIC_LIVE_CHROME_DIRECT 指向内联模板记录文件");
+        let cases = [
+            ("baseline-0x11ec", baseline_path, GROUP_X25519_MLKEM768, false),
+            ("hrr-0x6399", hrr_path, GROUP_X25519_KYBER768_DRAFT00, true),
+            ("direct-0x6399", direct_path, GROUP_X25519_KYBER768_DRAFT00, false),
+        ];
+        for (name, path, expected_group, expect_hrr) in cases {
+            let raw = std::fs::read(&path)
+                .unwrap_or_else(|e| panic!("case {name}: 读取模板 {path} 失败: {e}"));
+            let spec = MirrorSpec::parse_record(&raw)
+                .unwrap_or_else(|e| panic!("case {name}: 解析模板失败: {e}"));
+            println!(
+                "CASE={name} SPEC_GROUPS={:?} KEYSHARE_GROUPS={:?} EXT_COUNT={}",
+                spec.groups(),
+                spec.keyshare_groups(),
+                spec.extensions.len()
+            );
+            assert_eq!(spec.sni(), Some(host), "case {name}: SNI 应为事故主机");
+            assert!(spec.groups().contains(&expected_group));
+            if expect_hrr {
+                assert!(
+                    !spec.keyshare_groups().contains(&expected_group),
+                    "case {name}: CH1 不得预发目标组共享"
+                );
+            } else {
+                assert!(
+                    spec.keyshare_groups().contains(&expected_group),
+                    "case {name}: CH1 应内联目标组共享"
+                );
+            }
+            let ring_before = zen_core::log::recent(2000).len();
+            let tcp = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                tokio::net::TcpStream::connect((host, 443)),
+            )
+            .await
+            .expect("TCP 连接超时")
+            .expect("TCP 连接 app.nstbrowser.io:443 失败");
+            let _ = tcp.set_nodelay(true);
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(25),
+                connect(tcp, &spec, host, 443),
+            )
+            .await;
+            if !matches!(outcome, Ok(Ok(_))) {
+                let failed_logs = zen_core::log::recent(2000);
+                let tail_start = failed_logs.len().saturating_sub(160);
+                for l in failed_logs.iter().skip(tail_start) {
+                    println!("CASE={name} FAIL_LOG={l}");
+                }
+            }
+            let mut stream = match outcome {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => panic!("case {name}: 镜像握手失败: {e}"),
+                Err(_) => panic!("case {name}: 镜像握手超时"),
+            };
+            println!(
+                "CASE={name} TLS_HANDSHAKE=ok tls13={} alpn={:?} eof={} read_cipher={} write_cipher={}",
+                stream.tls13,
+                stream.alpn,
+                stream.eof,
+                stream.conn.in_cipher.is_some(),
+                stream.conn.out_cipher.is_some()
+            );
+            assert!(stream.tls13, "case {name}: 应协商 TLS 1.3");
+            let ring_after = zen_core::log::recent(2000);
+            let new_logs: Vec<&String> = ring_after
+                .iter()
+                .skip(ring_before.min(ring_after.len()))
+                .collect();
+            let group_hex = format!("group=0x{expected_group:04x}");
+            let hrr_group = format!("组=0x{expected_group:04x}");
+            let hrr_logs: Vec<&&String> = new_logs
+                .iter()
+                .filter(|l| {
+                    l.contains("收到 HelloRetryRequest")
+                        && l.contains("host=app.nstbrowser.io")
+                        && l.contains(&hrr_group)
+                })
+                .collect();
+            let selected_logs: Vec<&&String> = new_logs
+                .iter()
+                .filter(|l| {
+                    l.contains("选定 key_share 组")
+                        && l.contains("host=app.nstbrowser.io")
+                        && l.contains(&group_hex)
+                })
+                .collect();
+            for l in &new_logs {
+                if l.contains("HelloRetryRequest") || l.contains("选定 key_share 组") {
+                    println!("CASE={name} LOG={l}");
+                }
+            }
+            assert!(
+                !selected_logs.is_empty(),
+                "case {name}: 服务端必须选中 0x{expected_group:04x} 的密钥共享完成握手"
+            );
+            if expect_hrr {
+                assert!( !hrr_logs.is_empty(), "case {name}: 源站必须先回 HelloRetryRequest 点名目标组");
+                assert!(
+                    selected_logs.iter().any(|l| l.contains("after_hrr=true")),
+                    "case {name}: 选定目标组必须发生在 HRR 之后"
+                );
+            } else {
+                assert!(hrr_logs.is_empty(), "case {name}: 已内联共享，不应再 HRR");
+                assert!(
+                    selected_logs.iter().any(|l| l.contains("after_hrr=false")),
+                    "case {name}: 应直接内联选中目标组"
+                );
+            }
+            if stream.alpn.as_deref() != Some(b"h2") {
+                let req = format!(
+                    "GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: zen-mimic-probe/1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(req.as_bytes()).await.expect("写 HTTP 请求失败");
+                stream.flush().await.expect("flush 失败");
+                let mut resp = Vec::new();
+                let rr = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    stream.read_to_end(&mut resp),
+                )
+                .await;
+                println!(
+                    "CASE={name} HTTP_READ_OK={} BYTES={} HEAD={:?}",
+                    rr.is_ok(),
+                    resp.len(),
+                    String::from_utf8_lossy(&resp[..resp.len().min(120)])
+                );
+                assert!(!resp.is_empty(), "case {name}: 服务端未返回应用数据");
+            }
+        }
+        zen_core::log::set_max_level(prev_log_level);
     }
 
     /// 极简 JSON 字符串字段提取（只给探针用，不引入 serde 依赖）。
@@ -5125,7 +5377,28 @@ mod tests {
         host: String,
         port: u16,
     ) {
-        let raw = build_test_hello();
+        hrr_full_handshake_case_with_hello(
+            build_test_hello(),
+            suite,
+            hrr_group,
+            cookie,
+            server_group,
+            host,
+            port,
+        )
+        .await;
+    }
+
+    /// 与 `hrr_full_handshake_case` 相同，但入站 ClientHello 可定制（supported_groups/key_share）。
+    async fn hrr_full_handshake_case_with_hello(
+        raw: Vec<u8>,
+        suite: u16,
+        hrr_group: Option<u16>,
+        cookie: Option<Vec<u8>>,
+        server_group: u16,
+        host: String,
+        port: u16,
+    ) {
         let spec = MirrorSpec::parse_record(&raw).expect("解析测试 ClientHello");
         assert!(spec.saw_psk);
         let (hash, _) = tls13_suite(suite).expect("测试套件必须是 TLS1.3");
@@ -5193,21 +5466,64 @@ mod tests {
             }
             assert_eq!(p, ks2.len(), "key_share 列表必须恰好解析完");
             let client_pub = client_pub.expect("CH2 必须含服务端所选组的密钥共享");
-            let alg = group_agreement_alg(server_group).expect("测试组须有 ECDH 算法");
-            let server_priv =
-                ring::agreement::EphemeralPrivateKey::generate(alg, &ring::rand::SystemRandom::new())
-                    .expect("生成服务端临时密钥");
-            let server_pub = server_priv
-                .compute_public_key()
-                .expect("计算服务端临时公钥")
-                .as_ref()
-                .to_vec();
-            let shared = ring::agreement::agree_ephemeral(
-                server_priv,
-                &ring::agreement::UnparsedPublicKey::new(alg, &client_pub),
-                |secret| secret.to_vec(),
-            )
-            .expect("服务端 ECDH 协商");
+            let (shared, server_pub) = if server_group == GROUP_X25519_KYBER768_DRAFT00 {
+                // 草案 §3：客户端共享 = X25519 公钥(32) || Kyber 公钥(1184)。
+                assert_eq!(
+                    client_pub.len(),
+                    32 + safe_pqc_kyber::KYBER_PUBLICKEYBYTES,
+                    "0x6399 客户端共享必须为 X25519 公钥(32)||Kyber 公钥(1184)"
+                );
+                let (client_x, client_kyber) = client_pub.split_at(32);
+                let alg = &ring::agreement::X25519;
+                let server_x = ring::agreement::EphemeralPrivateKey::generate(
+                    alg,
+                    &ring::rand::SystemRandom::new(),
+                )
+                .expect("生成服务端 X25519 临时密钥");
+                let server_x_pub = server_x
+                    .compute_public_key()
+                    .expect("计算服务端 X25519 临时公钥")
+                    .as_ref()
+                    .to_vec();
+                let mut rng = TestKyberRng(0x9e37_79b9_7f4a_7c15);
+                let (ct, kyber_ss) = safe_pqc_kyber::encapsulate(client_kyber, &mut rng)
+                    .expect("服务端对客户端 Kyber 公钥封装");
+                assert_eq!(ct.len(), 1088);
+                let x_ss = ring::agreement::agree_ephemeral(
+                    server_x,
+                    &ring::agreement::UnparsedPublicKey::new(alg, client_x),
+                    |secret| secret.to_vec(),
+                )
+                .expect("服务端 X25519 协商");
+                // 草案 §3：共享密钥 = X25519 共享(32) || Kyber 共享(32)。
+                let mut shared = Vec::with_capacity(64);
+                shared.extend_from_slice(&x_ss);
+                shared.extend_from_slice(&kyber_ss);
+                // 服务端共享 = X25519 公钥(32) || Kyber 密文(1088)。
+                let mut server_pub = Vec::with_capacity(32 + ct.len());
+                server_pub.extend_from_slice(&server_x_pub);
+                server_pub.extend_from_slice(&ct);
+                (shared, server_pub)
+            } else {
+                let alg = group_agreement_alg(server_group).expect("测试组须有 ECDH 算法");
+                let server_priv = ring::agreement::EphemeralPrivateKey::generate(
+                    alg,
+                    &ring::rand::SystemRandom::new(),
+                )
+                .expect("生成服务端临时密钥");
+                let server_pub = server_priv
+                    .compute_public_key()
+                    .expect("计算服务端临时公钥")
+                    .as_ref()
+                    .to_vec();
+                let shared = ring::agreement::agree_ephemeral(
+                    server_priv,
+                    &ring::agreement::UnparsedPublicKey::new(alg, &client_pub),
+                    |secret| secret.to_vec(),
+                )
+                .expect("服务端 ECDH 协商");
+                (shared, server_pub)
+            };
             let sh_msg = build_test_server_hello(&spec_for_server, suite, server_group, &server_pub);
             let mut th_input = prefix.clone();
             th_input.extend_from_slice(&ch2);
@@ -5295,6 +5611,7 @@ mod tests {
                     GROUP_P256 => 65usize,
                     GROUP_P384 => 97usize,
                     GROUP_X25519 => 32usize,
+                    GROUP_X25519_KYBER768_DRAFT00 => 32 + safe_pqc_kyber::KYBER_PUBLICKEYBYTES,
                     other => panic!("未预期的测试组 0x{other:04x}"),
                 };
                 assert_eq!(ks2.len(), 2 + 2 + 2 + pub_len, "HRR 后只发所要求的单组共享");
@@ -5503,6 +5820,280 @@ mod tests {
             vec![GROUP_X25519, GROUP_P256]
         );
         assert!(!got.iter().any(|(g, _)| *g == 0x0019 || *g == 0x0100));
+    }
+
+    /// 测试专用确定性随机源：只供 mock 服务端调用 `encapsulate`；封装结果不进入生产密钥。
+    struct TestKyberRng(u64);
+
+    impl safe_pqc_kyber::RngCore for TestKyberRng {
+        fn next_u32(&mut self) -> u32 {
+            self.next_u64() as u32
+        }
+        fn next_u64(&mut self) -> u64 {
+            // SplitMix64：固定种子可复现，足够生成测试用封装随机数。
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            for chunk in dest.chunks_mut(8) {
+                let v = self.next_u64().to_le_bytes();
+                chunk.copy_from_slice(&v[..chunk.len()]);
+            }
+        }
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+            self.fill_bytes(dest);
+            Ok(())
+        }
+    }
+    impl safe_pqc_kyber::CryptoRng for TestKyberRng {}
+
+    /// 0x6399 线格式与共享密钥顺序（draft-tls-westerbaan-xyber768d00-03 §3）：
+    /// 客户端共享 = X25519 公钥(32)||Kyber 公钥(1184)；服务端共享 = X25519 公钥(32)||Kyber 密文(1088)；
+    /// 共享密钥 = X25519 共享(32)||Kyber 共享(32)。用独立 ring+safe_pqc 对端交叉验证，不拿本端自洽当证明。
+    #[test]
+    fn xyber768d00_share_layout_and_shared_secret_order() {
+        let mut shares = KeyShares::generate_group(GROUP_X25519_KYBER768_DRAFT00)
+            .expect("必须能为 0x6399 生成密钥共享");
+        assert!(shares.contains(GROUP_X25519_KYBER768_DRAFT00));
+        let publics = shares.public().expect("0x6399 公钥");
+        assert_eq!(publics.len(), 1);
+        assert_eq!(publics[0].0, GROUP_X25519_KYBER768_DRAFT00);
+        let client_share = &publics[0].1;
+        assert_eq!(client_share.len(), 32 + safe_pqc_kyber::KYBER_PUBLICKEYBYTES);
+        assert_eq!(client_share.len(), 1216);
+        let (client_x, client_kyber) = client_share.split_at(32);
+
+        // 独立对端：ring 生成 X25519 临时密钥，safe_pqc_kyber 对客户端 Kyber 公钥封装。
+        let server_x = ring::agreement::EphemeralPrivateKey::generate(
+            &ring::agreement::X25519,
+            &ring::rand::SystemRandom::new(),
+        )
+        .expect("服务端 X25519 临时密钥");
+        let server_x_pub = server_x
+            .compute_public_key()
+            .expect("服务端 X25519 公钥")
+            .as_ref()
+            .to_vec();
+        assert_eq!(server_x_pub.len(), 32);
+        let mut rng = TestKyberRng(0x0123_4567_89ab_cdef);
+        let (ct, kyber_ss) = safe_pqc_kyber::encapsulate(client_kyber, &mut rng)
+            .expect("独立对端封装必须接受本端 1184 字节 Kyber 公钥");
+        assert_eq!(ct.len(), safe_pqc_kyber::KYBER_CIPHERTEXTBYTES);
+        assert_eq!(ct.len(), 1088);
+        let x_ss = ring::agreement::agree_ephemeral(
+            server_x,
+            &ring::agreement::UnparsedPublicKey::new(&ring::agreement::X25519, client_x),
+            |secret| secret.to_vec(),
+        )
+        .expect("服务端 X25519 协商");
+        assert_eq!(x_ss.len(), 32);
+        let mut peer = Vec::with_capacity(32 + ct.len());
+        peer.extend_from_slice(&server_x_pub);
+        peer.extend_from_slice(&ct);
+        assert_eq!(peer.len(), 1120);
+
+        let private = shares.take(GROUP_X25519_KYBER768_DRAFT00).expect("取出私钥");
+        let shared = agree(private, GROUP_X25519_KYBER768_DRAFT00, &peer).expect("0x6399 协商");
+        assert_eq!(shared.len(), 64);
+        assert_eq!(&shared[..32], x_ss.as_slice(), "前 32 字节必须是 X25519 共享密钥（草案顺序）");
+        assert_eq!(&shared[32..], kyber_ss.as_slice(), "后 32 字节必须是 Kyber 共享密钥");
+    }
+
+    /// 失败路径：0x6399 服务端共享长度必须恰为 1120；错误长度必须显式失败而不是截断/补零。
+    #[test]
+    fn xyber768d00_agree_rejects_wrong_lengths_and_low_order_x25519() {
+        for bad_len in [0usize, 31, 32, 64, 1088, 1119, 1121, 1216] {
+            let mut shares = KeyShares::generate_group(GROUP_X25519_KYBER768_DRAFT00)
+                .expect("生成 0x6399 共享");
+            let private = shares.take(GROUP_X25519_KYBER768_DRAFT00).expect("取出私钥");
+            let peer = vec![0x44u8; bad_len];
+            let err = agree(private, GROUP_X25519_KYBER768_DRAFT00, &peer)
+                .expect_err("非法长度必须报错");
+            assert!(
+                err.to_string().contains("长度"),
+                "len={bad_len} 的错误应说明长度非法，实际: {err}"
+            );
+        }
+        // 长度正确但 X25519 公钥为低阶全零：ring 必须拒绝协商（Kyber 部分全零密文走隐式拒绝，不 panic）。
+        let mut shares = KeyShares::generate_group(GROUP_X25519_KYBER768_DRAFT00)
+            .expect("生成 0x6399 共享");
+        let private = shares.take(GROUP_X25519_KYBER768_DRAFT00).expect("取出私钥");
+        let peer = vec![0u8; 1120];
+        let err = agree(private, GROUP_X25519_KYBER768_DRAFT00, &peer)
+            .expect_err("低阶 X25519 公钥必须被拒绝");
+        assert!(err.to_string().contains("X25519"), "错误应指出 X25519 协商失败，实际: {err}");
+    }
+
+    /// 入站 key_share 带 0x6399 时：出站 key_share 必须真的生成 1216 字节 0x6399 共享（不再被裁掉），
+    /// 同时 supported_groups 原始载荷逐字节不变；入站带 0x6399 仅广告、不带其 key_share 时仍只为已发共享组生成。
+    #[test]
+    fn xyber768d00_inline_key_share_generated_and_supported_groups_verbatim() {
+        let groups = [
+            0x0a0a,
+            GROUP_X25519_KYBER768_DRAFT00,
+            GROUP_X25519,
+            GROUP_P256,
+            GROUP_P384,
+            0x0019,
+            0x0100,
+        ];
+        let mut raw_sg = Vec::new();
+        raw_sg.extend(((groups.len() * 2) as u16).to_be_bytes());
+        for g in groups {
+            raw_sg.extend(g.to_be_bytes());
+        }
+        let inline = build_test_hello_with_sni_groups_and_keyshares(
+            "xyber-inline.example",
+            &groups,
+            &[
+                (GROUP_X25519_KYBER768_DRAFT00, 1216usize),
+                (GROUP_X25519, 32usize),
+                (GROUP_P256, 65usize),
+            ],
+        );
+        let spec = MirrorSpec::parse_record(&inline).expect("解析带 0x6399 共享的 hello");
+        assert_eq!(
+            spec.groups(),
+            &groups[..],
+            "supported_groups 语义列表必须保留 0x6399、P-521、FFDHE"
+        );
+        assert_eq!(
+            spec.keyshare_groups(),
+            &[GROUP_X25519_KYBER768_DRAFT00, GROUP_X25519, GROUP_P256],
+            "入站 0x6399 key_share 必须保留在生成清单"
+        );
+        let payload = spec
+            .extensions()
+            .iter()
+            .find(|(id, _)| *id == EXT_SUPPORTED_GROUPS)
+            .map(|(_, d)| d.clone())
+            .expect("supported_groups 扩展应保留");
+        assert_eq!(payload, raw_sg, "supported_groups 原始载荷必须逐字节等于入站样本");
+
+        let shares = KeyShares::generate(&spec).expect("为含 0x6399 的 spec 生成共享");
+        let publics = shares.public().expect("公钥");
+        let got: Vec<(u16, usize)> = publics.iter().map(|(g, p)| (*g, p.len())).collect();
+        assert_eq!(
+            got,
+            vec![
+                (GROUP_X25519_KYBER768_DRAFT00, 1216),
+                (GROUP_X25519, 32),
+                (GROUP_P256, 65),
+            ],
+            "出站 key_share 必须含 1216 字节 0x6399 共享且顺序与入站一致"
+        );
+        let ch = spec.build_handshake(&[0x44; 32], &publics, None);
+        let exts = parse_test_exts(&ch);
+        let get = |id: u16| {
+            exts.iter()
+                .find(|(i, _)| *i == id)
+                .map(|(_, d)| d.clone())
+                .expect("重建 CH 必须带该扩展")
+        };
+        assert_eq!(get(EXT_SUPPORTED_GROUPS), raw_sg, "重建 CH 的 supported_groups 必须原样输出");
+        let ks = get(EXT_KEY_SHARE);
+        assert_eq!(u16::from_be_bytes([ks[0], ks[1]]) as usize, ks.len() - 2);
+        let mut off = 2;
+        let mut wire = Vec::new();
+        while off < ks.len() {
+            let g = u16::from_be_bytes([ks[off], ks[off + 1]]);
+            let n = u16::from_be_bytes([ks[off + 2], ks[off + 3]]) as usize;
+            wire.push((g, n));
+            off += 4 + n;
+        }
+        assert_eq!(off, ks.len(), "key_share 列表必须恰好解析完");
+        assert_eq!(
+            wire,
+            vec![
+                (GROUP_X25519_KYBER768_DRAFT00, 1216),
+                (GROUP_X25519, 32),
+                (GROUP_P256, 65),
+            ]
+        );
+        // 对照：只广告 0x6399、入站未发它的 key_share → 出站不主动多发，留待服务端 HRR。
+        let advertised_only = build_test_hello_with_sni_groups("xyber-advertised-only.example", &groups);
+        let spec2 = MirrorSpec::parse_record(&advertised_only).expect("解析只广告 0x6399 的 hello");
+        assert_eq!(spec2.groups(), &groups[..]);
+        assert_eq!(spec2.keyshare_groups(), &[GROUP_X25519, GROUP_P256]);
+        let publics2 = KeyShares::generate(&spec2)
+            .expect("生成共享")
+            .public()
+            .expect("公钥");
+        assert!(publics2.iter().all(|(g, _)| *g != GROUP_X25519_KYBER768_DRAFT00));
+    }
+
+    /// 边界：入站 supported_groups 含 0x6399 但完全没带 key_share 条目时，回退选择也必须与
+    /// `group_is_computable` 同表，优先选中 0x6399 并生成 1216 字节共享（不能因硬编码旧列表漏掉它）。
+    #[test]
+    fn xyber768d00_empty_keyshare_fallback_selects_draft_group() {
+        let groups = [0x0a0a, GROUP_X25519_KYBER768_DRAFT00, GROUP_X25519, GROUP_P256];
+        let record = build_test_hello_with_sni_groups_and_keyshares(
+            "xyber-fallback.example",
+            &groups,
+            &[],
+        );
+        let spec = MirrorSpec::parse_record(&record).expect("解析无 key_share 条目的 hello");
+        assert_eq!(spec.groups(), &groups[..]);
+        assert_eq!(
+            spec.keyshare_groups(),
+            &[GROUP_X25519_KYBER768_DRAFT00],
+            "回退必须按 supported_groups 顺序选中本端可计算的 0x6399"
+        );
+        let publics = KeyShares::generate(&spec)
+            .expect("为回退选中的 0x6399 生成共享")
+            .public()
+            .expect("公钥");
+        assert_eq!(publics.len(), 1);
+        assert_eq!(publics[0].0, GROUP_X25519_KYBER768_DRAFT00);
+        assert_eq!(publics[0].1.len(), 1216);
+        let ch = spec.build_handshake(&[0x45; 32], &publics, None);
+        let exts = parse_test_exts(&ch);
+        let ks = exts
+            .iter()
+            .find(|(id, _)| *id == EXT_KEY_SHARE)
+            .map(|(_, d)| d.clone())
+            .expect("key_share");
+        assert_eq!(u16::from_be_bytes([ks[0], ks[1]]) as usize, ks.len() - 2);
+        assert_eq!(u16::from_be_bytes([ks[2], ks[3]]), GROUP_X25519_KYBER768_DRAFT00);
+        assert_eq!(u16::from_be_bytes([ks[4], ks[5]]) as usize, 1216);
+    }
+
+    /// 端到端（mock 对端）：入站只广告 0x6399 未发其 key_share → 服务端 HRR 点名 0x6399 →
+    /// 客户端同连接生成 1216 字节 CH2 共享 → 独立对端用 X25519+Kyber 封装派生同一共享密钥 →
+    /// 加密 Finished 校验通过并完成应用数据往返。共享密钥拼接顺序错误会在这里直接失败。
+    #[tokio::test]
+    async fn connect_completes_xyber768d00_hrr_with_resumed_handshake() {
+        let pid = std::process::id();
+        let host = format!("hrr-xyber-{pid}.example");
+        let groups = [
+            0x0a0a,
+            GROUP_X25519_KYBER768_DRAFT00,
+            GROUP_X25519,
+            GROUP_P256,
+            GROUP_P384,
+        ];
+        let raw = build_test_hello_with_sni_groups(&host, &groups);
+        let spec = MirrorSpec::parse_record(&raw).expect("解析测试 ClientHello");
+        assert!(spec.saw_psk, "测试 hello 应带 PSK 以覆盖恢复路径");
+        assert!(spec.groups().contains(&GROUP_X25519_KYBER768_DRAFT00));
+        assert_eq!(
+            spec.keyshare_groups(),
+            &[GROUP_X25519, GROUP_P256],
+            "CH1 不得预发 0x6399 共享，否则不构成 HRR 场景"
+        );
+        hrr_full_handshake_case_with_hello(
+            raw,
+            0x1301,
+            Some(GROUP_X25519_KYBER768_DRAFT00),
+            Some(vec![0x63, 0x99, 0x76, 0x8d]),
+            GROUP_X25519_KYBER768_DRAFT00,
+            host,
+            8466,
+        )
+        .await;
     }
 
     fn test_mirror_stream_for_key_update(

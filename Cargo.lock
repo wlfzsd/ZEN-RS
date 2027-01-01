@@ -513,7 +513,7 @@ checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
  "getrandom 0.4.4",
  "hybrid-array",
- "rand_core",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -1041,7 +1041,7 @@ dependencies = [
  "js-sys",
  "libc",
  "r-efi",
- "rand_core",
+ "rand_core 0.10.1",
  "wasm-bindgen",
 ]
 
@@ -1538,7 +1538,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
 dependencies = [
  "crypto-common",
- "rand_core",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -1722,7 +1722,7 @@ dependencies = [
  "kem",
  "module-lattice",
  "pkcs8",
- "rand_core",
+ "rand_core 0.10.1",
  "sha3",
  "shake",
 ]
@@ -2435,6 +2435,12 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rand_core"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
+
+[[package]]
+name = "rand_core"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
@@ -2648,6 +2654,13 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "safe_pqc_kyber"
+version = "0.6.3"
+dependencies = [
+ "rand_core 0.6.4",
+]
 
 [[package]]
 name = "same-file"
@@ -3851,7 +3864,7 @@ dependencies = [
 
 [[package]]
 name = "zen-core"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "dirs 7.0.0",
  "flate2",
@@ -3868,7 +3881,7 @@ dependencies = [
 
 [[package]]
 name = "zen-filter"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "base64",
  "brotli",
@@ -3891,7 +3904,7 @@ dependencies = [
 
 [[package]]
 name = "zen-gui"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "base64",
  "eframe",
@@ -3910,7 +3923,7 @@ dependencies = [
 
 [[package]]
 name = "zen-net"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "anyhow",
  "base64",
@@ -3924,6 +3937,7 @@ dependencies = [
  "ml-kem",
  "once_cell",
  "parking_lot 0.13.0",
+ "rand_core 0.6.4",
  "rcgen",
  "regex",
  "ring",
@@ -3931,6 +3945,7 @@ dependencies = [
  "rustls-native-certs",
  "rustls-pki-types",
  "rustls-webpki",
+ "safe_pqc_kyber",
  "serde",
  "serde_json",
  "sha2",
@@ -3948,7 +3963,7 @@ dependencies = [
 
 [[package]]
 name = "zen-rules"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "fancy-regex",
  "http",

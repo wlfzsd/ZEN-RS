@@ -1,4 +1,4 @@
-# status=active | date=2026-12-31 | verified_at=2026-12-31 15:50 | depends=Cargo.toml#sha256:3f65e41d66bd6812 | supersedes=旧分支未跟踪的 zen-plus-rs/AGENTS.md（v0.4.6 时代素材，版本与缺口清单已过期，不作为依据） | scope=ZEN-RS 协作/发布/版本/产物生成规范（事实真源见文内指针）
+# status=active | date=2027-01-01 | verified_at=2027-01-01 19:35 | depends=Cargo.toml#sha256:5f8bde4799ffe05a | supersedes=旧分支未跟踪的 zen-plus-rs/AGENTS.md（v0.4.6 时代素材，版本与缺口清单已过期，不作为依据） | scope=ZEN-RS 协作/发布/版本/产物生成规范（事实真源见文内指针）
 
 # AGENTS.md — ZEN-RS（Rust 项目协作与发布规范）
 

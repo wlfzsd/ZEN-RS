@@ -90,22 +90,22 @@ Rust 单进程 + 自带 egui 界面，**不依赖 WebView2 / Edge**；zen-deskto
 
 ### 下载和开始用
 
-**最新版 v0.4.10（2026-12-31）**：[Releases](https://github.com/wlfzsd/ZEN-RS/releases/tag/v0.4.10)
+**最新版 v0.4.11（2027-01-01）**：[Releases](https://github.com/wlfzsd/ZEN-RS/releases/tag/v0.4.11)
 
-- 下载 `zen-plus-rs-v0.4.10-windows-x64.exe`（**21,588,992 字节**）；SHA256：`c168adb544535c485774a16223f2cd9ec7c871a626787d31149948ff37d11e51`（`SHA256SUMS.txt` 同页）。v0.4.10 继续按「转发保真」优化 TLS 1.3 细节：完整应答源站 KeyUpdate（旧写密钥回 update_not_requested 并轮换写方向）；入站 `supported_groups` 原样保留，只裁剪本端生成的 key_share 清单；票据命中/剩余/过期日志可观测。真实 ECH 仍未实现（仅 GREASE ECH 保形）；HTTP/3/QUIC 本版不实现，立项门槛见 `docs/H3_DECISION.md`；详见更新日志与已知限制。
+- 下载 `zen-plus-rs-v0.4.11-windows-x64.exe`（**21,635,584 字节**）；SHA256：`b4da416b028b11b7bc76471211433d06992e1c0b79b2137c8bdd52b6c8c51db1`（`SHA256SUMS.txt` 同页）。v0.4.11 修复旧版 Nstbrowser 访问 `app.nstbrowser.io` 时的 TLS 握手失败：为旧版 Chromium 广告的混合组 `0x6399`（X25519+KyberV302 草案）补上真实密钥共享与 HRR 重试，`supported_groups` 广告保持原样，不靠裁剪或降级。其余指纹/KeyUpdate/票据行为沿用 v0.4.10；真实 ECH 与 HTTP/3/QUIC 仍不实现，详见更新日志与已知限制。
 - 直接运行，首次按界面提示信任 CA；无安装器，不静默改系统设置。
 - 升级：**先退出旧版**，再打开新 exe；配置与数据沿用 `%AppData%\Zen`、`%LocalAppData%\Zen`。
 - 开机自启：`--autostart on | off | status`（写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `Zen` 值，`off` 撤销）。
 - 想同时开调试实例：`--debug-instance --data-dir <独立目录> --port 0`（跳过单实例互斥，不抢主程序焦点；配置/CA 请另配 `ZEN_PLUS_CONFIG_DIR` 与 `--ca-dir`）。
 - 自更新：内置检查 + 下载 + SHA256 校验 + 暂存，**不自动替换**正在运行的 exe；是否替换由你决定。
-- 旧版本（v0.4.9 / v0.4.8 / v0.4.7 / v0.4.6 / v0.4.5 / v0.4.3 / v0.4.1 / v0.4.0 / v0.3.0 / v0.2.0）资产保留在 Releases 页面供回退。
+- 旧版本（v0.4.10 / v0.4.9 / v0.4.8 / v0.4.7 / v0.4.6 / v0.4.5 / v0.4.3 / v0.4.1 / v0.4.0 / v0.3.0 / v0.2.0）资产保留在 Releases 页面供回退。
 
 ```powershell
 # 运行
-.\zen-plus-rs-v0.4.10-windows-x64.exe
+.\zen-plus-rs-v0.4.11-windows-x64.exe
 
 # 校验下载（应显示同一 SHA256）
-Get-FileHash -Algorithm SHA256 .\zen-plus-rs-v0.4.10-windows-x64.exe
+Get-FileHash -Algorithm SHA256 .\zen-plus-rs-v0.4.11-windows-x64.exe
 ```
 
 ### 自己编译（Windows）
@@ -127,7 +127,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 test --workspace --fea
 
 ### 版本策略
 
-ZEN-RS 使用自己的版本线（当前 **v0.4.10**），每个版本都在 Release 中写明更新内容，并同时上传最新成品 exe 与 `SHA256SUMS.txt`；版本号由构建写入程序（`--version` 可查）。对比基线版本写在本 README 与发布说明里。纯文档修订随 master 更新，不升版本、不发新 Release。
+ZEN-RS 使用自己的版本线（当前 **v0.4.11**），每个版本都在 Release 中写明更新内容，并同时上传最新成品 exe 与 `SHA256SUMS.txt`；版本号由构建写入程序（`--version` 可查）。对比基线版本写在本 README 与发布说明里。纯文档修订随 master 更新，不升版本、不发新 Release。
 
 ### License
 
@@ -222,19 +222,19 @@ Headless engine comparison, not the full GUI app; only 33k full_x and idle were 
 
 ### Download & get started
 
-**Latest v0.4.10 (2026-12-31)**: [Releases](https://github.com/wlfzsd/ZEN-RS/releases/tag/v0.4.10)
+**Latest v0.4.11 (2027-01-01)**: [Releases](https://github.com/wlfzsd/ZEN-RS/releases/tag/v0.4.11)
 
-- Grab `zen-plus-rs-v0.4.10-windows-x64.exe` (**21,588,992 bytes**); SHA256 `c168adb544535c485774a16223f2cd9ec7c871a626787d31149948ff37d11e51` (and `SHA256SUMS.txt` on the same page). v0.4.10 continues the forwarding-fidelity work on TLS 1.3 details: full KeyUpdate replies (old write key sends update_not_requested, then the write direction rotates); the inbound `supported_groups` list is preserved verbatim while only locally generated key_share entries are trimmed; ticket hit/remaining/expired counts are logged. Real ECH remains unimplemented (GREASE ECH shape preservation only). HTTP/3/QUIC is not implemented in this release; the evidence gate is in `docs/H3_DECISION.md`. See the changelog and known limitations.
+- Grab `zen-plus-rs-v0.4.11-windows-x64.exe` (**21,635,584 bytes**); SHA256 `b4da416b028b11b7bc76471211433d06992e1c0b79b2137c8bdd52b6c8c51db1` (and `SHA256SUMS.txt` on the same page). v0.4.11 fixes the TLS handshake failure of older Nstbrowser builds reaching `app.nstbrowser.io`: it genuinely implements the legacy Chromium-advertised hybrid group `0x6399` (X25519 + KyberV302 draft), including HRR retry, while preserving `supported_groups` verbatim without trimming or downgrading. Other fingerprint/KeyUpdate/ticket behaviour is inherited from v0.4.10. Real ECH and HTTP/3/QUIC remain unimplemented; see the changelog and known limitations.
 - Single runnable exe, no installer. Follow the UI prompt to trust the CA on first use; nothing silently changes system settings.
 - Upgrade: **exit the old version first**, then launch the new exe; config/data live in `%AppData%\Zen` / `%LocalAppData%\Zen`.
 - Autostart: `--autostart on | off | status` (writes the real `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `Zen`; `off` removes it).
 - Isolated test instance: `--debug-instance --data-dir <dir> --port 0` (skips the single-instance lock and never steals focus from your main window; also set `ZEN_PLUS_CONFIG_DIR` and `--ca-dir` for full isolation).
 - Self-update: checks, downloads, verifies SHA256 and stages the file — **never replaces the running exe on its own**.
-- Older assets (v0.4.9 / v0.4.8 / v0.4.7 / v0.4.6 / v0.4.5 / v0.4.3 / v0.4.1 / v0.4.0 / v0.3.0 / v0.2.0) stay on the Releases page for rollback.
+- Older assets (v0.4.10 / v0.4.9 / v0.4.8 / v0.4.7 / v0.4.6 / v0.4.5 / v0.4.3 / v0.4.1 / v0.4.0 / v0.3.0 / v0.2.0) stay on the Releases page for rollback.
 
 ```powershell
-.\zen-plus-rs-v0.4.10-windows-x64.exe
-Get-FileHash -Algorithm SHA256 .\zen-plus-rs-v0.4.10-windows-x64.exe
+.\zen-plus-rs-v0.4.11-windows-x64.exe
+Get-FileHash -Algorithm SHA256 .\zen-plus-rs-v0.4.11-windows-x64.exe
 ```
 
 ### Build from source (Windows)
@@ -256,7 +256,7 @@ For non-ASCII workspace paths, set an ASCII `CARGO_TARGET_DIR` first (see [docs/
 
 ### Versioning
 
-ZEN-RS keeps its own release line (currently **v0.4.10**). Every release lists its changes and ships the latest built exe plus `SHA256SUMS.txt`; the version is compiled into the binary (`--version`). The baseline version used for comparison is stated in this README and in the release notes. Docs-only revisions ride on `master` without a version bump or a new release.
+ZEN-RS keeps its own release line (currently **v0.4.11**). Every release lists its changes and ships the latest built exe plus `SHA256SUMS.txt`; the version is compiled into the binary (`--version`). The baseline version used for comparison is stated in this README and in the release notes. Docs-only revisions ride on `master` without a version bump or a new release.
 
 ### License
 

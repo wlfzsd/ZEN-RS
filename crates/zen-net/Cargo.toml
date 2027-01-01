@@ -40,6 +40,9 @@ url.workspace = true
 time.workspace = true
 # 2026-12-29 指纹对齐：混合 ML-KEM-768（RFC 10024，组号 0x11ec）需要 ML-KEM-768 实现。
 ml-kem = { version = "0.3.8", features = ["getrandom"] }
+# 2027-01-01 X25519Kyber768Draft00（draft 版 X25519+Kyber768，组号 0x6399）：第三方安全修补分支，
+# 纯 Rust、无 AVX2 后端；仅用于镜像 TLS 握手的密钥共享生成与解封装。
+safe_pqc_kyber.workspace = true
 # 镜像 ClientHello（src/proxy/tls_mimic.rs）：自持记录层与 TLS1.2/1.3 握手需要
 # AEAD / HKDF / HMAC / ECDH 原语，统一用 rustls 的密码学后端 `ring`；
 # 证书链与握手签名校验复用 rustls 同一套实现，故直接用它的 `rustls-webpki`
@@ -69,3 +72,5 @@ windows-sys = { version = "0.101", features = [
 
 [dev-dependencies]
 tempfile = "3"
+# 仅测试：为 safe_pqc_kyber::encapsulate 提供确定性测试随机源（与 safe_pqc_kyber 依赖同一 0.6.4）。
+rand_core = { version = "0.6.4", default-features = false }

@@ -21,10 +21,13 @@ exclude = [
     # 2026-12-15 用户令（T5 / S-B5.2 h2 入站 1xx 中间响应回传）：vendor 的 hyper 1.13.1
     # 只作路径依赖参与编译，不是 workspace 成员（同 h2 vendor 做法）。
     "third_party/hyper-1.13.1",
+    # 2027-01-01 X25519Kyber768Draft00（组号 0x6399）混合组：草案作者维护的纯 Rust 修补分支
+    # （pqc_kyber 的 KyberSlash 修复版），vendor 后只作路径依赖参与编译。
+    "third_party/safe_pqc_kyber-0.6.3",
 ]
 
 [workspace.package]
-version = "0.4.10"
+version = "0.4.11"
 edition = "2021"
 # 既有 MIT 上游/衍生代码 + wlfzsd 原创增量（2026-12-20 起）的 MITNC-1.0；范围见 README「License」。
 license = "MIT AND LicenseRef-MITNC-1.0"
@@ -79,6 +82,14 @@ fancy-regex = { path = "third_party/fancy-regex-0.14.0" }
 # （sha256 75030F3C4F45DAFD7586DD6780965A8C7E8E285A5ECB86713E63A79C5B2766F3，555KB 压缩包）；
 # 许可：(Apache-2.0 OR MIT) AND BSD-3-Clause（见 third_party/encoding_rs-0.8.35/LICENSE-*）。
 encoding_rs = { path = "third_party/encoding_rs-0.8.35" }
+# 2027-01-01 X25519Kyber768Draft00（draft-tls-westerbaan-xyber768d00-03，组号 0x6399）：
+# 旧版 Nstbrowser 的内置 Chromium 仍在广告该组，源站 HRR 会点名索要本端共享；
+# 用 vendor 的 safe_pqc_kyber 0.6.3 真正实现该组（不裁剪 supported_groups）。
+# 来源：https://static.crates.io/crates/safe_pqc_kyber/safe_pqc_kyber-0.6.3.crate
+# （sha256 108c4ad7fe882cbb078ff40de415658e9d827f636e4fb17e7d5a97503a9aceaf）；
+# 许可：MIT/Apache-2.0（见 third_party/safe_pqc_kyber-0.6.3/LICENSE-*）。
+# 上游默认 no_std；其 Cargo.toml 同时声明了 cdylib，不启用 std 时会因缺 panic_handler 无法作为依赖编译。
+safe_pqc_kyber = { path = "third_party/safe_pqc_kyber-0.6.3", features = ["std"] }
 
 # 同上：fancy-regex 0.14 依赖 bit-set 0.8 / bit-vec 0.8，二者源码已随仓库落到
 # `third_party/`（本机无 0.8 版缓存）。只影响编进本 workspace 的这份 fancy-regex。

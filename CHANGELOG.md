@@ -1,8 +1,34 @@
-# status=active | date=2026-12-31 | verified_at=2026-12-31 16:57 | depends=Cargo.toml#sha256:3f65e41d66bd6812 | supersedes= | scope=ZEN-RS 版本更新日志（v0.2.0 起，最新发布 v0.4.10；发布流程见 docs/RELEASE_PROCESS.md）
+# status=active | date=2027-01-01 | verified_at=2027-01-01 19:35 | depends=Cargo.toml#sha256:5f8bde4799ffe05a | supersedes= | scope=ZEN-RS 版本更新日志（v0.2.0 起，最新发布 v0.4.11；发布流程见 docs/RELEASE_PROCESS.md）
 
 # 更新日志（CHANGELOG）
 
 本文件记录 ZEN-RS 的版本更新。版本号三处一致：`Cargo.toml`（`[workspace.package] version`）↔ git tag `vX.Y.Z` ↔ GitHub Release tag；**每次发布 GitHub 必须同时上传该版本最新成品 exe 与 `SHA256SUMS.txt`**，具体步骤见 [`docs/RELEASE_PROCESS.md`](docs/RELEASE_PROCESS.md)。实测数字与口径详见 [`README.md`](README.md) 与 [`docs/COMPARISON_ZENDESKTOP.md`](docs/COMPARISON_ZENDESKTOP.md)。
+
+## v0.4.11 — 2027-01-01
+
+相对 **v0.4.10**（`52067b4`）的补丁更新：修复 Nstbrowser 自带旧版 Chromium 经代理访问 `app.nstbrowser.io` 时的 TLS 握手失败，真实补齐旧草案混合组 `0x6399`，不裁剪指纹广告、不降级。
+
+### 修复与改进
+
+- **`0x6399`（X25519+KyberV302 草案）真实密钥共享与 HRR 重试（`crates/zen-net/src/proxy/tls_mimic.rs`）**：v0.4.10 为保真原样广告入站 `supported_groups`，但只能计算 X25519、`0x11ec`（ML-KEM768）、P-256、P-384；旧版 Nstbrowser 广告 `0x6399` 后源站 Cloudflare 以 HelloRetryRequest 点名该组，旧实现报“镜像握手未覆盖”并三次失败为 TLS_FAILED。本版按该草案线格式真实生成并协商：客户端共享 = X25519 公钥 32B‖Kyber 公钥 1184B = 1216B；服务端共享 = X25519 公钥 32B‖Kyber 密文 1088B = 1120B；共享密钥由两段各 32B 拼接共 64B：X25519 的共享结果在前、Kyber 的共享结果在后（与 `0x11ec` 的 ML-KEM 在前顺序不同）。错长度或低阶 X25519 显式返回加密错误，不静默接受。
+- **保留升级特性、不靠降级绕过**：`supported_groups` 广告仍逐字节原样保留；`group_is_computable` 纳入 `0x6399`，`trim_groups` 只裁本端要生成密钥共享的候选；空候选回退改为在原始广告列表内选可计算真实组；不存在失败后裁剪组列表重拨或回退旧版的降级分支。
+- **可观测性**：收到 HelloRetryRequest 时记录要求的新组；源站选定密钥共享组后记录选定组及是否经 HRR，主机名/端口保留。
+- **随仓供应源**：`third_party/safe_pqc_kyber-0.6.3` 来自 crates.io 的 `safe_pqc_kyber 0.6.3`（checksum `108c4ad7fe882cbb078ff40de415658e9d827f636e4fb17e7d5a97503a9aceaf`，MIT/Apache-2.0，纯 Rust reference，无构建脚本），用于计算草案 KyberV302；依赖 `rand_core 0.6.4` 仅作随机数接口。该库不是 FIPS 203 ML-KEM，仅服务旧草案 `0x6399`，不影响既有 `0x11ec` 路径。
+- **版本**：`Cargo.toml` `[workspace.package] version` 0.4.10 → **0.4.11**，`Cargo.lock` 5 个 `zen-*` 包同步；`--version` → `zen-plus-rs 0.4.11`。
+
+### 验证摘要
+
+- `tls_mimic`：脚本显示 42 passed / 0 failed，其中默认离线真跑 41 项（既有 36＋新增 5），另 1 项为环境变量门控的联网用例，默认提前返回仍计 passed；联网项另设环境变量用抓取的 Chrome 模板实跑三例成功。新增覆盖草案共享线格式/顺序独立交叉验证、畸形长度/低阶点拒绝、空共享回退、完整 mock HRR+PSK 恢复握手。
+- **真实源站**：三个抓取模板同轮对 `app.nstbrowser.io:443` 生产握手，TLS 1.3 ALPN h2 成功；旧组例仍由源站选 `0x11ec`；HRR 例先被要求 `0x6399` 再选定 `0x6399 after_hrr=true`；内联直接例选定 `0x6399 after_hrr=false`。另派生子集模板重试轮三例均读到真实源站 HTTP/1.1 200；该轮之前有一轮 HRR 例握手成功但读响应超时，外网路径存在间歇超时，不宣称零超时。
+- **代理端到端**：独立 rustls 源站三轮均 HTTP 200、TLS 1.3，恢复两轮与 HRR 重绑两轮成功，坏记录 MAC=0、无全文回退。
+- **全量 `zen-net --lib`**：347 passed / 1 failed / 2 ignored；唯一失败 `app::reload_tests::start_after_stop_reuses_engine_when_inputs_unchanged` 为未改动 `app.rs` 的既有基线失败（v0.4.9 已复现并记录于 v0.4.10），不是本版新增；不宣称全量全绿。
+- **30 分钟隔离长稳**（3,144 条规则、直连、每 2 秒一请求、900/900 成功）：私有提交 15.42→24.03 MB（增量 +8.605 MB），超过装置 8 MB 严格阈值 0.605 MB（`priv_pass=false`，未过项如实保留）；但前半小时斜率 +20.74 MB/h、后半 −2.94 MB/h、峰值后 −5.34 MB/h，句柄 201→210 非单调、线程 8→7，`EmptyWorkingSet` 后工作集下降 98.79% 而私有提交零回落，无持续线性泄漏证据。按用户 2027-01-01 口径（正常对象随功能占用增长不必管，除非泄漏）不因绝对占用阻断，也不改阈值、不把严格阈值写成通过。
+
+### 已知限制
+
+- 上述长稳严格绝对增量阈值未过；结论仅限本 30 分钟轻载窗，不外推到 24 小时、真实 87 万规则全量或高并发。
+- 真机路径有间歇超时失败轮次，详见独立复验报告 `E:\zen-rs\reports\leaf\STRESS_VERIFY_v0.4.11_20270101.md`；成功样本不冒充零失败。
+- live 测试的环境变量门控默认空过、h2 时跳过应用层 HTTP 断言属测试代码缺口，本轮用 h1 派生模板另行补证，未在复验阶段自改源码；真实 ECH 与 HTTP/3/QUIC 仍不在本版范围。
 
 ## v0.4.10 — 2026-12-31
 
